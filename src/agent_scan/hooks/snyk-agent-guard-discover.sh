@@ -113,6 +113,10 @@ fi
 # identity (ADS_TOKEN_COMMAND, TENANT_ID) otherwise, as snyk-agent-guard.sh does.
 export PUSH_KEY ADS_TOKEN_COMMAND TENANT_ID REMOTE_HOOKS_BASE_URL MACHINE_ID MACHINE_SERIAL
 
+# The child reads installed observations from the adjacent file. Replace any inherited path.
+[[ "$CONFIG_FILE" == /* ]] || CONFIG_FILE="$PWD/$CONFIG_FILE"
+export SNYK_GUARD_INSTALL_CONFIG="$CONFIG_FILE"
+
 [[ -n "$MACHINE_ID" ]] || exit 0
 [[ -n "$AGENT_SCAN_COMMAND" ]] || exit 0
 if [[ "$AGENT_SCAN_COMMAND" != /* || ! -f "$AGENT_SCAN_COMMAND" || ! -x "$AGENT_SCAN_COMMAND" ]]; then
