@@ -18,6 +18,8 @@ from agent_scan.verify_api import RETRYABLE_TRANSPORT_EXCEPTIONS, backend_client
 from agent_scan.version import version_info
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from agent_scan.machine_auth import MachineAuth
 
 
@@ -231,6 +233,7 @@ def send_hook_event(
     machine_serial: str,
     machine_auth: MachineAuth | None = None,
     surface: str | None = None,
+    install_metadata: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     """POST a hook event using the same wire contract as the hook scripts.
 
@@ -254,6 +257,7 @@ def send_hook_event(
     hostname = get_hostname()
     x_user = json.dumps(
         {
+            **(install_metadata or {}),
             "hostname": hostname,
             "machine_serial": machine_serial or None,
             "username": get_username(),

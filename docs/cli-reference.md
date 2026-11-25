@@ -468,6 +468,9 @@ environment under its own name. `--env-placeholder` then only accepts `NAME=NAME
 the session-start discovery hook and says so. To install it, set `AGENT_SCAN_COMMAND` in the agent's environment and
 pass `--env-placeholder AGENT_SCAN_COMMAND=AGENT_SCAN_COMMAND`.
 
+Hooks and discovery report their CLI version in either mode. The OS family, architecture, installation source, and
+installation mode come from the adjacent configuration file, so events from `--no-config-file` omit those fields.
+
 **Security.** A value that doesn't come from the configuration file comes from whatever sets the agent's environment
 or writes the hook command. That includes the push key, and so the tenant whose policy decides and which receives the
 events. Rely on it only where an administrator controls that environment, such as agent secrets or MDM. Don't rely on
