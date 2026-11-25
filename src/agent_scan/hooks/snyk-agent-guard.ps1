@@ -253,30 +253,6 @@ $xUser = @{
     machine_serial = $serial
 } | ConvertTo-Json -Compress
 
-# Identify whether GitHub Copilot invoked this hook (see get_agent_surface in
-# snyk-agent-guard.sh for why the -Client argument cannot answer this: one Copilot hook
-# config is shared by the CLI, Copilot in VS Code, and the Copilot desktop app, so only
-# the inherited environment identifies them). Empty when the sender isn't Copilot, in
-# which case the header is omitted and agent-monitor falls back to its non-Copilot
-# agent name.
-# Only reported for the Copilot client: these variables describe the environment rather
-# than the caller and are inherited, so another agent running inside a Copilot session
-# would otherwise claim a Copilot surface.
-# The Cursor client reports "cursor-cloud" for a Cursor cloud session only (it sets
-# CURSOR_AGENT_SOCKET and does not fire Cursor's specialized hooks); other Cursor surfaces
-# send no header.
-$agentSurface = if ($Client -eq "cursor") {
-    if ($env:CURSOR_AGENT_SOCKET) { "cursor-cloud" } else { "" }
-} elseif ($Client -ne "github-copilot") {
-    ""
-} elseif ($env:AI_AGENT -eq "github_copilot_vscode_agent") {
-    "copilot-vscode"
-} elseif ($env:AI_AGENT -like "github_copilot_*" -or $env:COPILOT_CLI) {
-    "copilot"
-} else {
-    ""
-}
-
 # With machine identity the token command runs first, on every invocation, and its time comes
 # out of $TIMEOUT_SECONDS, so the hook as a whole stays within the budget.
 $requestTimeout = $TIMEOUT_SECONDS
@@ -303,8 +279,28 @@ try {
     } else {
         $headers["X-Client-Id"] = $PushKey
     }
-    if ($agentSurface) {
-        $headers["X-Agent-Surface"] = $agentSurface
+    # Preserve the difference between an empty variable and an absent variable.
+    $surfaceEnv = [Environment]::GetEnvironmentVariables()
+    $markerNames = switch ($Client) {
+        "claude-code" { "CLAUDE_CODE_ENTRYPOINT" }
+        "codex" { "CODEX_INTERNAL_ORIGINATOR_OVERRIDE" }
+        "cursor" { "CURSOR_INVOKED_AS", "CURSOR_CLI_MODE", "CURSOR_CLI" }
+        "github-copilot" { "AI_AGENT", "COPILOT_CLI" }
+    }
+    $evidence = @{}
+    foreach ($name in $markerNames) {
+        $value = $surfaceEnv[$name]
+        if ($null -eq $value) {
+            continue
+        }
+        if ($name -eq "CURSOR_CLI" -or $value.Length -gt 128 -or $value -cmatch '[^ -~]') {
+            $evidence[$name] = $null
+        } else {
+            $evidence[$name] = $value
+        }
+    }
+    if ($evidence.Count) {
+        $headers["X-Agent-Surface-Evidence"] = ConvertTo-Json -InputObject $evidence -Compress
     }
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
     $response = Invoke-WebRequest -Uri $url -Method POST -Body $bodyBytes -Headers $headers `

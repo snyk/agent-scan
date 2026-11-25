@@ -38,6 +38,7 @@ from agent_scan.agents.claude_desktop import ClaudeDesktopDiscoverer
 from agent_scan.hook_events import (
     HOOK_CLIENTS,
     INSTALL_RETRY_POLICY,
+    SURFACE_EVIDENCE_MARKERS,
     RetryPolicy,
     classify_failure_detail,
     next_retry_delay,
@@ -2155,6 +2156,9 @@ def _invoke_hook_script(
             machine_identity=machine_identity,
         )
     )
+    # This subprocess verifies the install. Its inherited agent markers do not describe a hook invocation.
+    for marker in SURFACE_EVIDENCE_MARKERS.get(hook_client, ()):
+        env.pop(marker, None)
 
     try:
         result = subprocess.run(
@@ -2716,7 +2720,7 @@ def _render_powershell_command(invocation: _HookInvocation) -> str:
     return " ".join(parts)
 
 
-def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str] | None]:
+def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str]]:
     identity = invocation.machine_identity
     if IS_WINDOWS:
         argv = [
@@ -2747,7 +2751,7 @@ def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str]
             argv.extend(["-AgentScanCommand", invocation.agent_scan_command])
         if invocation.scope:
             argv.extend(["-Scope", invocation.scope])
-        return argv, None
+        return argv, dict(os.environ)
 
     if identity is not None:
         # The installer's environment still holds PUSH_KEY; the script must not see it.
