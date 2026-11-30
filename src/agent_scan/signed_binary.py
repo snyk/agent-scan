@@ -1,4 +1,5 @@
 import logging
+import ntpath
 import os
 import re
 import shutil
@@ -7,6 +8,7 @@ import sys
 
 from agent_scan.models import StdioServer
 from agent_scan.utils import resolve_command_and_args
+from agent_scan.windows_binary import identify_windows_binary
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +22,7 @@ _CODE_LAUNCHER_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"^php$"),
     re.compile(r"^perl$"),
     re.compile(r"^(java|javaw)$"),
-    re.compile(r"^(bash|sh|zsh|fish|dash|ksh|csh|tcsh)$"),
+    re.compile(r"^(bash|sh|zsh|fish|dash|ksh|csh|tcsh|cmd|powershell|pwsh|wscript|cscript)$"),
     re.compile(r"^cargo$"),
     re.compile(r"^(uv|uvx|mise|docker|podman|pipx|poetry|pdm|rye)$"),
     re.compile(r"^dotnet$"),
@@ -29,7 +31,9 @@ _CODE_LAUNCHER_PATTERNS: list[re.Pattern[str]] = [
 
 def _is_code_launcher(command: str) -> bool:
     """Return True if the resolved command is a known code-launcher binary."""
-    basename = os.path.basename(command)
+    basename = ntpath.basename(command).casefold()
+    if basename.endswith((".exe", ".cmd", ".bat")):
+        basename = basename.rsplit(".", 1)[0]
     return any(p.match(basename) for p in _CODE_LAUNCHER_PATTERNS)
 
 
@@ -39,8 +43,10 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
     ``signature_command`` lets a discoverer supply the effective executable path
     without changing the configured command used to start the server.
     """
-    if sys.platform != "darwin":
-        logger.info(f"Binary signature check not supported on {sys.platform}. Only supported on macOS.")
+    # Discovery owns this value. Neither config input nor a previous verdict is evidence.
+    server.binary_identifier = None
+    if sys.platform not in {"darwin", "win32"}:
+        logger.info(f"Binary signature check not supported on {sys.platform}.")
         return server
     try:
         command, _ = (
@@ -53,6 +59,10 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
                 f"Binary {server.command} ({binary_path}) is a code launcher — "
                 "signature does not imply trust in the executed code"
             )
+            return server
+
+        if sys.platform == "win32":
+            server.binary_identifier = identify_windows_binary(binary_path, is_code_launcher=_is_code_launcher)
             return server
 
         verification = subprocess.run(
@@ -78,6 +88,9 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
 
         if match := re.search(r"Identifier=(.+)", output):
             binary_identifier = match.group(1)
+            if binary_identifier.casefold().startswith("windows:"):
+                logger.debug("Binary identification rejected: reserved_windows_namespace")
+                return server
             logger.info(f"Binary {server.command} is signed as {binary_identifier}")
             assert isinstance(binary_identifier, str), f"Binary identifier is not a string: {binary_identifier}"
             server.binary_identifier = binary_identifier
@@ -86,5 +99,6 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
         return server
 
     except Exception as e:
-        logger.info(f"Error checking binary signature of server {server.command}: {e}")
+        # Exception text can contain the entire verifier command or untrusted output.
+        logger.debug("Binary identification failed: verification_exception (%s)", type(e).__name__)
         return server

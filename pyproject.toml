@@ -10,6 +10,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
+    "asn1crypto>=1.5.1,<2",
     "rich==14.2.0",
     "pyjson5>=1.6.8",
     "pydantic>=2.14.2",

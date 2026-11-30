@@ -44,7 +44,15 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
+      - name: Cache pinned Windows signature fixture
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/signed-pe-fixtures
+          key: windows-snyk-cli-1.1309.0-659f2bb5e86a2f72e0ec880eab57b841b251fe58ef18a50733ed86c705f14cf1
       - name: Run tests
+        env:
+          AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures
         run: uv run --frozen make ci
       # Managed (system-wide) guard install/uninstall. Writes to /etc, /Library or ProgramData, so it
       # only runs on disposable runners: passwordless sudo on Linux/macOS, elevated session on Windows.
