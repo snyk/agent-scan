@@ -22,6 +22,7 @@ from agent_scan.models.api.v20260710 import (
     SkillRiskIndexes,
     SkillRiskResponse,
     SkillRiskScore,
+    ToolCapability,
     UnverifiableURLSkillRiskScore,
 )
 
@@ -47,5 +48,6 @@ __all__ = [
     "SkillRiskIndexes",
     "SkillRiskResponse",
     "SkillRiskScore",
+    "ToolCapability",
     "UnverifiableURLSkillRiskScore",
 ]

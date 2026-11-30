@@ -356,11 +356,13 @@ For native pass/fail behavior, prefer [`--ci`](cli-reference.md#v06-ci-mode) ins
           "entities": [
             {
               "name": "create_pull_request",
-              "type": "tool"
+              "type": "tool",
+              "capability": "write"
             },
             {
               "name": "search_code",
-              "type": "tool"
+              "type": "tool",
+              "capability": "read"
             }
           ],
           "risk_indexes": {
@@ -430,6 +432,7 @@ Fields whose value is `null` are omitted from scan JSON. Consequently, a clean `
 | `entities` | array | All discovered tools, prompts, resources, and resource templates, including those without risks. |
 | `entities[].name` | string | Entity name. |
 | `entities[].type` | string | `tool`, `prompt`, `resource`, or `resource_template`. |
+| `entities[].capability` | string, optional | Effective tool capability (`read`, `write`, or `unknown`). Present on `tool` entities; omitted on prompts, resources, and resource templates. |
 | `risk_indexes` | object | Present MCP [risk indicators](risks.md#mcp-server-risks), keyed by their field names. |
 | `error` | object, optional | Server-level operational error. |
 
