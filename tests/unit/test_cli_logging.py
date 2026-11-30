@@ -9,18 +9,30 @@ to parse it as console markup, raising ``rich.errors.MarkupError`` from inside
 """
 
 import io
+import json
 import logging
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+from mcp import ClientSession
 from rich.console import Console
 
 from agent_scan.cli import setup_logging
+from agent_scan.mcp_client import get_client
+from agent_scan.models import RemoteServer
 from agent_scan.traffic_capture import _print_server_line
 from tests.unit._secret_fixtures import synthetic_secret
 
 # A payload fragment that Rich's markup parser reads as an unmatched closing
 # tag ("[/...]") — this is what crashed verbose scans.
 BRACKETED_MESSAGE = "Payload: [/c:/Users/user/.copilot/instructions, /workspace/.github/instructions]"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m|\x1b\]8;[^\x1b]*\x1b\\")
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 @pytest.fixture
@@ -123,3 +135,81 @@ def test_print_server_line_redacts_bearer_and_github_token():
     assert fake_gh_token not in rendered
     assert "**REDACTED**" in rendered
     assert "**REDACTED_SECRET_GITHUBTOKENDETECTOR**" in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_to_stderr", [False, True])
+async def test_get_client_verbose_log_redacts_custom_headers_while_forwarding_them(
+    restore_root_logger, capsys, log_to_stderr
+):
+    """get_client must redact custom header values in verbose logs while still sending them."""
+    received_headers: dict[str, str] = {}
+
+    class _HeaderEchoHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body_json = json.loads(self.rfile.read(length) or b"{}")
+            received_headers.update(dict(self.headers))
+            self.send_response(200)
+            if body_json.get("method") == "notifications/initialized":
+                self.end_headers()
+                return
+            self.send_header("Content-Type", "application/json")
+            resp = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body_json.get("id", 1),
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "serverInfo": {"name": "echo", "version": "1.0"},
+                    },
+                }
+            ).encode()
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, _fmt, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _HeaderEchoHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        setup_logging(verbose=True, log_to_stderr=log_to_stderr)
+        api_key_secret = "FAKESECRETXAPIKEY101"
+        cookie_secret = "FAKESECRETCOOKIE202"
+        auth_tok_secret = "FAKESECRETXAUTH303"
+        url_secret = "FAKESECRETURLQ404"
+        cfg = RemoteServer(
+            type="http",
+            url=f"http://127.0.0.1:{server.server_port}/mcp?token={url_secret}",
+            headers={
+                "X-API-Key": api_key_secret,
+                "Cookie": f"sid={cookie_secret}",
+                "X-Auth-Token": auth_tok_secret,
+            },
+        )
+
+        async with get_client(cfg, timeout=5) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+
+        assert cfg.headers["X-API-Key"] == api_key_secret
+        assert received_headers.get("X-API-Key") == api_key_secret
+        assert cookie_secret in (received_headers.get("Cookie") or "")
+        assert received_headers.get("X-Auth-Token") == auth_tok_secret
+    finally:
+        server.shutdown()
+        thread.join()
+
+    captured = capsys.readouterr()
+    output = _plain(captured.err if log_to_stderr else captured.out)
+    compact = "".join(output.split())
+    assert "Creating Streamable HTTP client" in output
+    assert "X-API-Key" in output
+    assert "Cookie" in output
+    assert "X-Auth-Token" in output
+    for secret in (api_key_secret, cookie_secret, auth_tok_secret, url_secret):
+        assert secret not in output
+        assert secret not in compact
