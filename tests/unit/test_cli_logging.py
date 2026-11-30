@@ -20,8 +20,9 @@ from mcp import ClientSession
 from rich.console import Console
 
 from agent_scan.cli import setup_logging
-from agent_scan.mcp_client import get_client
-from agent_scan.models import RemoteServer
+from agent_scan.inspect import get_mcp_config_per_home_directory
+from agent_scan.mcp_client import _check_server_pass, get_client
+from agent_scan.models import CandidateClient, RemoteServer
 from agent_scan.traffic_capture import _print_server_line
 from tests.unit._secret_fixtures import synthetic_secret
 
@@ -212,4 +213,118 @@ async def test_get_client_verbose_log_redacts_custom_headers_while_forwarding_th
     assert "X-Auth-Token" in output
     for secret in (api_key_secret, cookie_secret, auth_tok_secret, url_secret):
         assert secret not in output
+        assert secret not in compact
+
+
+@pytest.mark.parametrize("log_to_stderr", [False, True])
+def test_verbose_logger_exception_redacts_traceback_secrets(restore_root_logger, capsys, log_to_stderr):
+    """logger.exception tracebacks must pass through URL, header, and secret redaction."""
+    setup_logging(verbose=True, log_to_stderr=log_to_stderr)
+    logger = logging.getLogger("agent_scan.test_cli_logging")
+
+    url_secret = "FAKESECRETTBURL501"
+    bearer_secret = "FAKESECRETTBBEARER502"
+    sub_secret = "FAKESECRETTBSUB503"
+    fake_gh_token = "ghp" + "_" + (synthetic_secret(b"traceback-github-token") * 2)[:36]
+
+    try:
+        try:
+            raise ValueError(f"cause url=https://mcp.example.com/cb?token={url_secret} {BRACKETED_MESSAGE}")
+        except ValueError as cause:
+            raise RuntimeError(
+                f"Authorization: Bearer {bearer_secret} token={fake_gh_token} "
+                f"https://api.example.com/v1?key={sub_secret}"
+            ) from cause
+    except Exception:
+        logger.exception("Failed to list tools")
+
+    captured = capsys.readouterr()
+    output = _plain(captured.err if log_to_stderr else captured.out)
+    compact = "".join(output.split())
+    assert "Failed to list tools" in output
+    assert "Traceback (most recent call last):" in output
+    assert "**REDACTED**" in compact
+    assert "**REDACTED_SECRET_GITHUBTOKENDETECTOR**" in compact
+    for secret in (url_secret, bearer_secret, sub_secret, fake_gh_token):
+        assert secret not in output
+        assert secret not in compact
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_and_inspect_logger_exception_calls_redact_tracebacks(restore_root_logger, capsys, tmp_path):
+    """Real logger.exception sites in mcp_client.py and inspect.py must redact tracebacks."""
+    rpc_url_secret = "FAKESECRETRPCURL601"
+    rpc_bearer_secret = "FAKESECRETRPCBEARER602"
+    cfg_url_secret = "FAKESECRETCFGURL603"
+
+    class _FailingListHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            method = body.get("method", "")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if method == "initialize":
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
+                        "serverInfo": {"name": "demo", "version": "1.0"},
+                    },
+                }
+            elif method == "notifications/initialized":
+                self.end_headers()
+                return
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "error": {
+                        "code": -32000,
+                        "message": (
+                            f"Upstream error at https://auth.example.com/token?secret={rpc_url_secret} "
+                            f"with Authorization: Bearer {rpc_bearer_secret}"
+                        ),
+                    },
+                }
+            payload = json.dumps(resp).encode()
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, _fmt, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _FailingListHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        setup_logging(verbose=True, log_to_stderr=True)
+        await _check_server_pass(
+            RemoteServer(type="http", url=f"http://127.0.0.1:{server.server_port}/mcp"),
+            timeout=5,
+        )
+
+        # Trigger scan_mcp_config_file + inspect.py logger.exception via malformed JSON containing a secret URL
+        bad_cfg = tmp_path / "mcp.json"
+        bad_cfg.write_text(f'{{"url": "https://mcp.example.com/sse?token={cfg_url_secret}", invalid}}')
+        candidate = CandidateClient(
+            name="test-client",
+            client_exists_paths=[str(tmp_path)],
+            mcp_config_paths=[str(bad_cfg)],
+            skills_dir_paths=[],
+        )
+        await get_mcp_config_per_home_directory(candidate, tmp_path)
+    finally:
+        server.shutdown()
+        thread.join()
+
+    err = _plain(capsys.readouterr().err)
+    compact = "".join(err.split())
+    assert "Failed to list tools" in err
+    assert "Error parsing MCP config file" in err
+    for secret in (rpc_url_secret, rpc_bearer_secret, cfg_url_secret):
+        assert secret not in err
         assert secret not in compact

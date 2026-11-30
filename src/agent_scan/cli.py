@@ -70,15 +70,42 @@ class MissingIdentifierError(Exception):
 
 
 class _RedactingLogFilter(logging.Filter):
-    """Sanitize formatted log messages before any handler emits them."""
+    """Sanitize formatted log messages and tracebacks before any handler emits them."""
+
+    _formatter = logging.Formatter()
+
+    @staticmethod
+    def _redact(text: str) -> str:
+        return redact_text(redact_urls_and_headers_in_text(text)) or ""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             message = record.getMessage()
         except Exception:
             message = str(record.msg)
-        record.msg = redact_text(redact_urls_and_headers_in_text(message)) or ""
+        record.msg = self._redact(message)
         record.args = None
+
+        exc_info = record.exc_info
+        if exc_info:
+            if isinstance(exc_info, BaseException):
+                exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+            if isinstance(exc_info, tuple) and exc_info != (None, None, None):
+                try:
+                    exc_text = self._formatter.formatException(exc_info)
+                except Exception:
+                    try:
+                        exc_text = repr(exc_info)
+                    except Exception:
+                        exc_text = "<unprintable exception>"
+                record.exc_text = self._redact(exc_text)
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = self._redact(record.exc_text)
+
+        if record.stack_info:
+            record.stack_info = self._redact(str(record.stack_info))
+
         return True
 
 
@@ -97,7 +124,7 @@ def setup_logging(verbose=False, log_to_stderr=False):
         if log_to_stderr:
             # stderr logging
             stderr_console = rich.console.Console(stderr=True)
-            handler = RichHandler(markup=False, rich_tracebacks=True, console=stderr_console)
+            handler = RichHandler(markup=False, rich_tracebacks=False, console=stderr_console)
             handler.addFilter(_RedactingLogFilter())
             logging.basicConfig(
                 format="%(message)s",
@@ -108,7 +135,7 @@ def setup_logging(verbose=False, log_to_stderr=False):
             )
             root_logger.debug("Verbose mode enabled, logging initialized to stderr")
         else:  # stdout logging
-            handler = RichHandler(markup=False, rich_tracebacks=True)
+            handler = RichHandler(markup=False, rich_tracebacks=False)
             handler.addFilter(_RedactingLogFilter())
             logging.basicConfig(
                 format="%(message)s",
