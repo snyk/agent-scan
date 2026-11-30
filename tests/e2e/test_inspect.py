@@ -432,6 +432,63 @@ class TestInspectBehaviorContract:
         assert only_result(output)["servers"][0]["error"]["category"] == "server_startup"
 
     @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
+    def test_http_failure_redacts_url_query_and_custom_headers_across_outputs(
+        self, agent_scan_cmd, tmp_path, http_error_server
+    ):
+        url_secret = "FAKESECRETE2EURL901"
+        header_secret = "FAKESECRETE2EHDR902"
+        cookie_secret = "FAKESECRETE2ECOOKIE903"
+        config = tmp_path / "http-error-secrets.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "mcp": {
+                        "servers": {
+                            "broken-http": {
+                                "type": "http",
+                                "url": f"{http_error_server}?token={url_secret}",
+                                "headers": {
+                                    "X-API-Key": header_secret,
+                                    "Cookie": f"sid={cookie_secret}",
+                                },
+                            }
+                        }
+                    }
+                }
+            )
+        )
+
+        json_run, output = inspect_json(
+            agent_scan_cmd,
+            "--verbose",
+            "--dangerously-run-mcp-servers",
+            str(config),
+        )
+        print_errors_run = subprocess.run(
+            [
+                *agent_scan_cmd,
+                "inspect",
+                "--verbose",
+                "--print-errors",
+                "--dangerously-run-mcp-servers",
+                str(config),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+        assert json_run.returncode == 0
+        assert print_errors_run.returncode == 0
+        assert only_result(output)["servers"][0]["error"]["category"] == "server_startup"
+
+        combined = "".join(
+            (json_run.stdout + json_run.stderr + print_errors_run.stdout + print_errors_run.stderr).split()
+        )
+        for secret in (url_secret, header_secret, cookie_secret):
+            assert secret not in combined
+
+    @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
     def test_server_timeout_is_reported_without_aborting_inspect(self, agent_scan_cmd, tmp_path, slow_http_server):
         config = tmp_path / "slow.json"
         config.write_text(json.dumps({"mcp": {"servers": {"slow-http": {"type": "http", "url": slow_http_server}}}}))
