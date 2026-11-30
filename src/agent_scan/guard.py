@@ -1732,7 +1732,7 @@ def _parse_codex_requirements_toml(text: str) -> tuple[list[str], str | None, st
 
 
 def _detect_codex_managed_install(path: Path) -> dict | None:
-    text = path.read_text()
+    text = _read_codex_requirements_text(path)
     events, guard_command, _ = _parse_codex_requirements_toml(text)
     if not events or guard_command is None:
         return None
