@@ -657,7 +657,7 @@ class TestHookInvocationRenderers:
             "MACHINE_SERIAL": "serial'raw",
         }
 
-    def test_render_argv_windows_returns_unquoted_argv_and_inherited_environment(self):
+    def test_render_argv_windows_returns_unquoted_argv_without_environment(self):
         invocation = guard_module._HookInvocation(
             script_path=Path(r"C:\hooks\snyk-agent-guard.ps1"),
             hook_client="codex",
@@ -667,7 +667,7 @@ class TestHookInvocationRenderers:
             machine_serial="serial'raw",
         )
 
-        with patch.dict(os.environ, {"EXISTING": "value"}, clear=True), patch(f"{_G}.IS_WINDOWS", True):
+        with patch(f"{_G}.IS_WINDOWS", True):
             argv, env = guard_module._render_argv(invocation)
 
         assert argv == [
@@ -685,7 +685,7 @@ class TestHookInvocationRenderers:
             "-MachineSerial",
             "serial'raw",
         ]
-        assert env == {"EXISTING": "value"}
+        assert env is None
 
     def test_render_argv_posix_carries_discovery_fields(self):
         """The discovery trampoline forwards ``"$@"`` to ``guard discover``, so scope travels in argv."""
@@ -738,7 +738,7 @@ class TestHookInvocationRenderers:
             scope="servers",
         )
 
-        with patch.dict(os.environ, {"EXISTING": "value"}, clear=True), patch(f"{_G}.IS_WINDOWS", True):
+        with patch(f"{_G}.IS_WINDOWS", True):
             argv, env = guard_module._render_argv(invocation)
 
         assert argv == [
@@ -758,7 +758,7 @@ class TestHookInvocationRenderers:
             "-Scope",
             "servers",
         ]
-        assert env == {"EXISTING": "value"}
+        assert env is None
 
     def test_render_posix_command_preserves_empty_serial(self):
         invocation = guard_module._HookInvocation(

@@ -2156,6 +2156,8 @@ def _invoke_hook_script(
             machine_identity=machine_identity,
         )
     )
+    if env is None:
+        env = dict(os.environ)
     # This subprocess verifies the install. Its inherited agent markers do not describe a hook invocation.
     for marker in SURFACE_EVIDENCE_MARKERS.get(hook_client, ()):
         env.pop(marker, None)
@@ -2720,7 +2722,7 @@ def _render_powershell_command(invocation: _HookInvocation) -> str:
     return " ".join(parts)
 
 
-def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str]]:
+def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str] | None]:
     identity = invocation.machine_identity
     if IS_WINDOWS:
         argv = [
@@ -2751,7 +2753,7 @@ def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str]
             argv.extend(["-AgentScanCommand", invocation.agent_scan_command])
         if invocation.scope:
             argv.extend(["-Scope", invocation.scope])
-        return argv, dict(os.environ)
+        return argv, None
 
     if identity is not None:
         # The installer's environment still holds PUSH_KEY; the script must not see it.
