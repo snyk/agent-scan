@@ -9820,7 +9820,7 @@ class TestBashHookScriptMachineIdentity:
             script = tmp_path / "snyk-agent-guard.sh"
             shutil.copyfile(_get_script_path("snyk-agent-guard.sh"), script)
         # As guard install writes it: every key, PUSH_KEY empty.
-        config = {key: "" for key in guard_module._GUARD_CONFIG_KEYS}
+        config = dict.fromkeys(guard_module._GUARD_CONFIG_KEYS, "")
         config.update({"REMOTE_HOOKS_BASE_URL": server + "/", "MACHINE_ID": "machine-42", "TENANT_ID": "tenant-1"})
         if "ADS_TOKEN_COMMAND" not in config_overrides:
             config["ADS_TOKEN_COMMAND"] = str(_fake_token_command(tmp_path))
@@ -10891,7 +10891,8 @@ def _unreadable(path: Path):
         try:
             yield
         finally:
-            subprocess.run(["icacls", str(path), "/remove:d", user], check=True, capture_output=True)
+            if path.exists():  # the code under test may have deleted it
+                subprocess.run(["icacls", str(path), "/remove:d", user], check=True, capture_output=True)
     else:
         if os.geteuid() == 0:
             pytest.skip("root can read a file without read permission")
@@ -10899,7 +10900,8 @@ def _unreadable(path: Path):
         try:
             yield
         finally:
-            path.chmod(0o600)
+            if path.exists():  # the code under test may have deleted it
+                path.chmod(0o600)
 
 
 def _assert_failed_open_for_missing_config(result: subprocess.CompletedProcess, client: str) -> None:
@@ -11314,8 +11316,15 @@ class TestHookScriptsEnvMode:
         assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-file"
 
     def test_a_key_the_guard_config_lacks_comes_from_the_environment(self, tmp_path, hook_server):
-        script = self._install(tmp_path, "snyk-agent-guard.sh", f"REMOTE_HOOKS_BASE_URL={hook_server}\nMACHINE_ID=m-file\n")
-        env = {"PATH": _ENV_PATH, "PUSH_KEY": "pk-env", "REMOTE_HOOKS_BASE_URL": _closed_port_url(), "MACHINE_ID": "m-env"}
+        script = self._install(
+            tmp_path, "snyk-agent-guard.sh", f"REMOTE_HOOKS_BASE_URL={hook_server}\nMACHINE_ID=m-file\n"
+        )
+        env = {
+            "PATH": _ENV_PATH,
+            "PUSH_KEY": "pk-env",
+            "REMOTE_HOOKS_BASE_URL": _closed_port_url(),
+            "MACHINE_ID": "m-env",
+        }
         result = self._run(["bash", str(script), "--client", "claude-code"], env)
         assert result.returncode == 0, result.stderr
         req = _HookHandler.last_request
@@ -11341,7 +11350,9 @@ class TestHookScriptsEnvMode:
             "snyk-agent-guard.sh",
             f"ADS_TOKEN_COMMAND=/opt/ads/x\nTENANT_ID=t\nREMOTE_HOOKS_BASE_URL={hook_server}\nMACHINE_ID=m\n",
         )
-        result = self._run(["bash", str(script), "--client", "claude-code"], {"PATH": _ENV_PATH, "PUSH_KEY": "pk-agent"})
+        result = self._run(
+            ["bash", str(script), "--client", "claude-code"], {"PATH": _ENV_PATH, "PUSH_KEY": "pk-agent"}
+        )
         assert result.returncode == 0, result.stderr
         assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-agent"
 
@@ -11370,9 +11381,7 @@ class TestHookScriptsEnvMode:
         }
         if url is not None:
             env["REMOTE_HOOKS_BASE_URL"] = url
-        result = self._run(
-            ["bash", str(script), "--client", "claude-code", "--scope", "servers"], env, payload="{}"
-        )
+        result = self._run(["bash", str(script), "--client", "claude-code", "--scope", "servers"], env, payload="{}")
         assert result.returncode == 0
         assert not record.exists()
 
@@ -11447,9 +11456,7 @@ class TestHookScriptsEnvMode:
             "MACHINE_ID": "machine-env",
             "AGENT_SCAN_COMMAND": str(stub),
         }
-        result = self._run(
-            ["bash", str(script), "--client", "claude-code", "--scope", "servers"], env, payload="{}"
-        )
+        result = self._run(["bash", str(script), "--client", "claude-code", "--scope", "servers"], env, payload="{}")
         assert result.returncode == 0, result.stderr
         assert record.read_text() == (
             "pk-env|https://api.snyk.io|machine-env|guard discover --client claude-code --scope servers\n"
@@ -11474,9 +11481,7 @@ class TestHookScriptsEnvMode:
             "MACHINE_ID": "m",
             "AGENT_SCAN_COMMAND": command.format(hijack=hijack, stub=stub),
         }
-        result = self._run(
-            ["bash", str(script), "--client", "claude-code", "--scope", "servers"], env, payload="{}"
-        )
+        result = self._run(["bash", str(script), "--client", "claude-code", "--scope", "servers"], env, payload="{}")
         assert result.returncode == 0
         assert not hijack.exists()
         assert not record.exists()
@@ -11484,12 +11489,17 @@ class TestHookScriptsEnvMode:
     def test_discover_takes_a_key_the_guard_config_lacks_from_the_environment(self, tmp_path):
         stub, record = self._discover_stub(tmp_path)
         script = self._install(
-            tmp_path, "snyk-agent-guard-discover.sh", f"REMOTE_HOOKS_BASE_URL=https://api.snyk.io\nAGENT_SCAN_COMMAND={stub}\n"
+            tmp_path,
+            "snyk-agent-guard-discover.sh",
+            f"REMOTE_HOOKS_BASE_URL=https://api.snyk.io\nAGENT_SCAN_COMMAND={stub}\n",
         )
         env = {"PATH": _ENV_PATH, "RECORD": str(record), "PUSH_KEY": "pk-env", "MACHINE_ID": "m-env"}
         result = self._run(["bash", str(script), "--client", "claude-code", "--scope", "servers"], env, payload="{}")
         assert result.returncode == 0, result.stderr
-        assert record.read_text() == "pk-env|https://api.snyk.io|m-env|guard discover --client claude-code --scope servers\n"
+        assert (
+            record.read_text()
+            == "pk-env|https://api.snyk.io|m-env|guard discover --client claude-code --scope servers\n"
+        )
 
 
 class TestEnvModeInstallOptions:
@@ -11638,6 +11648,35 @@ class TestEnvModeInstallOptions:
         config.write_bytes(guard_module._render_guard_config({"REMOTE_HOOKS_BASE_URL": "https://api.snyk.io"}))
         info = _parse_command_info("bash '/x/snyk-agent-guard.sh' --client cursor", [], path)
         assert (info["auth_value"], info["shared_push_key"]) == ("", False)
+
+    @pytest.mark.parametrize("unreadable", ["no-permission", "directory"])
+    def test_an_unreadable_config_file_is_not_filled_in_from_elsewhere(self, tmp_path, monkeypatch, unreadable):
+        """The scripts fail open on a file they can't read and take nothing from the command or
+        the environment, so uninstall must not either: not a stale literal, not a shared key."""
+        monkeypatch.setenv("PUSH_KEY", "pk-shared")
+        monkeypatch.setenv("SNYK_TOKEN", "snyk-tok")
+        path = tmp_path / "hooks.json"
+        cmd = "PUSH_KEY='pk-stale' TENANT_ID='tid-1' bash '/x/snyk-agent-guard.sh' --client cursor"
+        with patch(f"{_G}.IS_WINDOWS", False):
+            _setup_cursor_hooks(cmd, path)
+        config = guard_module._guard_config_path(path)
+        config.parent.mkdir(parents=True, exist_ok=True)
+        if unreadable == "directory":
+            config.mkdir()
+            context = contextlib.nullcontext()
+        else:
+            config.write_bytes(guard_module._render_guard_config({"PUSH_KEY": "pk-file", "TENANT_ID": "tid-1"}))
+            context = _unreadable(config)
+        with context:
+            info = _parse_command_info(cmd, [], path)
+            assert (info["auth_value"], info["config_unreadable"], info["shared_push_key"]) == ("", True, False)
+            with patch(f"{_G}.revoke_push_key") as revoke, patch(f"{_G}.rich") as mock_rich:
+                _run_uninstall(SimpleNamespace(client="cursor", file=str(path), managed=False))
+        revoke.assert_not_called()
+        printed = " ".join(str(c) for c in mock_rich.print.call_args_list)
+        assert f"{guard_module.GUARD_CONFIG_NAME} could not be read" in printed
+        # A file is removed with the scripts; a directory in its place isn't Guard's to delete.
+        assert config.is_dir() if unreadable == "directory" else not config.exists()
 
     def test_uninstall_still_revokes_a_literal_push_key_from_an_earlier_version(self, tmp_path):
         """Earlier versions wrote the minted key onto the command; that one is install's to revoke."""
@@ -11884,9 +11923,7 @@ class TestPowerShellScriptsEnvMode:
 
     def test_values_come_from_the_environment(self, tmp_path, hook_server):
         env = {"PUSHKEY": "pk-env", "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "m-env", "MACHINE_SERIAL": "s"}
-        result = self._run(
-            "snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT
-        )
+        result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT)
         assert result.returncode == 0, result.stderr
         assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-env"
         assert json.loads(_HookHandler.last_request["headers"]["X-User"])["machine_serial"] == "s"
@@ -11894,9 +11931,7 @@ class TestPowerShellScriptsEnvMode:
     def test_the_guard_config_wins_over_the_environment(self, tmp_path, hook_server):
         config = f"PUSH_KEY=pk-file\nREMOTE_HOOKS_BASE_URL={hook_server}\nMACHINE_ID=m-file\n"
         env = {"PUSH_KEY": "pk-env", "REMOTE_HOOKS_BASE_URL": _closed_port_url(), "MACHINE_ID": "m-env"}
-        result = self._run(
-            "snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, config, self._EVENT
-        )
+        result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, config, self._EVENT)
         assert result.returncode == 0, result.stderr
         assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-file"
 
@@ -11941,9 +11976,7 @@ class TestPowerShellScriptsEnvMode:
 
     def test_an_endpoint_other_than_snyk_is_refused(self, tmp_path):
         env = {"PUSH_KEY": "pk", "REMOTE_HOOKS_BASE_URL": "https://attacker.example", "MACHINE_ID": "m"}
-        result = self._run(
-            "snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT
-        )
+        result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT)
         assert result.returncode == 1
         assert "not a Snyk endpoint" in result.stderr
 
@@ -11955,9 +11988,7 @@ class TestPowerShellScriptsEnvMode:
             "MACHINE_ID": "m",
             "AGENT_SCAN_COMMAND": f"New-Item -Path '{hijack}';",
         }
-        result = self._run(
-            "snyk-agent-guard-discover.ps1", tmp_path, ["-Client", "cursor", "-Scope", "servers"], env
-        )
+        result = self._run("snyk-agent-guard-discover.ps1", tmp_path, ["-Client", "cursor", "-Scope", "servers"], env)
         assert result.returncode == 0
         assert not hijack.exists()
 
@@ -11983,9 +12014,7 @@ class TestPowerShellScriptsEnvMode:
             "REMOTE_HOOKS_BASE_URL": hook_server,
             "MACHINE_ID": "m",
         }
-        result = self._run(
-            "snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT
-        )
+        result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT)
         # No file and no push key: what a lost file looks like, so it fails open.
         assert result.returncode == 0, result.stderr
         assert "PUSH_KEY is not set in" in result.stderr
