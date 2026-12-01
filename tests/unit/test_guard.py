@@ -1330,6 +1330,8 @@ class TestDiscoveryHookScriptFiles:
             "#!/usr/bin/env bash\nset -euo pipefail\n"
             '[[ -n "${MACHINE_ID:-}" ]] || exit 0\n'
             '[[ -n "${AGENT_SCAN_COMMAND:-}" ]] || exit 0\n'
+            "# Machine identity wins over a push key, as in snyk-agent-guard.sh.\n"
+            '[[ -z "${ADS_TOKEN_COMMAND:-}" ]] || unset PUSH_KEY PUSHKEY\n'
             'if [[ -x "$AGENT_SCAN_COMMAND" ]]; then\n'
             '  "$AGENT_SCAN_COMMAND" guard discover "$@" >/dev/null 2>&1 || true\n'
             "else\n"
@@ -1354,6 +1356,42 @@ class TestDiscoveryHookScriptFiles:
 
         assert script.current_checksum == hashlib.sha256(b"stale discovery script\n").hexdigest()
         assert script.new_checksum == hashlib.sha256(discover_script.read_bytes()).hexdigest()
+
+    @pytest.mark.parametrize(
+        "token_command, expected",
+        [("/opt/ads/ads-installer", "<unset> <unset>"), (None, "pk pk")],
+    )
+    def test_push_key_reaches_guard_discover_only_without_a_token_command(self, tmp_path, token_command, expected):
+        """Machine identity wins, so a stray push key never reaches guard discover or its token command."""
+        script = Path(guard_module.__file__).parent / "hooks" / "snyk-agent-guard-discover.sh"
+        record = tmp_path / "seen-env"
+        stub = tmp_path / "snyk-agent-scan"
+        stub.write_text(
+            f'#!/bin/bash\necho "${{PUSH_KEY-<unset>}} ${{PUSHKEY-<unset>}}" > {_shell_quote(str(record))}\n'
+        )
+        stub.chmod(0o755)
+        env = {
+            **os.environ,
+            "AGENT_SCAN_COMMAND": str(stub),
+            "MACHINE_ID": "machine-42",
+            "PUSH_KEY": "pk",
+            "PUSHKEY": "pk",
+        }
+        env.pop("ADS_TOKEN_COMMAND", None)
+        if token_command:
+            env["ADS_TOKEN_COMMAND"] = token_command
+
+        result = subprocess.run(
+            ["bash", str(script), "--client", "claude-code"],
+            input="{}",
+            text=True,
+            capture_output=True,
+            timeout=5,
+            env=env,
+        )
+
+        assert result.returncode == 0
+        assert record.read_text().strip() == expected
 
     def test_stale_absolute_command_does_not_fall_back_to_path(self, tmp_path):
         script = Path(guard_module.__file__).parent / "hooks" / "snyk-agent-guard-discover.sh"
@@ -9974,6 +10012,32 @@ class TestInstallSwitchesAuthModes:
 
         self._install(tmp_path, hook_server, machine=False, monkeypatch=monkeypatch)
         assert self._commands(tmp_path) == push_commands
+
+    def test_push_key_install_ignores_a_token_command_without_a_tenant(self, tmp_path, hook_server, monkeypatch):
+        """ADS_TOKEN_COMMAND without TENANT_ID means push-key mode; the test event must not switch modes."""
+        monkeypatch.setenv("ADS_TOKEN_COMMAND", str(_fake_token_command(tmp_path)))
+        monkeypatch.setenv("PUSH_KEY", "pk-1234")
+        args = SimpleNamespace(
+            client="claude",
+            url=hook_server,
+            tenant_id=None,
+            file=str(tmp_path / "settings.json"),
+            managed=False,
+            machine_id="machine-42",
+        )
+        with (
+            patch(f"{_G}.IS_WINDOWS", False),
+            patch(f"{_G}._send_servers_discovered_event", return_value=True),
+            patch(f"{_G}._has_success_payload", return_value=True),
+        ):
+            _run_install(args)
+
+        req = _HookHandler.last_request
+        assert req["path"] == "/hidden/agent-monitor/hooks/claude-code?version=2025-11-11"
+        assert req["headers"]["X-Client-Id"] == "pk-1234"
+        assert "Authorization" not in req["headers"]
+        assert not (tmp_path / "token-runs").exists()
+        assert all("PUSH_KEY='pk-1234'" in c for c in self._commands(tmp_path))
 
     def test_rejected_tenant_route_test_event_fails_the_install(self, tmp_path, hook_server, monkeypatch):
         """The test server answers without "success": true, as agent-monitor does for a rejected credential."""

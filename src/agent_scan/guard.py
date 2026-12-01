@@ -2759,12 +2759,16 @@ def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str]
             }
         )
     else:
-        env = {
-            **os.environ,
-            "PUSH_KEY": invocation.push_key,
-            "REMOTE_HOOKS_BASE_URL": invocation.url,
-            "MACHINE_SERIAL": invocation.machine_serial,
-        }
+        # Install chose the push key, and ADS_TOKEN_COMMAND wins in the hook script, so a leftover
+        # one in the installer's environment must not reach it.
+        env = {k: v for k, v in os.environ.items() if k != "ADS_TOKEN_COMMAND"}
+        env.update(
+            {
+                "PUSH_KEY": invocation.push_key,
+                "REMOTE_HOOKS_BASE_URL": invocation.url,
+                "MACHINE_SERIAL": invocation.machine_serial,
+            }
+        )
         if invocation.tenant_id:
             env["TENANT_ID"] = invocation.tenant_id
     if invocation.machine_id:
