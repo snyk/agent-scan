@@ -290,7 +290,7 @@ class TestExtractEnvFromCmd:
         (
             "main",
             False,
-            "PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' TENANT_ID='tenant' "
+            "ADS_TOKEN_COMMAND='' PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' TENANT_ID='tenant' "
             "MACHINE_ID='machine' MACHINE_SERIAL='' bash '/x/snyk-agent-guard.sh' --client claude-code",
         ),
         (
@@ -302,7 +302,8 @@ class TestExtractEnvFromCmd:
         (
             "discover",
             False,
-            "PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' MACHINE_ID='machine' MACHINE_SERIAL='' "
+            "ADS_TOKEN_COMMAND='' PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' MACHINE_ID='machine' "
+            "MACHINE_SERIAL='' "
             "AGENT_SCAN_COMMAND='/usr/local/bin/snyk-agent-scan' bash '/x/snyk-agent-guard-discover.sh' "
             "--client 'claude-code' --scope servers",
         ),
@@ -770,7 +771,7 @@ class TestHookInvocationRenderers:
         command = guard_module._render_posix_command(invocation)
 
         assert command == (
-            "PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' MACHINE_SERIAL='' "
+            "ADS_TOKEN_COMMAND='' PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' MACHINE_SERIAL='' "
             "bash '/hooks/snyk-agent-guard.sh' --client claude-code"
         )
 
@@ -1330,8 +1331,10 @@ class TestDiscoveryHookScriptFiles:
             "#!/usr/bin/env bash\nset -euo pipefail\n"
             '[[ -n "${MACHINE_ID:-}" ]] || exit 0\n'
             '[[ -n "${AGENT_SCAN_COMMAND:-}" ]] || exit 0\n'
-            "# Machine identity wins over a push key, as in snyk-agent-guard.sh.\n"
-            '[[ -z "${ADS_TOKEN_COMMAND:-}" ]] || unset PUSH_KEY PUSHKEY\n'
+            "# Machine identity (ADS_TOKEN_COMMAND and TENANT_ID) wins over a push key, as in snyk-agent-guard.sh.\n"
+            'if [[ -n "${ADS_TOKEN_COMMAND:-}" && -n "${TENANT_ID:-}" ]]; then\n'
+            "  unset PUSH_KEY PUSHKEY\n"
+            "fi\n"
             'if [[ -x "$AGENT_SCAN_COMMAND" ]]; then\n'
             '  "$AGENT_SCAN_COMMAND" guard discover "$@" >/dev/null 2>&1 || true\n'
             "else\n"
@@ -1358,10 +1361,17 @@ class TestDiscoveryHookScriptFiles:
         assert script.new_checksum == hashlib.sha256(discover_script.read_bytes()).hexdigest()
 
     @pytest.mark.parametrize(
-        "token_command, expected",
-        [("/opt/ads/ads-installer", "<unset> <unset>"), (None, "pk pk")],
+        "token_command, tenant_id, expected",
+        [
+            ("/opt/ads/ads-installer", "tenant-1", "<unset> <unset>"),
+            # Machine identity needs TENANT_ID too, as in guard discover; without it the push key stays.
+            ("/opt/ads/ads-installer", None, "pk pk"),
+            (None, "tenant-1", "pk pk"),
+        ],
     )
-    def test_push_key_reaches_guard_discover_only_without_a_token_command(self, tmp_path, token_command, expected):
+    def test_push_key_reaches_guard_discover_only_without_machine_identity(
+        self, tmp_path, token_command, tenant_id, expected
+    ):
         """Machine identity wins, so a stray push key never reaches guard discover or its token command."""
         script = Path(guard_module.__file__).parent / "hooks" / "snyk-agent-guard-discover.sh"
         record = tmp_path / "seen-env"
@@ -1378,8 +1388,11 @@ class TestDiscoveryHookScriptFiles:
             "PUSHKEY": "pk",
         }
         env.pop("ADS_TOKEN_COMMAND", None)
+        env.pop("TENANT_ID", None)
         if token_command:
             env["ADS_TOKEN_COMMAND"] = token_command
+        if tenant_id:
+            env["TENANT_ID"] = tenant_id
 
         result = subprocess.run(
             ["bash", str(script), "--client", "claude-code"],
@@ -1684,6 +1697,17 @@ class TestParseCommandInfo:
         cmd = "PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' bash snyk-agent-guard.sh --client c"
         info = _parse_command_info(cmd, ["Stop"])
         assert info["tenant_id"] == ""
+
+    def test_cleared_token_command_is_a_push_key_hook(self):
+        """Push-key commands clear ADS_TOKEN_COMMAND; uninstall must still find the push key to revoke."""
+        cmd = (
+            "ADS_TOKEN_COMMAND='' PUSH_KEY='pk' REMOTE_HOOKS_BASE_URL='https://api.snyk.io' TENANT_ID='tid-1' "
+            "bash snyk-agent-guard.sh --client c"
+        )
+        info = _parse_command_info(cmd, ["Stop"])
+        assert info["auth_type"] == "pushkey"
+        assert info["auth_value"] == "pk"
+        assert info["tenant_id"] == "tid-1"
 
 
 # ===================================================================
@@ -9830,6 +9854,85 @@ class TestBashHookScriptMachineIdentity:
         assert result.returncode == 0, result.stderr
         assert _HookHandler.last_request["headers"]["Authorization"] == "Bearer machine-token-123"
 
+    def test_token_command_without_a_tenant_uses_the_push_key(self, hook_server, tmp_path):
+        """Machine identity needs ADS_TOKEN_COMMAND and TENANT_ID, as in guard install and guard discover."""
+        result = self._run(hook_server, tmp_path, TENANT_ID=None, PUSH_KEY="pk-1234", REMOTE_HOOKS_BASE_URL=hook_server)
+        assert result.returncode == 0, result.stderr
+        req = _HookHandler.last_request
+        assert req["path"] == "/hidden/agent-monitor/hooks/claude-code?version=2025-11-11"
+        assert req["headers"]["X-Client-Id"] == "pk-1234"
+        assert not (tmp_path / "token-runs").exists()
+
+    @pytest.mark.parametrize("inline_tenant", [None, "tenant-1"])
+    def test_installed_push_key_command_ignores_ambient_machine_identity(self, hook_server, tmp_path, inline_tenant):
+        """The push-key command guard install writes clears ADS_TOKEN_COMMAND, so the agent's one can't switch it."""
+        invocation = guard_module._HookInvocation(
+            script_path=_get_script_path("snyk-agent-guard.sh"),
+            hook_client="claude-code",
+            push_key="pk-1234",
+            url=hook_server,
+            machine_id="machine-42",
+            tenant_id=inline_tenant or "",
+        )
+        command = guard_module._render_posix_command(invocation)
+        assert command.startswith("ADS_TOKEN_COMMAND='' PUSH_KEY='pk-1234' ")
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/local/bin",
+            "ADS_TOKEN_COMMAND": str(_fake_token_command(tmp_path)),
+            "TENANT_ID": "ambient-tenant",
+        }
+
+        result = subprocess.run(
+            ["bash", "-c", command],
+            input='{"hook_event_name":"PreToolUse","session_id":"s1"}',
+            capture_output=True,
+            text=True,
+            timeout=20,
+            env=env,
+        )
+
+        assert result.returncode == 0, result.stderr
+        req = _HookHandler.last_request
+        assert req["path"] == "/hidden/agent-monitor/hooks/claude-code?version=2025-11-11"
+        assert req["headers"]["X-Client-Id"] == "pk-1234"
+        assert "Authorization" not in req["headers"]
+        assert not (tmp_path / "token-runs").exists()
+
+    def test_installed_push_key_discovery_command_clears_the_token_command(self, tmp_path):
+        """guard discover lets machine identity win, so the push-key discovery command must clear ADS_TOKEN_COMMAND."""
+        record = tmp_path / "seen-env"
+        stub = tmp_path / "snyk-agent-scan"
+        stub.write_text(
+            f'#!/bin/bash\necho "[${{ADS_TOKEN_COMMAND-<unset>}}] ${{PUSH_KEY-<unset>}}" > {_shell_quote(str(record))}\n'
+        )
+        stub.chmod(0o755)
+        invocation = guard_module._HookInvocation(
+            script_path=_get_script_path("snyk-agent-guard-discover.sh"),
+            hook_client="claude-code",
+            push_key="pk-1234",
+            url="https://api.snyk.io",
+            machine_id="machine-42",
+            tenant_id="tenant-1",
+            agent_scan_command=str(stub),
+        )
+        env = {
+            "PATH": "/usr/bin:/bin:/usr/local/bin",
+            "ADS_TOKEN_COMMAND": "/opt/ads/stray-installer",
+            "TENANT_ID": "ambient-tenant",
+        }
+
+        result = subprocess.run(
+            ["bash", "-c", guard_module._render_posix_command(invocation)],
+            input="{}",
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert record.read_text().strip() == "[] pk-1234"
+
     def test_runs_without_push_key(self, hook_server, tmp_path):
         result = self._run(hook_server, tmp_path, PUSH_KEY=None, PUSHKEY=None)
         assert result.returncode == 0, result.stderr
@@ -10246,6 +10349,23 @@ class TestPowerShellHookScriptMachineIdentity:
         assert _HookHandler.last_request is None
         assert "TENANT_ID is required" in result.stderr
         assert not (tmp_path / "token-runs").exists()
+
+    def test_env_token_command_without_a_tenant_uses_the_push_key(self, hook_server, tmp_path):
+        """Among env vars machine identity needs ADS_TOKEN_COMMAND and TENANT_ID, as in snyk-agent-guard.sh."""
+        env = self._env(ADS_TOKEN_COMMAND=str(_fake_ps_token_command(tmp_path)), PUSH_KEY="pk-1234")
+        result = self._run(["-RemoteUrl", hook_server, "-MachineId", "machine-42"], env=env)
+
+        assert result.returncode == 0, result.stderr
+        assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-1234"
+        assert not (tmp_path / "token-runs").exists()
+
+    def test_env_token_command_without_a_tenant_or_push_key_names_the_tenant(self, hook_server, tmp_path):
+        env = self._env(ADS_TOKEN_COMMAND=str(_fake_ps_token_command(tmp_path)))
+        result = self._run(["-RemoteUrl", hook_server, "-MachineId", "machine-42"], env=env)
+
+        assert result.returncode != 0
+        assert _HookHandler.last_request is None
+        assert "TENANT_ID is required" in result.stderr
 
     def test_missing_remote_url_is_a_usage_error(self, tmp_path):
         args = ["-TokenCommand", str(_fake_ps_token_command(tmp_path)), "-TenantId", "tenant-1", "-MachineId", "m"]

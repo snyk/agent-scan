@@ -4,10 +4,10 @@
 # Supports Claude Code, Cursor, Codex, and GitHub Copilot via the --client argument.
 #
 # Usage:
-#   PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client claude-code
-#   PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client cursor
-#   PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client codex
-#   PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client github-copilot
+#   ADS_TOKEN_COMMAND='' PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client claude-code
+#   ADS_TOKEN_COMMAND='' PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client cursor
+#   ADS_TOKEN_COMMAND='' PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client codex
+#   ADS_TOKEN_COMMAND='' PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client github-copilot
 #   ADS_TOKEN_COMMAND='...' REMOTE_HOOKS_BASE_URL='...' TENANT_ID='...' bash snyk-agent-guard.sh --client cursor
 #
 # Reads a JSON payload from stdin and POSTs it (base64-encoded) to the Agent Guard endpoint.
@@ -20,10 +20,12 @@
 #                     POSTs to the tenant route on REMOTE_HOOKS_BASE_URL with the token as a bearer
 #                     token. The token command refuses any API other than the enrolled one. The
 #                     token is never logged and never put on a command line.
-# Machine identity wins: when ADS_TOKEN_COMMAND is set, the hook uses it and ignores PUSH_KEY
-# and PUSHKEY (and unsets them), so a push key in the agent's environment cannot change a machine
-# identity hook; a missing REMOTE_HOOKS_BASE_URL or TENANT_ID is then a usage error. Push-key
-# mode applies when ADS_TOKEN_COMMAND is not set. A token
+# Machine identity wins: when ADS_TOKEN_COMMAND and TENANT_ID are set, the hook uses them and
+# ignores PUSH_KEY and PUSHKEY (and unsets them); a missing REMOTE_HOOKS_BASE_URL is then a usage
+# error. Otherwise the push key is used. guard install writes each mode's auth variables into the
+# hook command, so nothing in the agent's environment can switch an installed hook: machine
+# identity commands set ADS_TOKEN_COMMAND and TENANT_ID, and push-key commands clear
+# ADS_TOKEN_COMMAND. A token
 # command that fails, times out or prints anything other than one token fails open like an
 # unreachable API; there is no fallback to the push key.
 #
@@ -247,19 +249,21 @@ hook_main() {
   [[ -n "$client" ]] || die "Missing required argument: --client <claude-code|cursor|codex|github-copilot>"
 
   local machine_identity=0 pushkey="${PUSH_KEY:-${PUSHKEY:-}}"
-  # Machine identity wins over a push key (see the header).
-  if [[ -n "${ADS_TOKEN_COMMAND:-}" ]]; then
+  # Machine identity (ADS_TOKEN_COMMAND and TENANT_ID) wins over a push key (see the header).
+  if [[ -n "${ADS_TOKEN_COMMAND:-}" && -n "${TENANT_ID:-}" ]]; then
     machine_identity=1
     pushkey=""
     unset PUSH_KEY PUSHKEY
     [[ -n "${REMOTE_HOOKS_BASE_URL:-}" ]] || die "REMOTE_HOOKS_BASE_URL environment variable is not set (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
-    [[ -n "${TENANT_ID:-}" ]] || die "TENANT_ID environment variable is not set (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
     # A bare name would be looked up in the agent's PATH.
     [[ "$ADS_TOKEN_COMMAND" == /* ]] || die "ADS_TOKEN_COMMAND must be an absolute path"
     # Tenant ids are UUIDs; one that would need escaping in the URL path is refused.
     [[ "$TENANT_ID" =~ ^[A-Za-z0-9._~-]+$ ]] || die "TENANT_ID is not a valid tenant id"
   else
     [[ -n "${REMOTE_HOOKS_BASE_URL:-}" ]] || die "REMOTE_HOOKS_BASE_URL environment variable is not set"
+    if [[ -z "$pushkey" && -n "${ADS_TOKEN_COMMAND:-}" ]]; then
+      die "TENANT_ID environment variable is not set (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
+    fi
     [[ -n "$pushkey" ]] || die "PUSH_KEY environment variable is not set"
   fi
   [[ -n "${MACHINE_ID:-}" ]] || die "MACHINE_ID environment variable is not set"

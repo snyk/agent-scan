@@ -2652,14 +2652,18 @@ class _HookInvocation(NamedTuple):
 def _render_posix_command(invocation: _HookInvocation) -> str:
     identity = invocation.machine_identity
     if identity is not None:
-        # ADS_TOKEN_COMMAND wins over a push key in the hook scripts, so no PUSH_KEY is needed here.
+        # Machine identity (ADS_TOKEN_COMMAND and TENANT_ID) wins over a push key in the hook
+        # scripts, so no PUSH_KEY is needed here.
         parts = [
             f"ADS_TOKEN_COMMAND={_shell_quote(identity.token_command)}",
             f"REMOTE_HOOKS_BASE_URL={_shell_quote(identity.base_url)}",
             f"TENANT_ID={_shell_quote(identity.tenant_id)}",
         ]
     else:
+        # Machine identity wins in the hook scripts, so clear any ADS_TOKEN_COMMAND in the agent's
+        # environment: a bogus one would switch the hook to a token command that fails.
         parts = [
+            "ADS_TOKEN_COMMAND=''",
             f"PUSH_KEY={_shell_quote(invocation.push_key)}",
             f"REMOTE_HOOKS_BASE_URL={_shell_quote(invocation.url)}",
         ]
