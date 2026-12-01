@@ -38,7 +38,7 @@ from agent_scan.agents.claude_desktop import ClaudeDesktopDiscoverer
 from agent_scan.hook_events import (
     HOOK_CLIENTS,
     INSTALL_RETRY_POLICY,
-    SURFACE_EVIDENCE_MARKERS,
+    SURFACE_MARKERS,
     RetryPolicy,
     classify_failure_detail,
     next_retry_delay,
@@ -2159,7 +2159,7 @@ def _invoke_hook_script(
     if env is None:
         env = dict(os.environ)
     # This subprocess verifies the install. Its inherited agent markers do not describe a hook invocation.
-    for marker in SURFACE_EVIDENCE_MARKERS.get(hook_client, ()):
+    for marker in SURFACE_MARKERS.get(hook_client, ()):
         env.pop(marker, None)
 
     try:

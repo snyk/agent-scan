@@ -111,15 +111,17 @@ def _run_installed_grouped_hooks(config_file, *, powershell=False):
 
 
 @pytest.mark.parametrize(
-    ("client", "filename", "marker", "value"),
+    ("client", "filename", "marker", "value", "surface"),
     [
-        ("claude", "settings.json", "CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
-        pytest.param("codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Codex Desktop", id="codex-desktop"),
-        pytest.param("codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", None, id="codex-cli"),
+        ("claude", "settings.json", "CLAUDE_CODE_ENTRYPOINT", "sdk-cli", "cli"),
+        pytest.param(
+            "codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Codex Desktop", "desktop", id="codex-desktop"
+        ),
+        pytest.param("codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", None, None, id="codex-cli"),
     ],
 )
 def test_installed_hooks_use_runtime_surface_only_after_setup(
-    client, filename, marker, value, monkeypatch, fake_hook_server, agent_scan_command, tmp_path
+    client, filename, marker, value, surface, monkeypatch, fake_hook_server, agent_scan_command, tmp_path
 ):
     config_file = tmp_path / filename
     monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", str(tmp_path))
@@ -135,7 +137,7 @@ def test_installed_hooks_use_runtime_surface_only_after_setup(
         "PreToolUse",
         "sessionStartServerDiscovery",
     ]
-    _assert_installer_and_runtime_evidence({marker: value} if value is not None else {})
+    _assert_installer_and_runtime_surface(surface)
 
 
 def test_installed_copilot_hooks_distinguish_setup_from_runtime(
@@ -185,17 +187,13 @@ def test_installed_copilot_hooks_distinguish_setup_from_runtime(
         "SessionStart",
         "sessionStartServerDiscovery",
     ]
-    _assert_installer_and_runtime_evidence(copilot_env)
+    _assert_installer_and_runtime_surface("vscode")
 
 
-def _assert_installer_and_runtime_evidence(expected):
+def _assert_installer_and_runtime_surface(expected):
     headers = [r["headers"] for r in _FakeHookServer.requests]
-    assert all("X-Agent-Surface" not in h for h in headers)
-    assert all("X-Agent-Surface-Evidence" not in h for h in headers[:2])
-    if expected:
-        assert [json.loads(h["X-Agent-Surface-Evidence"]) for h in headers[2:]] == [expected, expected]
-    else:
-        assert all("X-Agent-Surface-Evidence" not in h for h in headers[2:])
+    assert all("X-Agent-Surface-Evidence" not in h for h in headers)
+    assert [h.get("X-Agent-Surface") for h in headers] == [None, None, expected, expected]
 
 
 class TestGuardInstallE2E:
@@ -289,7 +287,7 @@ class TestGuardInstallE2E:
             "hooksConfigured",
             "hooksConfiguredServerDiscovery",
         ]
-        assert all("X-Agent-Surface-Evidence" not in request["headers"] for request in _FakeHookServer.requests)
+        assert all("X-Agent-Surface" not in request["headers"] for request in _FakeHookServer.requests)
 
         data = json.loads(config_file.read_text())
         assert "hooks" in data
@@ -322,7 +320,8 @@ class TestGuardInstallE2E:
         session_discovery = _FakeHookServer.requests[-1]
         assert session_discovery["body"]["hook_event_name"] == "sessionStartServerDiscovery"
         assert session_discovery["body"]["conversation_id"] == "e2e-conversation"
-        assert json.loads(session_discovery["headers"]["X-Agent-Surface-Evidence"]) == {"CURSOR_AGENT_SOCKET": None}
+        assert session_discovery["headers"]["X-Agent-Surface"] == "cloud"
+        assert "X-Agent-Surface-Evidence" not in session_discovery["headers"]
         assert "session_id" not in session_discovery["body"]
         assert isinstance(session_discovery["body"]["servers"], list)
         assert isinstance(session_discovery["body"]["discovery_duration_ms"], int)

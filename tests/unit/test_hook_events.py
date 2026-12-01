@@ -115,8 +115,8 @@ def test_machine_auth_posts_to_the_tenant_route_with_a_bearer_token(client):
     assert base64.b64decode(post["data"].decode().removeprefix("base64:")).decode() == payload
 
 
-@pytest.mark.parametrize(("client", "runtime_env", "expected_evidence"), HOOK_SURFACE_CASES)
-def test_discovery_distinguishes_installation_from_runtime(client, runtime_env, expected_evidence):
+@pytest.mark.parametrize(("client", "runtime_env", "expected_surface"), HOOK_SURFACE_CASES)
+def test_discovery_distinguishes_installation_from_runtime(client, runtime_env, expected_surface):
     session = _FakeSession()
     with patch.dict(os.environ, runtime_env, clear=True), _patch_session(session):
         for event in (
@@ -136,18 +136,13 @@ def test_discovery_distinguishes_installation_from_runtime(client, runtime_env, 
     assert [json.loads(post["headers"]["X-User"])["machine_serial"] for post in session.posts] == ["serial-1"] * 4
     installer_posts = session.posts[:-1]
     runtime_headers = session.posts[-1]["headers"]
-    assert all("X-Agent-Surface-Evidence" not in post["headers"] for post in installer_posts)
-    if expected_evidence:
-        wire = runtime_headers["X-Agent-Surface-Evidence"]
-        assert all(" " <= char <= "~" for char in wire)
-        assert json.loads(wire) == expected_evidence
-    else:
-        assert "X-Agent-Surface-Evidence" not in runtime_headers
-    assert all("X-Agent-Surface" not in post["headers"] for post in session.posts)
+    assert all("X-Agent-Surface-Evidence" not in post["headers"] for post in session.posts)
+    assert runtime_headers.get("X-Agent-Surface") == expected_surface
+    assert all("X-Agent-Surface" not in post["headers"] for post in installer_posts)
 
 
 @pytest.mark.parametrize("client", ["claude-code", "codex", "cursor"])
-def test_other_clients_never_send_copilot_evidence(client):
+def test_other_clients_never_send_copilot_surface(client):
     """The env describes the environment, not the caller, and it is inherited.
 
     Run another agent from a shell a Copilot session spawned and its hooks see AI_AGENT
@@ -165,6 +160,7 @@ def test_other_clients_never_send_copilot_evidence(client):
     ):
         send_hook_event("https://api.snyk.io", client, "push-key", "{}", "machine-1", machine_serial="")
 
+    assert "X-Agent-Surface" not in session.posts[0]["headers"]
     assert "X-Agent-Surface-Evidence" not in session.posts[0]["headers"]
 
 

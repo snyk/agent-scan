@@ -4201,8 +4201,8 @@ class TestHookScriptVersionPlaceholder:
 
 
 @pytest.mark.parametrize("forwarder", ["bash", "powershell"])
-@pytest.mark.parametrize(("client", "runtime_env", "expected_evidence"), HOOK_SURFACE_CASES)
-def test_hook_forwarder_sends_surface_evidence(hook_server, forwarder, client, runtime_env, expected_evidence):
+@pytest.mark.parametrize(("client", "runtime_env", "expected_surface"), HOOK_SURFACE_CASES)
+def test_hook_forwarder_sends_local_surface(hook_server, forwarder, client, runtime_env, expected_surface):
     inherited_env = dict(os.environ)
     for key in (
         "AI_AGENT",
@@ -4246,13 +4246,8 @@ def test_hook_forwarder_sends_surface_evidence(hook_server, forwarder, client, r
     assert result.returncode == 0, result.stderr
     request = _HookHandler.last_request
     assert request is not None
-    if expected_evidence:
-        wire = request["headers"]["X-Agent-Surface-Evidence"]
-        assert all(" " <= char <= "~" for char in wire)
-        assert json.loads(wire) == expected_evidence
-    else:
-        assert "X-Agent-Surface-Evidence" not in request["headers"]
-    assert "X-Agent-Surface" not in request["headers"]
+    assert request["headers"].get("X-Agent-Surface") == expected_surface
+    assert "X-Agent-Surface-Evidence" not in request["headers"]
     assert "agent_surface" not in json.loads(request["headers"]["X-User"])
 
 

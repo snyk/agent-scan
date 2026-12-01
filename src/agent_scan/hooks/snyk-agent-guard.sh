@@ -138,60 +138,47 @@ get_username() {
   printf '%s' "unknown"
 }
 
-# Encode UTF-8 independently of the caller's locale. JSON represents supplementary
-# characters as two UTF-16 escapes, which count as one character toward the limit.
-quote_surface_marker() {
-  local units unit code offset count=0 quoted=""
-  if ! units="$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16BE 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"; then
-    printf '%s' null
-    return
-  fi
-
-  for (( offset=0; offset<${#units}; offset+=4 )); do
-    unit="${units:offset:4}"
-    case "$unit" in
-      d[89ab]??) ;;  # Count the pair when its low surrogate is read.
-      *) count=$((count + 1)) ;;
-    esac
-    if (( count > 128 )); then
-      printf '%s' null
-      return
-    fi
-
-    code=$((16#$unit))
-    if (( code >= 32 && code <= 126 && code != 34 && code != 92 )); then
-      printf -v unit '%b' "\\x${unit:2}"
-      quoted+="$unit"
-    else
-      quoted+="\u$unit"
-    fi
-  done
-  printf '"%s"' "$quoted"
-}
-
-# Emit only the invoking detector's markers. An empty socket does not identify Cursor Cloud.
-get_surface_evidence() {
+# Classify only the invoking client's environment. Print a fixed label or nothing.
+get_agent_surface() {
   case "$1" in
-    claude-code) set -- CLAUDE_CODE_ENTRYPOINT ;;
-    codex) set -- CODEX_INTERNAL_ORIGINATOR_OVERRIDE ;;
-    cursor) set -- CURSOR_INVOKED_AS CURSOR_CLI_MODE CURSOR_CLI CURSOR_AGENT_SOCKET ;;
-    github-copilot) set -- AI_AGENT COPILOT_CLI ;;
-    *) return 0 ;;
+    claude-code)
+      case "${CLAUDE_CODE_ENTRYPOINT-}" in
+        cli|sdk-cli) printf '%s' cli ;;
+        claude-desktop) printf '%s' desktop ;;
+        claude-vscode) printf '%s' vscode ;;
+        *) if [[ -n "${CLAUDE_CODE_ENTRYPOINT+x}" ]]; then printf '%s' unrecognized; fi ;;
+      esac ;;
+    codex)
+      case "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE-}" in
+        'Codex Desktop') printf '%s' desktop ;;
+        codex_vscode) printf '%s' vscode ;;
+        *) if [[ -n "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE+x}" ]]; then printf '%s' unrecognized; fi ;;
+      esac ;;
+    cursor)
+      if [[ -n "${CURSOR_AGENT_SOCKET:-}" ]]; then
+        printf '%s' cloud
+      elif [[ "${CURSOR_INVOKED_AS-}" == agent || "${CURSOR_INVOKED_AS-}" == cursor-agent ]]; then
+        printf '%s' cli
+      elif [[ -n "${CURSOR_INVOKED_AS+x}" ]]; then
+        printf '%s' unrecognized
+      elif [[ "${CURSOR_CLI_MODE-}" == local ]]; then
+        printf '%s' desktop
+      elif [[ -n "${CURSOR_CLI_MODE+x}" || -n "${CURSOR_CLI+x}" ]]; then
+        printf '%s' unrecognized
+      fi ;;
+    github-copilot)
+      if [[ "${AI_AGENT-}" == github_copilot_vscode_agent ]]; then
+        printf '%s' vscode
+      elif [[ "${AI_AGENT-}" == github_copilot_app_agent ]]; then
+        printf '%s' desktop
+      elif [[ -z "${AI_AGENT+x}" && "${COPILOT_CLI-}" == 1 ]]; then
+        printf '%s' cli
+      elif [[ "${AI_AGENT-}" == github_copilot_* || -n "${COPILOT_CLI:-}" ]]; then
+        printf '%s' copilot
+      elif [[ -n "${AI_AGENT+x}" || -n "${COPILOT_CLI+x}" ]]; then
+        printf '%s' unrecognized
+      fi ;;
   esac
-  local key value fields=""
-  for key in "$@"; do
-    [[ -n "${!key+x}" ]] || continue
-    [[ "$key" != CURSOR_AGENT_SOCKET || -n "${!key}" ]] || continue
-    if [[ "$key" == CURSOR_CLI || "$key" == CURSOR_AGENT_SOCKET ]]; then
-      value=null
-    else
-      value="$(quote_surface_marker "${!key}")"
-    fi
-    fields+="${fields:+,}\"$key\":$value"
-  done
-  if [[ -n "$fields" ]]; then
-    printf '{%s}' "$fields"
-  fi
 }
 
 # Usage: fetch_access_token <deadline>
@@ -369,10 +356,10 @@ hook_main() {
     curl_args+=(-H "X-Client-Id: ${pushkey}")
   fi
   curl_args+=(--data-binary @-)
-  local evidence
-  evidence="$(get_surface_evidence "$client")"
-  if [[ -n "$evidence" ]]; then
-    curl_args+=(-H "X-Agent-Surface-Evidence: ${evidence}")
+  local surface
+  surface="$(get_agent_surface "$client")"
+  if [[ -n "$surface" ]]; then
+    curl_args+=(-H "X-Agent-Surface: ${surface}")
   fi
 
   local curl_status=0

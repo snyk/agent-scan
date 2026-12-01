@@ -279,35 +279,44 @@ try {
     } else {
         $headers["X-Client-Id"] = $PushKey
     }
-    # Preserve the difference between an empty variable and an absent variable.
+    # GetEnvironmentVariables preserves the difference between empty and absent markers.
     $surfaceEnv = [Environment]::GetEnvironmentVariables()
-    $markerNames = switch ($Client) {
-        "claude-code" { "CLAUDE_CODE_ENTRYPOINT" }
-        "codex" { "CODEX_INTERNAL_ORIGINATOR_OVERRIDE" }
-        "cursor" { "CURSOR_INVOKED_AS", "CURSOR_CLI_MODE", "CURSOR_CLI", "CURSOR_AGENT_SOCKET" }
-        "github-copilot" { "AI_AGENT", "COPILOT_CLI" }
-    }
-    $evidence = @{}
-    foreach ($name in $markerNames) {
-        $value = $surfaceEnv[$name]
-        if ($null -eq $value -or ($name -eq "CURSOR_AGENT_SOCKET" -and $value -eq "")) {
-            continue
+    $surface = switch ($Client) {
+        "claude-code" {
+            switch -CaseSensitive ($surfaceEnv["CLAUDE_CODE_ENTRYPOINT"]) {
+                { $_ -cin ("cli", "sdk-cli") } { "cli" }
+                "claude-desktop" { "desktop" }
+                "claude-vscode" { "vscode" }
+                default { if ($null -ne $_) { "unrecognized" } }
+            }
         }
-        # Count a UTF-16 surrogate pair as one Unicode code point.
-        if ($name -in ("CURSOR_CLI", "CURSOR_AGENT_SOCKET") -or
-            $value -cnotmatch '\A(?:[^\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF]){0,128}\z') {
-            $evidence[$name] = $null
-        } else {
-            $evidence[$name] = $value
+        "codex" {
+            switch -CaseSensitive ($surfaceEnv["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"]) {
+                "Codex Desktop" { "desktop" }
+                "codex_vscode" { "vscode" }
+                default { if ($null -ne $_) { "unrecognized" } }
+            }
+        }
+        "cursor" {
+            $invocation = $surfaceEnv["CURSOR_INVOKED_AS"]
+            if ($surfaceEnv["CURSOR_AGENT_SOCKET"]) { "cloud" }
+            elseif ($invocation -cin ("agent", "cursor-agent")) { "cli" }
+            elseif ($null -ne $invocation) { "unrecognized" }
+            elseif ($surfaceEnv["CURSOR_CLI_MODE"] -ceq "local") { "desktop" }
+            elseif ($null -ne $surfaceEnv["CURSOR_CLI_MODE"] -or $null -ne $surfaceEnv["CURSOR_CLI"]) { "unrecognized" }
+        }
+        "github-copilot" {
+            $agent = $surfaceEnv["AI_AGENT"]
+            $cli = $surfaceEnv["COPILOT_CLI"]
+            if ($agent -ceq "github_copilot_vscode_agent") { "vscode" }
+            elseif ($agent -ceq "github_copilot_app_agent") { "desktop" }
+            elseif ($null -eq $agent -and $cli -ceq "1") { "cli" }
+            elseif ($agent -clike "github_copilot_*" -or $cli) { "copilot" }
+            elseif ($null -ne $agent -or $null -ne $cli) { "unrecognized" }
         }
     }
-    if ($evidence.Count) {
-        # Windows PowerShell 5.1 has no ConvertTo-Json -EscapeHandling.
-        $json = ConvertTo-Json -InputObject $evidence -Compress
-        $headers["X-Agent-Surface-Evidence"] = [regex]::Replace($json, '[^\x20-\x7e]', {
-            param($match)
-            '\u{0:x4}' -f [int][char]$match.Value
-        })
+    if ($surface) {
+        $headers["X-Agent-Surface"] = $surface
     }
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
     $response = Invoke-WebRequest -Uri $url -Method POST -Body $bodyBytes -Headers $headers `

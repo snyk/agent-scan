@@ -128,7 +128,7 @@ def next_retry_delay(policy: RetryPolicy, attempt: int, started: float, now: flo
     return delay
 
 
-SURFACE_EVIDENCE_MARKERS = {
+SURFACE_MARKERS = {
     "claude-code": ("CLAUDE_CODE_ENTRYPOINT",),
     "codex": ("CODEX_INTERNAL_ORIGINATOR_OVERRIDE",),
     "cursor": ("CURSOR_INVOKED_AS", "CURSOR_CLI_MODE", "CURSOR_CLI", "CURSOR_AGENT_SOCKET"),
@@ -138,6 +138,47 @@ SURFACE_EVIDENCE_MARKERS = {
 _INSTALLER_EVENTS = frozenset(
     {"hooksConfigured", "hooksConfiguredServerDiscovery", "hooksConfiguredTestEventUnconfirmed"}
 )
+
+
+def agent_surface(hook_client: str) -> str | None:
+    """Classify the invoking client's surface without sending environment values."""
+    env = os.environ
+    if hook_client == "claude-code":
+        entrypoint = env.get("CLAUDE_CODE_ENTRYPOINT")
+        if entrypoint is None:
+            return None
+        return {"cli": "cli", "sdk-cli": "cli", "claude-desktop": "desktop", "claude-vscode": "vscode"}.get(
+            entrypoint, "unrecognized"
+        )
+    if hook_client == "codex":
+        originator = env.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+        if originator is None:
+            return None
+        return {"Codex Desktop": "desktop", "codex_vscode": "vscode"}.get(originator, "unrecognized")
+    if hook_client == "cursor":
+        if env.get("CURSOR_AGENT_SOCKET"):
+            return "cloud"
+        invocation = env.get("CURSOR_INVOKED_AS")
+        if invocation is not None:
+            return "cli" if invocation in ("agent", "cursor-agent") else "unrecognized"
+        if env.get("CURSOR_CLI_MODE") == "local":
+            return "desktop"
+        if "CURSOR_CLI_MODE" in env or "CURSOR_CLI" in env:
+            return "unrecognized"
+    if hook_client == "github-copilot":
+        agent = env.get("AI_AGENT")
+        cli = env.get("COPILOT_CLI")
+        if agent == "github_copilot_vscode_agent":
+            return "vscode"
+        if agent == "github_copilot_app_agent":
+            return "desktop"
+        if agent is None and cli == "1":
+            return "cli"
+        if (agent or "").startswith("github_copilot_") or cli:
+            return "copilot"
+        if agent is not None or cli is not None:
+            return "unrecognized"
+    return None
 
 
 def _is_installer_payload(payload: str) -> bool:
@@ -250,18 +291,8 @@ def send_hook_event(
             base_url = f"http://{base_url}"
         url = f"{base_url.rstrip('/')}{client.endpoint}?version={HOOK_VERSION}"
         headers["X-Client-Id"] = push_key
-    if not _is_installer_payload(payload):
-        evidence = {
-            key: value
-            if key not in ("CURSOR_CLI", "CURSOR_AGENT_SOCKET")
-            and len(value) <= 128
-            and not re.search(r"[\ud800-\udfff]", value)
-            else None
-            for key in SURFACE_EVIDENCE_MARKERS.get(hook_client, ())
-            if (value := os.environ.get(key)) is not None and not (key == "CURSOR_AGENT_SOCKET" and value == "")
-        }
-        if evidence:
-            headers["X-Agent-Surface-Evidence"] = json.dumps(evidence, ensure_ascii=True, separators=(",", ":"))
+    if not _is_installer_payload(payload) and (surface := agent_surface(hook_client)) is not None:
+        headers["X-Agent-Surface"] = surface
 
     try:
         return asyncio.run(_post_hook_event(url, body, headers, max_retries, retry_policy))
