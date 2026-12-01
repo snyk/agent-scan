@@ -342,7 +342,7 @@ For native pass/fail behavior, prefer [`--ci`](cli-reference.md#v06-ci-mode) ins
 
 ### `scan --json`
 
-`scan` performs local discovery and inspection, sends the discovered components to the analysis API, and prints a `ScanResponse`. The root is an object with one `scan_path_responses` array; it is not keyed by path.
+`scan` performs local discovery and inspection, sends the discovered components to the analysis API, and prints a `ScanResponse`. The root is an object with one `scan_path_responses` array; it is not keyed by path. When authenticating with a push key on a tenant with asynchronous analysis enabled, pass `--show-analysis-results` (or `--ci`) so `risk_indexes` are populated synchronously rather than returned empty after async submission (machine-identity scans submit asynchronously only).
 
 ```json
 {
