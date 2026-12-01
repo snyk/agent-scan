@@ -45,7 +45,10 @@ on a particular machine still depends on Windows successfully validating it.
 - Use the system Windows PowerShell executable and system module directory;
   require a nonempty absolute `SYSTEMROOT`, never resolve the verifier through
   `PATH`, and never load a user profile. Close verifier stdin and suppress its
-  console window so hook hosts cannot leave it waiting for input.
+  console window so hook hosts cannot leave it waiting for input. Disable module
+  auto-loading, explicitly import Security and Utility from `$PSHOME`, and call
+  their cmdlets by module-qualified names. Keep profile/cache variables such as
+  `LOCALAPPDATA`, `APPDATA` and `USERPROFILE` out of the verifier environment.
 - Pass the target path as environment data, with `-LiteralPath`, not script text.
   Server environment variables are not forwarded.
 - Keep a read handle open that denies writing and deletion while extracting
@@ -114,15 +117,25 @@ Windows CI job and skip on other platforms. Assertions on the native verified
 path include DEBUG rejection reasons and verification duration, including logs
 from the child used by the open-stdin test.
 
-Temporary PR #578 diagnostics run after these tests and print PowerShell startup,
-pinned Security-module import, and Authenticode timings for Snyk CLI and Node.
-The full verifier is also profiled with stage markers for PE extraction, import,
-Authenticode, version metadata and JSON/output, to distinguish later stalls.
-Output is visible even when the diagnostic passes; each diagnostic process has a
-60-second cap and reports errors without asserting trust. Certificate caches may
-already be warm. This does not change the production 15-second timeout or make
-native verification pass. Keep this PR in draft until Windows CI passes; remove
-the temporary diagnostic after the cause is understood.
+Temporary PR #578 diagnostics compare the fixed full verifier with a test-only
+reconstruction of the old module auto-loading behavior. Stage markers separate
+module imports, Authenticode, version metadata, JSON conversion, console writing
+and completion. Each process prints its whole-process duration and output size.
+
+A Windows-only step before the native tests opts in with
+`AGENT_SCAN_WINDOWS_COLD_DIAGNOSTIC=1` and a 120-second diagnostic cap. It measures
+the fixed full verifier first, then the legacy variant, then a fixed repeat, for
+Snyk CLI and Node. This measures the first verification in our job; OS-image trust
+caches may already exist. The normal suite skips that first-call test and retains
+the after-tests comparison with a 60-second diagnostic cap. Both diagnostics
+print even when passing and never launch the target executables.
+
+Production remains at 15 seconds. If measured cold and warm full-verifier times
+are comfortably below that, the proposed timeout is to keep 15, subject to Xujia's
+confirmation and Guard's 60-second discovery budget. The expected 1–2 second
+fixed-verifier time is a hypothesis until Windows CI measures it. Keep this PR in
+draft until Windows CI passes. Remove the temporary Windows timing diagnostic
+(including its early CI step) before merge.
 
 For a real Windows check, supply a trusted, independently obtained Snyk release:
 

@@ -50,6 +50,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/signed-pe-fixtures
           key: windows-snyk-cli-1.1309.0-659f2bb5e86a2f72e0ec880eab57b841b251fe58ef18a50733ed86c705f14cf1
+      # TEMPORARY PR #578: capture the first verifier call before tests warm trust caches.
+      - name: Temporary cold Windows verifier timing
+        if: runner.os == 'Windows'
+        env:
+          AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures
+          AGENT_SCAN_WINDOWS_COLD_DIAGNOSTIC: '1'
+        run: uv run --frozen --extra test -m pytest tests/e2e/test_windows_binary.py::test_temporary_cold_windows_verifier_timings -v -o "addopts="
       - name: Run tests
         env:
           AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures

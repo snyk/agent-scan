@@ -516,3 +516,27 @@ async def test_discovery_exception_discards_windows_verdicts(windows, tmp_path, 
     servers = await _discover_test_configs(tmp_path, monkeypatch, entries)
     assert servers[0].binary_identifier is not None
     assert windows[2].call_count == 2
+
+
+def test_verifier_disables_autoload_and_pins_security_and_utility_modules(windows, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", "untrusted module cache")
+    monkeypatch.setenv("APPDATA", "untrusted profile")
+    monkeypatch.setenv("USERPROFILE", "untrusted home")
+    assert identify(windows).binary_identifier is not None
+    args, kwargs = windows[2].call_args
+    script = args[0][-1]
+    autoload = "$PSModuleAutoLoadingPreference = 'None'"
+    security = 'Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1"'
+    utility = 'Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1"'
+    conversion = "Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress"
+    assert script.index(autoload) < script.index(security) < script.index(utility) < script.index(conversion)
+    assert "| ConvertTo-Json" not in script
+    assert {key.casefold() for key in kwargs["env"]} <= {
+        "systemroot",
+        "windir",
+        "temp",
+        "tmp",
+        "psmodulepath",
+        "agent_scan_verify_binary",
+    }
+    assert kwargs["timeout"] == 15
