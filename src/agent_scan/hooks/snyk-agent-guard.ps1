@@ -267,6 +267,41 @@ if ($machineIdentity) {
     $requestTimeout = [Math]::Max(1, $TIMEOUT_SECONDS - [int][Math]::Ceiling($stopwatch.Elapsed.TotalSeconds))
 }
 
+# GetEnvironmentVariables preserves the difference between empty and absent markers.
+function Get-AgentSurface([string]$HookClient) {
+    $surfaceEnv = [Environment]::GetEnvironmentVariables()
+    switch ($HookClient) {
+        "claude-code" {
+            $entrypoint = $surfaceEnv["CLAUDE_CODE_ENTRYPOINT"]
+            if ($null -eq $entrypoint) { return }
+            switch -CaseSensitive ($entrypoint) {
+                { $_ -cin ("cli", "sdk-cli") } { return "cli" }
+                "claude-desktop" { return "desktop" }
+                "claude-vscode" { return "vscode" }
+            }
+        }
+        "cursor" {
+            $invocation = $surfaceEnv["CURSOR_INVOKED_AS"]
+            $mode = $surfaceEnv["CURSOR_CLI_MODE"]
+            if ($surfaceEnv["CURSOR_AGENT_SOCKET"]) { return "cloud" }
+            if ($invocation -cin ("agent", "cursor-agent")) { return "cli" }
+            if ($null -eq $invocation -and $mode -ceq "local") { return "desktop" }
+            if ($null -eq $invocation -and $null -eq $mode -and $null -eq $surfaceEnv["CURSOR_CLI"]) { return }
+        }
+        "github-copilot" {
+            $agent = $surfaceEnv["AI_AGENT"]
+            $cli = $surfaceEnv["COPILOT_CLI"]
+            if ($agent -ceq "github_copilot_vscode_agent") { return "vscode" }
+            if ($agent -ceq "github_copilot_app_agent") { return "desktop" }
+            if ($null -eq $agent -and $cli -ceq "1") { return "cli" }
+            if ($agent -clike "github_copilot_*" -or $cli) { return "copilot" }
+            if ($null -eq $agent -and $null -eq $cli) { return }
+        }
+        default { return }
+    }
+    return "unrecognized"
+}
+
 # Execute request. Any failure past this point fails open; see FailOpen.
 try {
     $headers = @{
@@ -279,42 +314,7 @@ try {
     } else {
         $headers["X-Client-Id"] = $PushKey
     }
-    # GetEnvironmentVariables preserves the difference between empty and absent markers.
-    $surfaceEnv = [Environment]::GetEnvironmentVariables()
-    $surface = switch ($Client) {
-        "claude-code" {
-            switch -CaseSensitive ($surfaceEnv["CLAUDE_CODE_ENTRYPOINT"]) {
-                { $_ -cin ("cli", "sdk-cli") } { "cli" }
-                "claude-desktop" { "desktop" }
-                "claude-vscode" { "vscode" }
-                default { if ($null -ne $_) { "unrecognized" } }
-            }
-        }
-        "codex" {
-            switch -CaseSensitive ($surfaceEnv["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"]) {
-                "Codex Desktop" { "desktop" }
-                "codex_vscode" { "vscode" }
-                default { if ($null -ne $_) { "unrecognized" } }
-            }
-        }
-        "cursor" {
-            $invocation = $surfaceEnv["CURSOR_INVOKED_AS"]
-            if ($surfaceEnv["CURSOR_AGENT_SOCKET"]) { "cloud" }
-            elseif ($invocation -cin ("agent", "cursor-agent")) { "cli" }
-            elseif ($null -ne $invocation) { "unrecognized" }
-            elseif ($surfaceEnv["CURSOR_CLI_MODE"] -ceq "local") { "desktop" }
-            elseif ($null -ne $surfaceEnv["CURSOR_CLI_MODE"] -or $null -ne $surfaceEnv["CURSOR_CLI"]) { "unrecognized" }
-        }
-        "github-copilot" {
-            $agent = $surfaceEnv["AI_AGENT"]
-            $cli = $surfaceEnv["COPILOT_CLI"]
-            if ($agent -ceq "github_copilot_vscode_agent") { "vscode" }
-            elseif ($agent -ceq "github_copilot_app_agent") { "desktop" }
-            elseif ($null -eq $agent -and $cli -ceq "1") { "cli" }
-            elseif ($agent -clike "github_copilot_*" -or $cli) { "copilot" }
-            elseif ($null -ne $agent -or $null -ne $cli) { "unrecognized" }
-        }
-    }
+    $surface = Get-AgentSurface $Client
     if ($surface) {
         $headers["X-Agent-Surface"] = $surface
     }

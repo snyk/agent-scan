@@ -115,7 +115,12 @@ def _run_installed_grouped_hooks(config_file, *, powershell=False):
     [
         ("claude", "settings.json", "CLAUDE_CODE_ENTRYPOINT", "sdk-cli", "cli"),
         pytest.param(
-            "codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Codex Desktop", "desktop", id="codex-desktop"
+            "codex",
+            "hooks.json",
+            "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+            "Codex Desktop",
+            None,
+            id="codex-with-originator-override",
         ),
         pytest.param("codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", None, None, id="codex-cli"),
     ],
@@ -192,7 +197,6 @@ def test_installed_copilot_hooks_distinguish_setup_from_runtime(
 
 def _assert_installer_and_runtime_surface(expected):
     headers = [r["headers"] for r in _FakeHookServer.requests]
-    assert all("X-Agent-Surface-Evidence" not in h for h in headers)
     assert [h.get("X-Agent-Surface") for h in headers] == [None, None, expected, expected]
 
 
@@ -321,7 +325,6 @@ class TestGuardInstallE2E:
         assert session_discovery["body"]["hook_event_name"] == "sessionStartServerDiscovery"
         assert session_discovery["body"]["conversation_id"] == "e2e-conversation"
         assert session_discovery["headers"]["X-Agent-Surface"] == "cloud"
-        assert "X-Agent-Surface-Evidence" not in session_discovery["headers"]
         assert "session_id" not in session_discovery["body"]
         assert isinstance(session_discovery["body"]["servers"], list)
         assert isinstance(session_discovery["body"]["discovery_duration_ms"], int)

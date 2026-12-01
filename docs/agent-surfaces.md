@@ -2,7 +2,7 @@
 
 A hook's **client** identifies the harness and its **surface** identifies where it ran. The Python discovery sender and the standalone Bash and PowerShell hooks classify the relevant environment markers locally. Runtime hooks and discovery send a fixed label in `X-Agent-Surface`. Marker names, values, and paths stay local.
 
-Unrecognized markers produce the fixed label `unrecognized`. When the relevant markers are absent, the sender omits the header. Installation events also omit the header.
+When a supported marker is present but its value does not match a known surface, the sender reports `unrecognized`. When the markers are absent, the sender omits the header. This distinguishes an unknown marker value from a runtime without a usable signal. Installation events also omit the header.
 
 The live observations below were collected on macOS, except for the Claude Code print-mode capture labeled Docker. The diagrams show the classification rules across platforms. The tables distinguish hook captures, runtime observations, and test fixtures.
 
@@ -27,24 +27,11 @@ flowchart LR
     E -->|any other value| U["unrecognized"]
 ```
 
+The `sdk-cli` marker also appears in noninteractive `claude --print` runs, so both CLI modes use the `cli` label.
+
 ## Codex
 
-Client `codex`. Local marker `CODEX_INTERNAL_ORIGINATOR_OVERRIDE`.
-
-| Environment | Marker | Sent label | Source |
-| --- | --- | --- | --- |
-| Interactive CLI | `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` unset | Header omitted | macOS hook |
-| Codex Desktop | `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Codex Desktop` | `desktop` | macOS hook |
-| VS Code | `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=codex_vscode` | `vscode` | macOS hook |
-
-```mermaid
-flowchart LR
-    E{CODEX_INTERNAL_ORIGINATOR_OVERRIDE}
-    E -->|Codex Desktop| D["desktop"]
-    E -->|codex_vscode| V["vscode"]
-    E -->|unset| M["Omit header"]
-    E -->|any other value| U["unrecognized"]
-```
+Client `codex`. The sender omits the surface header because the originator override can be absent or supplied by a caller. The override therefore cannot reliably identify the hook surface.
 
 ## Cursor
 

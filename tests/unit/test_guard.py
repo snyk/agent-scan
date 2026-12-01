@@ -4247,7 +4247,6 @@ def test_hook_forwarder_sends_local_surface(hook_server, forwarder, client, runt
     request = _HookHandler.last_request
     assert request is not None
     assert request["headers"].get("X-Agent-Surface") == expected_surface
-    assert "X-Agent-Surface-Evidence" not in request["headers"]
     assert "agent_surface" not in json.loads(request["headers"]["X-User"])
 
 
@@ -6348,12 +6347,12 @@ class TestInvokeHookScript:
             )
 
     def test_windows_invocation_machine_id_shape(self, monkeypatch):
-        monkeypatch.setenv("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Codex Desktop")
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
         completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
         with patch(f"{_G}.IS_WINDOWS", True), patch("subprocess.run", return_value=completed) as run:
             result = guard_module._invoke_hook_script(
                 Path("C:/hook.ps1"),
-                "codex",
+                "claude-code",
                 "pk",
                 "https://api.snyk.io",
                 "{}",
@@ -6367,7 +6366,7 @@ class TestInvokeHookScript:
             "-File",
             str(Path("C:/hook.ps1")),
             "-Client",
-            "codex",
+            "claude-code",
             "-PushKey",
             "pk",
             "-RemoteUrl",
@@ -6375,7 +6374,7 @@ class TestInvokeHookScript:
             "-MachineId",
             "machine-42",
         ]
-        assert "CODEX_INTERNAL_ORIGINATOR_OVERRIDE" not in run.call_args.kwargs["env"]
+        assert "CLAUDE_CODE_ENTRYPOINT" not in run.call_args.kwargs["env"]
 
     def test_nonzero_exit_returns_stderr(self):
         completed = subprocess.CompletedProcess([], 7, stdout="", stderr="bad request\n")

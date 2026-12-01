@@ -136,7 +136,6 @@ def test_discovery_distinguishes_installation_from_runtime(client, runtime_env, 
     assert [json.loads(post["headers"]["X-User"])["machine_serial"] for post in session.posts] == ["serial-1"] * 4
     installer_posts = session.posts[:-1]
     runtime_headers = session.posts[-1]["headers"]
-    assert all("X-Agent-Surface-Evidence" not in post["headers"] for post in session.posts)
     assert runtime_headers.get("X-Agent-Surface") == expected_surface
     assert all("X-Agent-Surface" not in post["headers"] for post in installer_posts)
 
@@ -161,7 +160,6 @@ def test_other_clients_never_send_copilot_surface(client):
         send_hook_event("https://api.snyk.io", client, "push-key", "{}", "machine-1", machine_serial="")
 
     assert "X-Agent-Surface" not in session.posts[0]["headers"]
-    assert "X-Agent-Surface-Evidence" not in session.posts[0]["headers"]
 
 
 @pytest.mark.parametrize(

@@ -140,45 +140,40 @@ get_username() {
 
 # Classify only the invoking client's environment. Print a fixed label or nothing.
 get_agent_surface() {
+  local surface=""
   case "$1" in
     claude-code)
-      case "${CLAUDE_CODE_ENTRYPOINT-}" in
-        cli|sdk-cli) printf '%s' cli ;;
-        claude-desktop) printf '%s' desktop ;;
-        claude-vscode) printf '%s' vscode ;;
-        *) if [[ -n "${CLAUDE_CODE_ENTRYPOINT+x}" ]]; then printf '%s' unrecognized; fi ;;
-      esac ;;
-    codex)
-      case "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE-}" in
-        'Codex Desktop') printf '%s' desktop ;;
-        codex_vscode) printf '%s' vscode ;;
-        *) if [[ -n "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE+x}" ]]; then printf '%s' unrecognized; fi ;;
+      [[ -n "${CLAUDE_CODE_ENTRYPOINT+x}" ]] || return 0
+      case "$CLAUDE_CODE_ENTRYPOINT" in
+        cli|sdk-cli) surface=cli ;;
+        claude-desktop) surface=desktop ;;
+        claude-vscode) surface=vscode ;;
       esac ;;
     cursor)
       if [[ -n "${CURSOR_AGENT_SOCKET:-}" ]]; then
-        printf '%s' cloud
+        surface=cloud
       elif [[ "${CURSOR_INVOKED_AS-}" == agent || "${CURSOR_INVOKED_AS-}" == cursor-agent ]]; then
-        printf '%s' cli
-      elif [[ -n "${CURSOR_INVOKED_AS+x}" ]]; then
-        printf '%s' unrecognized
-      elif [[ "${CURSOR_CLI_MODE-}" == local ]]; then
-        printf '%s' desktop
-      elif [[ -n "${CURSOR_CLI_MODE+x}" || -n "${CURSOR_CLI+x}" ]]; then
-        printf '%s' unrecognized
+        surface=cli
+      elif [[ -z "${CURSOR_INVOKED_AS+x}" && "${CURSOR_CLI_MODE-}" == local ]]; then
+        surface=desktop
+      elif [[ -z "${CURSOR_INVOKED_AS+x}${CURSOR_CLI_MODE+x}${CURSOR_CLI+x}" ]]; then
+        return 0
       fi ;;
     github-copilot)
       if [[ "${AI_AGENT-}" == github_copilot_vscode_agent ]]; then
-        printf '%s' vscode
+        surface=vscode
       elif [[ "${AI_AGENT-}" == github_copilot_app_agent ]]; then
-        printf '%s' desktop
+        surface=desktop
       elif [[ -z "${AI_AGENT+x}" && "${COPILOT_CLI-}" == 1 ]]; then
-        printf '%s' cli
+        surface=cli
       elif [[ "${AI_AGENT-}" == github_copilot_* || -n "${COPILOT_CLI:-}" ]]; then
-        printf '%s' copilot
-      elif [[ -n "${AI_AGENT+x}" || -n "${COPILOT_CLI+x}" ]]; then
-        printf '%s' unrecognized
+        surface=copilot
+      elif [[ -z "${AI_AGENT+x}${COPILOT_CLI+x}" ]]; then
+        return 0
       fi ;;
+    *) return 0 ;;
   esac
+  printf '%s' "${surface:-unrecognized}"
 }
 
 # Usage: fetch_access_token <deadline>
