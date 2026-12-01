@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -210,7 +211,11 @@ def test_missing_system_powershell_does_not_fall_back_to_path(windows):
     windows[2].assert_not_called()
 
 
-@pytest.mark.parametrize("payload", [b"not json", b"{}", b"[]", b"x" * (2 * windows_binary._MAX_SIGNATURE_BYTES + 1)])
+@pytest.mark.parametrize(
+    "payload",
+    [b"not json", b"{}", b"[]", b"x" * (2 * windows_binary._MAX_SIGNATURE_BYTES + 1)],
+    ids=["not-json", "empty-object", "array", "oversized"],
+)
 def test_malformed_or_oversized_output_is_not_an_identity(windows, payload):
     windows[2].return_value.stdout = payload
     assert identify(windows, binary_identifier="previous").binary_identifier is None
@@ -222,7 +227,11 @@ def test_invalid_verification_fields_are_not_an_identity(windows, fields):
     assert identify(windows).binary_identifier is None
 
 
-@pytest.mark.parametrize("name", ["", " ", "a\x00b", "a\nb", "a" * 257])
+@pytest.mark.parametrize(
+    "name",
+    ["", " ", "a\x00b", "a\nb", "a" * 257],
+    ids=["empty", "whitespace", "nul", "newline", "too-long"],
+)
 def test_invalid_signed_name_is_not_an_identity(windows, name):
     cert = certificate()
     windows[2].return_value.stdout = output(cert, signed_data(cert, name).dump())
@@ -285,14 +294,17 @@ def test_failure_then_recovery_uses_a_fresh_verdict(windows):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Authenticode integration")
-def test_native_windows_identification_of_supplied_signed_release():
+def test_native_windows_identification_of_supplied_signed_release(caplog):
     """Optional real-file test; no executable is downloaded or launched by this test."""
     path = os.environ.get("AGENT_SCAN_TEST_SIGNED_WINDOWS_BINARY")
     expected = os.environ.get("AGENT_SCAN_TEST_WINDOWS_BINARY_ID")
     if not path or not expected:
         pytest.skip("supply a signed PE fixture and its expected publisher-qualified identity")
     server = StdioServer(command=str(Path(path).resolve()), args=["mcp", "-t", "stdio"])
-    assert check_server_signature(server).binary_identifier == expected
+    started = time.perf_counter()
+    with caplog.at_level("DEBUG"):
+        actual = check_server_signature(server).binary_identifier
+    assert actual == expected, f"elapsed={time.perf_counter() - started:.3f}s; logs={caplog.text}"
 
 
 @pytest.mark.parametrize("root", [None, "", "Windows", ".", "C:Windows"])

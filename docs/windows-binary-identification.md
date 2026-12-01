@@ -86,7 +86,17 @@ requires verification to reject it. The test never launches the downloaded
 executable. Additional native tests cover an unsigned PE, a command shim, Node,
 a catalog-only Notepad when present, and verification with an open parent stdin
 pipe. Tests copy the cached release before changing it. They run in the existing
-Windows CI job and skip on other platforms.
+Windows CI job and skip on other platforms. Assertions on the native verified
+path include DEBUG rejection reasons and verification duration, including logs
+from the child used by the open-stdin test.
+
+Temporary PR #578 diagnostics run after these tests and print PowerShell startup,
+pinned Security-module import, and Authenticode timings for Snyk CLI and Node.
+Output is visible even when the diagnostic passes; each diagnostic process has a
+60-second cap and reports errors without asserting trust. Certificate caches may
+already be warm. This does not change the production 15-second timeout or make
+native verification pass. Keep this PR in draft until Windows CI passes; remove
+the temporary diagnostic after the cause is understood.
 
 For a real Windows check, supply a trusted, independently obtained Snyk release:
 
