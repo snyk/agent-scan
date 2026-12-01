@@ -36,5 +36,7 @@ HOOK_SURFACE_CASES = [
     ),
     ("cursor", {"CURSOR_INVOKED_AS": "", "CURSOR_CLI": ""}, {"CURSOR_INVOKED_AS": "", "CURSOR_CLI": None}),
     ("cursor", {"CURSOR_AGENT_SOCKET": "/run/cursor/api.sock"}, {"CURSOR_AGENT_SOCKET": None}),
+    ("cursor", {"CURSOR_AGENT_SOCKET": ""}, {}),
+    ("cursor", {"CURSOR_AGENT_SOCKET": "", "CURSOR_INVOKED_AS": "agent"}, {"CURSOR_INVOKED_AS": "agent"}),
     ("codex", {"CURSOR_AGENT_SOCKET": "/run/cursor/api.sock"}, {}),
 ]

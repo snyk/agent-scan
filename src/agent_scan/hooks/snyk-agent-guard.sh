@@ -169,7 +169,7 @@ quote_surface_marker() {
   printf '"%s"' "$quoted"
 }
 
-# Emit only the invoking detector's markers, including present-but-empty values.
+# Emit only the invoking detector's markers. An empty socket does not identify Cursor Cloud.
 get_surface_evidence() {
   case "$1" in
     claude-code) set -- CLAUDE_CODE_ENTRYPOINT ;;
@@ -181,6 +181,7 @@ get_surface_evidence() {
   local key value fields=""
   for key in "$@"; do
     [[ -n "${!key+x}" ]] || continue
+    [[ "$key" != CURSOR_AGENT_SOCKET || -n "${!key}" ]] || continue
     if [[ "$key" == CURSOR_CLI || "$key" == CURSOR_AGENT_SOCKET ]]; then
       value=null
     else

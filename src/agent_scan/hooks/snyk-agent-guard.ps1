@@ -290,7 +290,7 @@ try {
     $evidence = @{}
     foreach ($name in $markerNames) {
         $value = $surfaceEnv[$name]
-        if ($null -eq $value) {
+        if ($null -eq $value -or ($name -eq "CURSOR_AGENT_SOCKET" -and $value -eq "")) {
             continue
         }
         # Count a UTF-16 surrogate pair as one Unicode code point.

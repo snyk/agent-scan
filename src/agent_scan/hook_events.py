@@ -258,7 +258,7 @@ def send_hook_event(
             and not re.search(r"[\ud800-\udfff]", value)
             else None
             for key in SURFACE_EVIDENCE_MARKERS.get(hook_client, ())
-            if (value := os.environ.get(key)) is not None
+            if (value := os.environ.get(key)) is not None and not (key == "CURSOR_AGENT_SOCKET" and value == "")
         }
         if evidence:
             headers["X-Agent-Surface-Evidence"] = json.dumps(evidence, ensure_ascii=True, separators=(",", ":"))
