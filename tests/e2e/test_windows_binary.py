@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_scan import windows_binary
 from agent_scan.models import StdioServer
 from agent_scan.signed_binary import check_server_signature
 
@@ -214,6 +215,43 @@ try {
 """
 
 
+def _temporary_full_verifier_script():
+    # Profile the full production script too: the isolated trust check may finish
+    # quickly while metadata extraction, JSON serialization or output still stalls.
+    script = windows_binary._VERIFY_SCRIPT.replace(
+        "$stream = $null", "$diagClock = [Diagnostics.Stopwatch]::StartNew()\n$stream = $null", 1
+    )
+
+    def marker(stage):
+        return (
+            f"[Console]::Error.WriteLine('full_stage={stage} elapsed=' + "
+            "$diagClock.Elapsed.TotalSeconds.ToString('F3', [Globalization.CultureInfo]::InvariantCulture))\n"
+        )
+
+    filename = "[Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename"
+    script = script.replace("original_filename = " + filename, "original_filename = $diagFilename", 1)
+    script = script.replace(
+        "[Console]::Out.Write((@{",
+        marker("version_info")
+        + "$diagFilename = "
+        + filename
+        + "\n"
+        + marker("json_and_output")
+        + "[Console]::Out.Write((@{",
+        1,
+    )
+    for anchor, stage in [
+        ("$path = $env:AGENT_SCAN_VERIFY_BINARY", "open_and_pe_headers"),
+        ("$signature = $reader.ReadBytes($length - 8)", "read_certificate"),
+        ('Import-Module "$PSHOME', "import"),
+        ("$verified = Microsoft.PowerShell.Security", "authenticode"),
+        ("if ($verified.Status -ne 'Valid')", "authenticode_returned"),
+        ("} catch { exit 20 }", "output_returned"),
+    ]:
+        script = script.replace(anchor, marker(stage) + anchor, 1)
+    return script
+
+
 def test_temporary_windows_verifier_timings(signed_release, capsys):
     """Diagnostic only: report timing/errors without a pass/fail trust assertion."""
     system_root = Path(os.environ.get("SYSTEMROOT", ""))
@@ -231,6 +269,7 @@ def test_temporary_windows_verifier_timings(signed_release, capsys):
             for stage, script in (
                 ("startup", "[Console]::Out.WriteLine('startup_ready')"),
                 ("import_and_authenticode", _TEMPORARY_TIMING_SCRIPT),
+                ("full_verifier", _temporary_full_verifier_script()),
             ):
                 started = time.perf_counter()
                 try:
@@ -256,6 +295,9 @@ def test_temporary_windows_verifier_timings(signed_release, capsys):
                     f"TEMPORARY PR578 {label} {stage}: process_seconds={time.perf_counter() - started:.3f} {outcome}",
                     flush=True,
                 )
-                print(stdout[:4096].decode("utf-8", errors="replace"), flush=True)
+                if stage == "full_verifier":
+                    print(f"full_verifier_stdout_bytes={len(stdout)}", flush=True)
+                else:
+                    print(stdout[:4096].decode("utf-8", errors="replace"), flush=True)
                 if stderr:
                     print(f"diagnostic_stderr={stderr[:1024].decode('utf-8', errors='replace')}", flush=True)

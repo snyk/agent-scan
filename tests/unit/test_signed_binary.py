@@ -30,7 +30,7 @@ def test_check_server_signature_resolves_named_binary_from_path(tmp_path, monkey
     binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
-    server = StdioServer(command="snyk", args=["mcp", "-t", "stdio"])
+    server = StdioServer(command="snyk", args=["mcp", "-t", "stdio"], env={"Path": "client-path"})
     details = "\n".join(
         (
             "Identifier=com.snyk.cli",
