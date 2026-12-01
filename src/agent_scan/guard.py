@@ -2101,7 +2101,12 @@ def _uninstall_single_client(client: str, args, managed: bool) -> None:
     _remove_hook_script(client, config_path)
 
     # Try to revoke the push key
-    if info and info.get("shared_push_key"):
+    if info and info.get("config_unreadable"):
+        rich.print(
+            f"[dim]   Push key was not revoked: {GUARD_CONFIG_NAME} could not be read. "
+            "Revoke it in Snyk if nothing else uses it.[/dim]"
+        )
+    elif info and info.get("shared_push_key"):
         # The key came from the hooks' environment. Install never minted it, and in cloud-agent
         # or plugin setups every machine usually shares it, so revoking it here would break them.
         rich.print(
@@ -2867,7 +2872,24 @@ def _parse_command_info(cmd: str, events: list[str], config_path: Path) -> dict:
     in for with its own. Machine identity is taken from the file or a literal only, as the
     scripts never take it from the environment.
     """
-    file_values = _read_guard_config(_guard_config_path(config_path))
+    guard_config_path = _guard_config_path(config_path)
+    file_values: dict[str, str] = {}
+    if guard_config_path.exists():
+        try:
+            file_values = _parse_guard_config(guard_config_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            # The scripts fail open on a file they can't read and take nothing from elsewhere,
+            # so its values are unknown here too: nothing to revoke, and no fallback.
+            return {
+                "host": "unknown",
+                "auth_type": "pushkey",
+                "auth_value": "",
+                "tenant_id": "",
+                "url": DEFAULT_REMOTE_URL,
+                "events": events,
+                "shared_push_key": False,
+                "config_unreadable": True,
+            }
     values: dict[str, str] = {}
     from_environment: set[str] = set()
     for key in _PS_PARAM_MAP:
@@ -2906,6 +2928,7 @@ def _parse_command_info(cmd: str, events: list[str], config_path: Path) -> dict:
         # A key from the hooks' environment was never minted by install, and in cloud-agent or
         # plugin setups is usually shared by every machine, so uninstall must not revoke it.
         "shared_push_key": bool(push_key) and "PUSH_KEY" in from_environment,
+        "config_unreadable": False,
     }
 
 
@@ -3211,7 +3234,10 @@ def _remove_hook_script(client: str, config_path: Path) -> None:
         _discover_script_path(config_path),
         _guard_config_path(config_path),
     ):
-        if dest.exists():
+        if dest.is_dir() and not dest.is_symlink():
+            # Not something install writes, so it isn't uninstall's to delete.
+            rich.print(f"[yellow]Warning:[/yellow] {dest} is a directory, not Agent Guard's file; left in place")
+        elif dest.exists() or dest.is_symlink():
             dest.unlink()
             rich.print(f"[green]\u2713[/green]  Removed hook script [dim]{dest}[/dim]")
             removed_any = True
