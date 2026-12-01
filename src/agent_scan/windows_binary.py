@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _VERIFY_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$PSModuleAutoLoadingPreference = 'None'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $stream = $null
 try {
@@ -62,6 +63,7 @@ try {
     if ($reader.ReadUInt16() -ne 0x200 -or $reader.ReadUInt16() -ne 2) { exit 1 }
     $signature = $reader.ReadBytes($length - 8)
     Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
     $verified = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $path
     if ($verified.Status -ne 'Valid') { exit 11 }
     if ($verified.SignatureType -ne 'Authenticode') { exit 12 }
@@ -70,7 +72,7 @@ try {
         certificate = [Convert]::ToBase64String($verified.SignerCertificate.RawData)
         signature = [Convert]::ToBase64String($signature)
         original_filename = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename
-    } | ConvertTo-Json -Compress))
+    } | Microsoft.PowerShell.Utility\ConvertTo-Json -Compress))
 } catch { exit 20 }
 finally { if ($null -ne $stream) { $stream.Dispose() } }
 """

@@ -189,7 +189,8 @@ def test_renamed_node_is_rejected_by_verified_original_filename(tmp_path, caplog
 
 
 # TEMPORARY PR #578 diagnostic: remove after the Windows timing investigation.
-# Keep this last so it cannot warm the certificate cache before the real assertions.
+# The normal-suite diagnostic stays last. A separate temporary CI step explicitly
+# opts into the first-call measurement before native tests.
 _TEMPORARY_TIMING_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -215,12 +216,22 @@ try {
 """
 
 
-def _temporary_full_verifier_script():
+def _temporary_full_verifier_script(*, legacy_autoload=False):
     # Profile the full production script too: the isolated trust check may finish
     # quickly while metadata extraction, JSON serialization or output still stalls.
     script = windows_binary._VERIFY_SCRIPT.replace(
         "$stream = $null", "$diagClock = [Diagnostics.Stopwatch]::StartNew()\n$stream = $null", 1
     )
+
+    if legacy_autoload:
+        # Reconstruct the pre-fix script only for an A/B timing comparison.
+        script = script.replace("$PSModuleAutoLoadingPreference = 'None'\n", "", 1)
+        script = script.replace(
+            '    Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1"\n',
+            "",
+            1,
+        )
+        script = script.replace("Microsoft.PowerShell.Utility\\ConvertTo-Json", "ConvertTo-Json", 1)
 
     def marker(stage):
         return (
@@ -232,18 +243,17 @@ def _temporary_full_verifier_script():
     script = script.replace("original_filename = " + filename, "original_filename = $diagFilename", 1)
     script = script.replace(
         "[Console]::Out.Write((@{",
-        marker("version_info")
-        + "$diagFilename = "
-        + filename
-        + "\n"
-        + marker("json_and_output")
-        + "[Console]::Out.Write((@{",
+        marker("version_info") + "$diagFilename = " + filename + "\n" + marker("json_conversion") + "$diagJson = (@{",
         1,
+    )
+    script = script.replace(
+        " -Compress))", " -Compress)\n" + marker("console_write") + "[Console]::Out.Write($diagJson)", 1
     )
     for anchor, stage in [
         ("$path = $env:AGENT_SCAN_VERIFY_BINARY", "open_and_pe_headers"),
         ("$signature = $reader.ReadBytes($length - 8)", "read_certificate"),
-        ('Import-Module "$PSHOME', "import"),
+        ('Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Security', "import_security"),
+        ('Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Utility', "import_utility"),
         ("$verified = Microsoft.PowerShell.Security", "authenticode"),
         ("if ($verified.Status -ne 'Valid')", "authenticode_returned"),
         ("} catch { exit 20 }", "output_returned"),
@@ -252,13 +262,31 @@ def _temporary_full_verifier_script():
     return script
 
 
-def test_temporary_windows_verifier_timings(signed_release, capsys):
+def _run_temporary_windows_verifier_timings(signed_release, capsys, *, cold):
     """Diagnostic only: report timing/errors without a pass/fail trust assertion."""
     system_root = Path(os.environ.get("SYSTEMROOT", ""))
     powershell_home = system_root / "System32" / "WindowsPowerShell" / "v1.0"
     powershell = powershell_home / "powershell.exe"
+    timeout = 120 if cold else 60
+    phase = "before-tests" if cold else "after-tests"
+    if cold:
+        # The fixed full verifier must run first; standalone trust probes would warm it.
+        probes = [
+            ("full_verifier_fixed_first", _temporary_full_verifier_script()),
+            ("full_verifier_legacy_autoload", _temporary_full_verifier_script(legacy_autoload=True)),
+            ("full_verifier_fixed_repeat", _temporary_full_verifier_script()),
+        ]
+    else:
+        probes = [
+            ("startup", "[Console]::Out.WriteLine('startup_ready')"),
+            ("import_and_authenticode", _TEMPORARY_TIMING_SCRIPT),
+            ("full_verifier_legacy_autoload", _temporary_full_verifier_script(legacy_autoload=True)),
+            ("full_verifier_fixed", _temporary_full_verifier_script()),
+        ]
     with capsys.disabled():
-        print("TEMPORARY PR578 timings: runs after native tests; certificate caches may already be warm.", flush=True)
+        print(
+            f"TEMPORARY PR578 {phase}: diagnostic_cap={timeout}s; OS image trust caches may already exist.", flush=True
+        )
         for label, target in (("snyk", str(signed_release)), ("node", shutil.which("node.exe"))):
             if not system_root.is_absolute() or not powershell.is_file() or target is None:
                 print(f"TEMPORARY PR578 {label}: diagnostic_unavailable", flush=True)
@@ -266,11 +294,7 @@ def test_temporary_windows_verifier_timings(signed_release, capsys):
             env = {k: v for k, v in os.environ.items() if k.lower() in {"systemroot", "windir", "temp", "tmp"}}
             env["PSModulePath"] = str(powershell_home / "Modules")
             env["AGENT_SCAN_VERIFY_BINARY"] = target
-            for stage, script in (
-                ("startup", "[Console]::Out.WriteLine('startup_ready')"),
-                ("import_and_authenticode", _TEMPORARY_TIMING_SCRIPT),
-                ("full_verifier", _temporary_full_verifier_script()),
-            ):
+            for stage, script in probes:
                 started = time.perf_counter()
                 try:
                     result = subprocess.run(
@@ -280,24 +304,42 @@ def test_temporary_windows_verifier_timings(signed_release, capsys):
                         creationflags=subprocess.CREATE_NO_WINDOW,
                         capture_output=True,
                         # Diagnostic cap only. Production still uses 15 seconds.
-                        timeout=60,
+                        timeout=timeout,
                         check=False,
                     )
                     outcome = f"exit={result.returncode}"
                     stdout, stderr = result.stdout, result.stderr
                 except subprocess.TimeoutExpired as error:
-                    outcome = "diagnostic_timeout_60s"
+                    outcome = f"diagnostic_timeout_{timeout}s"
                     stdout, stderr = error.output or b"", error.stderr or b""
                 except OSError as error:
                     outcome = f"diagnostic_error={type(error).__name__}"
                     stdout, stderr = b"", b""
                 print(
-                    f"TEMPORARY PR578 {label} {stage}: process_seconds={time.perf_counter() - started:.3f} {outcome}",
+                    f"TEMPORARY PR578 {phase} {label} {stage}: process_seconds={time.perf_counter() - started:.3f} {outcome}",
                     flush=True,
                 )
-                if stage == "full_verifier":
+                if stage.startswith("full_verifier"):
                     print(f"full_verifier_stdout_bytes={len(stdout)}", flush=True)
+                    if stdout:
+                        try:
+                            fields = json.loads(stdout)
+                            print(f"full_verifier_json_fields={sorted(fields)}", flush=True)
+                        except (ValueError, TypeError):
+                            print("full_verifier_invalid_json", flush=True)
                 else:
                     print(stdout[:4096].decode("utf-8", errors="replace"), flush=True)
                 if stderr:
                     print(f"diagnostic_stderr={stderr[:1024].decode('utf-8', errors='replace')}", flush=True)
+
+
+def test_temporary_windows_verifier_timings(signed_release, capsys):
+    _run_temporary_windows_verifier_timings(signed_release, capsys, cold=False)
+
+
+@pytest.mark.skipif(
+    os.environ.get("AGENT_SCAN_WINDOWS_COLD_DIAGNOSTIC") != "1",
+    reason="temporary first-call diagnostic runs only in its separate CI step",
+)
+def test_temporary_cold_windows_verifier_timings(signed_release, capsys):
+    _run_temporary_windows_verifier_timings(signed_release, capsys, cold=True)
