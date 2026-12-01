@@ -8,7 +8,7 @@
 #   PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client cursor
 #   PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client codex
 #   PUSH_KEY='...' REMOTE_HOOKS_BASE_URL='...' bash snyk-agent-guard.sh --client github-copilot
-#   PUSH_KEY= PUSHKEY= ADS_TOKEN_COMMAND='...' REMOTE_HOOKS_BASE_URL='...' TENANT_ID='...' bash snyk-agent-guard.sh --client cursor
+#   ADS_TOKEN_COMMAND='...' REMOTE_HOOKS_BASE_URL='...' TENANT_ID='...' bash snyk-agent-guard.sh --client cursor
 #
 # Reads a JSON payload from stdin and POSTs it (base64-encoded) to the Agent Guard endpoint.
 #
@@ -20,11 +20,10 @@
 #                     POSTs to the tenant route on REMOTE_HOOKS_BASE_URL with the token as a bearer
 #                     token. The token command refuses any API other than the enrolled one. The
 #                     token is never logged and never put on a command line.
-# A push key wins: when PUSH_KEY (or PUSHKEY) is set, the hook uses it and ignores
-# ADS_TOKEN_COMMAND, so one in the agent's environment cannot change a push-key hook. Machine
-# identity applies when no push key is set and ADS_TOKEN_COMMAND is; a missing value is then a
-# usage error. guard install's machine identity commands set PUSH_KEY and
-# PUSHKEY empty, so a push key in the agent's environment cannot change them either. A token
+# Machine identity wins: when ADS_TOKEN_COMMAND is set, the hook uses it and ignores PUSH_KEY
+# and PUSHKEY (and unsets them), so a push key in the agent's environment cannot change a machine
+# identity hook; a missing REMOTE_HOOKS_BASE_URL or TENANT_ID is then a usage error. Push-key
+# mode applies when ADS_TOKEN_COMMAND is not set. A token
 # command that fails, times out or prints anything other than one token fails open like an
 # unreachable API; there is no fallback to the push key.
 #
@@ -248,10 +247,11 @@ hook_main() {
   [[ -n "$client" ]] || die "Missing required argument: --client <claude-code|cursor|codex|github-copilot>"
 
   local machine_identity=0 pushkey="${PUSH_KEY:-${PUSHKEY:-}}"
-  # A push key wins over ADS_TOKEN_COMMAND (see the header), so only the push key decides a
-  # push-key hook.
-  if [[ -z "$pushkey" && -n "${ADS_TOKEN_COMMAND:-}" ]]; then
+  # Machine identity wins over a push key (see the header).
+  if [[ -n "${ADS_TOKEN_COMMAND:-}" ]]; then
     machine_identity=1
+    pushkey=""
+    unset PUSH_KEY PUSHKEY
     [[ -n "${REMOTE_HOOKS_BASE_URL:-}" ]] || die "REMOTE_HOOKS_BASE_URL environment variable is not set (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
     [[ -n "${TENANT_ID:-}" ]] || die "TENANT_ID environment variable is not set (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
     # A bare name would be looked up in the agent's PATH.

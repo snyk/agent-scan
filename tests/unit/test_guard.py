@@ -9317,7 +9317,6 @@ class TestMachineIdentityCommands:
             (
                 "main",
                 False,
-                "PUSH_KEY='' PUSHKEY='' "
                 "ADS_TOKEN_COMMAND='/Users/me/.local/bin/ads-installer' REMOTE_HOOKS_BASE_URL='https://api.eu.snyk.io' "
                 "TENANT_ID='tenant' MACHINE_ID='machine' MACHINE_SERIAL='' "
                 "bash '/x/snyk-agent-guard.sh' --client claude-code",
@@ -9332,7 +9331,6 @@ class TestMachineIdentityCommands:
             (
                 "discover",
                 False,
-                "PUSH_KEY='' PUSHKEY='' "
                 "ADS_TOKEN_COMMAND='/Users/me/.local/bin/ads-installer' REMOTE_HOOKS_BASE_URL='https://api.eu.snyk.io' "
                 "TENANT_ID='tenant' MACHINE_ID='machine' MACHINE_SERIAL='' "
                 "AGENT_SCAN_COMMAND='/usr/local/bin/snyk-agent-scan' "
@@ -9382,9 +9380,10 @@ class TestMachineIdentityCommands:
                 )
 
         assert command == expected
-        # No push key value: POSIX commands only clear PUSH_KEY/PUSHKEY, since a push key wins.
+        # ADS_TOKEN_COMMAND wins over a push key in the hook scripts, so no PUSH_KEY at all.
         assert "PushKey" not in command
-        assert "PUSH_KEY" not in command.replace("PUSH_KEY='' PUSHKEY='' ", "")
+        assert "PUSH_KEY" not in command
+        assert "PUSHKEY" not in command
         assert _is_agent_scan_command(command)
         info = _parse_command_info(command, ["Stop"])
         assert info["auth_type"] == "machine"
@@ -9715,9 +9714,6 @@ class TestBashHookScriptMachineIdentity:
     def _run(self, server, tmp_path, script=None, client="claude-code", **env_overrides):
         env = {
             "PATH": "/usr/bin:/bin:/usr/local/bin",
-            # The installed command clears PUSH_KEY and PUSHKEY, since a push key wins.
-            "PUSH_KEY": "",
-            "PUSHKEY": "",
             "REMOTE_HOOKS_BASE_URL": server + "/",
             "MACHINE_ID": "machine-42",
             "TENANT_ID": "tenant-1",
@@ -9758,11 +9754,31 @@ class TestBashHookScriptMachineIdentity:
         assert "stray-pk" not in argv
         assert "machine-token-123" not in result.stderr + result.stdout
 
-    def test_push_key_wins_over_an_ambient_token_command(self, hook_server, tmp_path):
-        """An ADS_TOKEN_COMMAND in the agent's environment cannot change a push-key hook."""
+    @pytest.mark.parametrize("name", ["PUSH_KEY", "PUSHKEY"])
+    def test_token_command_wins_over_an_ambient_push_key(self, hook_server, tmp_path, name):
+        """A push key in the agent's environment cannot change a machine identity hook."""
+        bin_dir, curl_log = self._recording_curl(tmp_path)
+        result = self._run(hook_server, tmp_path, PATH=f"{bin_dir}:/usr/bin:/bin:/usr/local/bin", **{name: "stray-pk"})
+        assert result.returncode == 0, result.stderr
+        req = _HookHandler.last_request
+        assert req["path"] == "/hidden/tenants/tenant-1/agent-monitor/hooks/claude-code?version=2025-11-11"
+        assert req["headers"]["Authorization"] == "Bearer machine-token-123"
+        assert "X-Client-Id" not in req["headers"]
+        assert "stray-pk" not in json.dumps(req["headers"])
+        assert "stray-pk" not in curl_log.read_text()
+
+    def test_commands_installed_with_empty_push_keys_still_use_machine_identity(self, hook_server, tmp_path):
+        """Hooks installed by older versions set PUSH_KEY='' PUSHKEY='' before ADS_TOKEN_COMMAND."""
+        result = self._run(hook_server, tmp_path, PUSH_KEY="", PUSHKEY="")
+        assert result.returncode == 0, result.stderr
+        assert _HookHandler.last_request["headers"]["Authorization"] == "Bearer machine-token-123"
+
+    def test_push_key_without_a_token_command(self, hook_server, tmp_path):
         # No trailing slash here: the push-key route does not strip one, and http.server would
         # hide the resulting "//" by collapsing it.
-        result = self._run(hook_server, tmp_path, PUSH_KEY="pk-1234", REMOTE_HOOKS_BASE_URL=hook_server)
+        result = self._run(
+            hook_server, tmp_path, ADS_TOKEN_COMMAND=None, PUSH_KEY="pk-1234", REMOTE_HOOKS_BASE_URL=hook_server
+        )
         assert result.returncode == 0, result.stderr
         req = _HookHandler.last_request
         assert req["path"] == "/hidden/agent-monitor/hooks/claude-code?version=2025-11-11"
@@ -9952,7 +9968,8 @@ class TestInstallSwitchesAuthModes:
         assert "X-Client-Id" not in test_event["headers"]
         machine_commands = self._commands(tmp_path)
         assert len(machine_commands) == len(push_commands)
-        assert all(c.startswith("PUSH_KEY='' PUSHKEY='' ADS_TOKEN_COMMAND=") for c in machine_commands)
+        assert all(c.startswith("ADS_TOKEN_COMMAND=") for c in machine_commands)
+        assert not any("PUSH_KEY" in c or "PUSHKEY" in c for c in machine_commands)
         assert not any("pk-1234" in c or "installer-pk" in c for c in machine_commands)
 
         self._install(tmp_path, hook_server, machine=False, monkeypatch=monkeypatch)
@@ -10258,11 +10275,12 @@ class TestPowerShellDiscoveryHookScriptMachineIdentity:
         assert seen["TENANT_ID"] == "tenant-1"
         assert seen["REMOTE_HOOKS_BASE_URL"] == "https://api.eu.snyk.io"
         assert seen["MACHINE_ID"] == "machine-42"
-        # `guard discover` lets a push key win, so the agent's one must not reach it.
+        # The script clears the agent's push key, so a machine identity hook never passes one on.
         assert seen["PUSH_KEY"] is None
         assert seen["PUSHKEY"] is None
 
     def test_push_key_hook_keeps_its_push_key(self, tmp_path):
+        """`guard discover` lets machine identity win, so the agent's ADS_TOKEN_COMMAND must not reach it."""
         stub, record = self._env_recording_stub(tmp_path)
         args = [
             "-AgentScanCommand", str(stub),
@@ -10270,7 +10288,7 @@ class TestPowerShellDiscoveryHookScriptMachineIdentity:
             "-RemoteUrl", "https://api.eu.snyk.io",
             "-MachineId", "machine-42",
         ]  # fmt: skip
-        result = self._run(args, {k: v for k, v in os.environ.items() if k != "ADS_TOKEN_COMMAND"})
+        result = self._run(args, {**os.environ, "ADS_TOKEN_COMMAND": "/opt/ads/stray-installer"})
 
         assert result.returncode == 0, result.stderr
         seen = json.loads(record.read_text())
@@ -10282,7 +10300,7 @@ class TestRunDiscoverMachineIdentity:
     @pytest.fixture(autouse=True)
     def _env(self, monkeypatch):
         monkeypatch.setenv("MACHINE_ID", "machine-42")
-        monkeypatch.setenv("PUSH_KEY", "")  # the machine identity hook command clears it
+        monkeypatch.delenv("PUSH_KEY", raising=False)
         monkeypatch.setenv("ADS_TOKEN_COMMAND", _TOKEN_COMMAND)
         monkeypatch.setenv("TENANT_ID", "tenant-1")
         monkeypatch.setenv("REMOTE_HOOKS_BASE_URL", "https://api.eu.snyk.io")
@@ -10321,8 +10339,22 @@ class TestRunDiscoverMachineIdentity:
         discover.assert_not_called()
         send.assert_not_called()
 
-    def test_push_key_wins_over_ambient_machine_values(self, monkeypatch):
-        """A push-key hook's discovery keeps the push key when ADS_TOKEN_COMMAND leaks in from the agent."""
+    def test_token_command_wins_over_an_ambient_push_key(self, monkeypatch):
+        """A PUSH_KEY in the agent's environment cannot change a machine identity hook's discovery."""
+        monkeypatch.setenv("PUSH_KEY", "stray-pk")
+        with (
+            patch(f"{_G}.fetch_access_token", return_value="tok") as fetch,
+            patch(f"{_G}._discover_servers_payload", return_value=[]),
+            patch(f"{_G}.send_hook_event", return_value=(True, "")) as send,
+            patch(f"{_G}.rich"),
+        ):
+            assert guard_module.run_guard(self._args()) == 0
+        fetch.assert_called_once()
+        assert send.call_args.args[2] == ""
+        assert send.call_args.kwargs["machine_auth"].access_token == "tok"
+
+    def test_push_key_used_when_the_token_command_has_no_tenant(self, monkeypatch):
+        """Machine identity needs TENANT_ID too; without it a push-key hook's discovery keeps the push key."""
         monkeypatch.setenv("PUSH_KEY", "pk-1234")
         monkeypatch.delenv("TENANT_ID")
         with (

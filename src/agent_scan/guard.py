@@ -574,11 +574,11 @@ def _read_hook_payload() -> str:
 
 
 def _run_discover(args) -> int:
-    # A push key wins, as in the hook scripts: an ADS_TOKEN_COMMAND in the agent's environment
-    # must not change a push-key hook. Machine identity hooks set PUSH_KEY empty.
-    push_key = os.environ.get("PUSH_KEY", "")
+    # Machine identity wins, as in the hook scripts: a PUSH_KEY in the agent's environment must
+    # not change a machine identity hook.
     url = getattr(args, "url", None) or os.environ.get("REMOTE_HOOKS_BASE_URL") or DEFAULT_REMOTE_URL
-    machine_identity = None if push_key else _machine_identity_from_env(os.environ.get("TENANT_ID", ""), url)
+    machine_identity = _machine_identity_from_env(os.environ.get("TENANT_ID", ""), url)
+    push_key = "" if machine_identity is not None else os.environ.get("PUSH_KEY", "")
     if machine_identity is None and not push_key:
         rich.print("[bold red]Error:[/bold red] PUSH_KEY is required to run guard discovery.")
         return 1
@@ -2652,10 +2652,8 @@ class _HookInvocation(NamedTuple):
 def _render_posix_command(invocation: _HookInvocation) -> str:
     identity = invocation.machine_identity
     if identity is not None:
-        # A push key wins in the hook scripts, so clear any push key in the agent's environment.
+        # ADS_TOKEN_COMMAND wins over a push key in the hook scripts, so no PUSH_KEY is needed here.
         parts = [
-            "PUSH_KEY=''",
-            "PUSHKEY=''",
             f"ADS_TOKEN_COMMAND={_shell_quote(identity.token_command)}",
             f"REMOTE_HOOKS_BASE_URL={_shell_quote(identity.base_url)}",
             f"TENANT_ID={_shell_quote(identity.tenant_id)}",

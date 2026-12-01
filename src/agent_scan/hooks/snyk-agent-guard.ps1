@@ -12,9 +12,10 @@
 # (-PushKey, -RemoteUrl), or machine identity (-TokenCommand, -RemoteUrl and -TenantId, or
 # ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID). With machine identity every run calls
 # `<token command> token --base-url <remote url>` and POSTs to the tenant route with the token as
-# a bearer token. A push key wins: parameters are looked at before env vars, and at each level a
-# push key before machine identity, so an ADS_TOKEN_COMMAND in the agent's environment cannot change a hook installed
-# with -PushKey, and a PUSH_KEY there cannot change one installed with -TokenCommand. Machine
+# a bearer token. Parameters are looked at before env vars, so an ADS_TOKEN_COMMAND in the agent's
+# environment cannot change a hook installed with -PushKey, and a PUSH_KEY there cannot change one
+# installed with -TokenCommand. Among env vars machine identity wins: ADS_TOKEN_COMMAND is used
+# and PUSH_KEY / PUSHKEY are ignored, as in snyk-agent-guard.sh. Machine
 # identity applies when it is chosen that way; a missing value is then a usage error. A token
 # command that fails, times out or prints anything other than one token fails open like an
 # unreachable API; there is no fallback to the push key. The token is never logged and never put
@@ -141,14 +142,12 @@ function Get-AccessToken([string]$command, [string]$baseUrl, [int]$timeoutSecond
 # Main
 # ---------------------------------------------------------------------------
 
-# Parameters take precedence over env vars, and at each level a push key over machine identity
+# Parameters take precedence over env vars; among env vars machine identity wins over a push key
 # (see the header).
 if ($PushKey) {
     $machineIdentity = $false
 } elseif ($TokenCommand) {
     $machineIdentity = $true
-} elseif ($env:PUSH_KEY -or $env:PUSHKEY) {
-    $machineIdentity = $false
 } else {
     $machineIdentity = [bool]$env:ADS_TOKEN_COMMAND
 }
