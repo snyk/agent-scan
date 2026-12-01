@@ -6,22 +6,21 @@ set -euo pipefail
 # Usage:
 #   bash snyk-agent-guard-discover.sh --client claude-code --scope servers
 #   PUSH_KEY=... MACHINE_ID=... AGENT_SCAN_COMMAND=/path/to/snyk-agent-scan \
-#     bash snyk-agent-guard-discover.sh --client claude-code --scope servers --from-env
+#     bash snyk-agent-guard-discover.sh --client claude-code --scope servers
 #
-# Configuration is read from snyk-agent-guard.conf next to this script, written by
-# `snyk-agent-scan guard install`. Only when there is no such file and the command passes
-# --from-env are the values taken from the environment instead: a push key is then required
-# (machine identity is never taken from there), REMOTE_HOOKS_BASE_URL must be an https Snyk
-# host.
+# Values are read from snyk-agent-guard.conf next to this script, written by
+# `snyk-agent-scan guard install`, with the same rule as snyk-agent-guard.sh: a key the file
+# contains wins even when empty, and only an absent one comes from the environment. Such a
+# REMOTE_HOOKS_BASE_URL must be an https Snyk host, and machine identity (ADS_TOKEN_COMMAND,
+# TENANT_ID) is taken from the file only. A file that can't be read ends discovery quietly.
 #
-# In both modes AGENT_SCAN_COMMAND must be the absolute path of an executable file. It is run
-# as that file and never evaluated; a relative path would resolve against the agent's working
-# directory, which is the repository. Any other value skips discovery with one line on stderr.
+# AGENT_SCAN_COMMAND must be the absolute path of an executable file, wherever it comes from.
+# It is run as that file and never evaluated; a relative path would resolve against the agent's
+# working directory, which is the repository. Any other value skips discovery with one line on
+# stderr.
 
 # The hook arguments are passed on to `guard discover`, so only --client and --scope are
 # accepted: anything else, such as --url, would apply to the push key read below.
-# --from-env selects where the values come from and is not passed on.
-FROM_ENV=0
 FORWARD_ARGS=()
 only_client_and_scope() {
   while [[ $# -gt 0 ]]; do
@@ -31,7 +30,6 @@ only_client_and_scope() {
         FORWARD_ARGS+=("$1" "$2")
         shift 2
         ;;
-      --from-env) FROM_ENV=1; shift ;;
       *) return 1 ;;
     esac
   done
@@ -43,48 +41,59 @@ CONFIG_FILE="$(dirname "${BASH_SOURCE[0]}")/snyk-agent-guard.conf"
 # Same rule as snyk-agent-guard.sh.
 ENV_URL_RE='^https://([A-Za-z0-9-]+\.)*snyk\.io(:[0-9]+)?(/.*)?$'
 
-if [[ ! -e "$CONFIG_FILE" && "$FROM_ENV" == "1" ]]; then
-  # Push key only, as in snyk-agent-guard.sh: machine identity is never taken from the
-  # environment, so both are cleared before `guard discover`.
-  PUSH_KEY="${PUSH_KEY-${PUSHKEY:-}}"
-  ADS_TOKEN_COMMAND=""
-  TENANT_ID=""
-  [[ -n "$PUSH_KEY" ]] || exit 0
-  REMOTE_HOOKS_BASE_URL="${REMOTE_HOOKS_BASE_URL:-}"
-  MACHINE_ID="${MACHINE_ID:-}"
-  MACHINE_SERIAL="${MACHINE_SERIAL:-}"
-  AGENT_SCAN_COMMAND="${AGENT_SCAN_COMMAND:-}"
-  # A missing URL would make `guard discover` fall back to its default API, so it ends here
-  # like the forwarder's usage error.
-  [[ -n "$REMOTE_HOOKS_BASE_URL" && "$REMOTE_HOOKS_BASE_URL" =~ $ENV_URL_RE ]] || exit 0
-else
+present=" "
+if [[ -e "$CONFIG_FILE" ]]; then
+  # Session-start discovery is best-effort: a file that can't be read ends it quietly.
   [[ -f "$CONFIG_FILE" && -r "$CONFIG_FILE" ]] || exit 0
-
-  PUSH_KEY=""
-  ADS_TOKEN_COMMAND=""
-  TENANT_ID=""
-  REMOTE_HOOKS_BASE_URL=""
-  MACHINE_ID=""
-  MACHINE_SERIAL=""
-  AGENT_SCAN_COMMAND=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ "$line" == *=* ]] || continue
     key="${line%%=*}"
     value="${line#*=}"
     case "$key" in
-      PUSH_KEY) PUSH_KEY="$value" ;;
-      ADS_TOKEN_COMMAND) ADS_TOKEN_COMMAND="$value" ;;
-      TENANT_ID) TENANT_ID="$value" ;;
-      REMOTE_HOOKS_BASE_URL) REMOTE_HOOKS_BASE_URL="$value" ;;
-      MACHINE_ID) MACHINE_ID="$value" ;;
-      MACHINE_SERIAL) MACHINE_SERIAL="$value" ;;
-      AGENT_SCAN_COMMAND) AGENT_SCAN_COMMAND="$value" ;;
+      PUSH_KEY) FILE_PUSH_KEY="$value" ;;
+      ADS_TOKEN_COMMAND) FILE_ADS_TOKEN_COMMAND="$value" ;;
+      TENANT_ID) FILE_TENANT_ID="$value" ;;
+      REMOTE_HOOKS_BASE_URL) FILE_REMOTE_HOOKS_BASE_URL="$value" ;;
+      MACHINE_ID) FILE_MACHINE_ID="$value" ;;
+      MACHINE_SERIAL) FILE_MACHINE_SERIAL="$value" ;;
+      AGENT_SCAN_COMMAND) FILE_AGENT_SCAN_COMMAND="$value" ;;
+      *) continue ;;
     esac
+    present+="${key} "
   done < "$CONFIG_FILE"
 fi
+in_file() { [[ "$present" == *" $1 "* ]]; }
+
+# A key in the file wins even when empty; only an absent one comes from the environment.
+# PUSHKEY stands in only for an unset PUSH_KEY, as in snyk-agent-guard.sh.
+if in_file PUSH_KEY; then PUSH_KEY="$FILE_PUSH_KEY"; else PUSH_KEY="${PUSH_KEY-${PUSHKEY:-}}"; fi
+if in_file REMOTE_HOOKS_BASE_URL; then
+  REMOTE_HOOKS_BASE_URL="$FILE_REMOTE_HOOKS_BASE_URL"
+else
+  # A missing URL would make `guard discover` fall back to its default API, so it ends here,
+  # like the forwarder's error for a URL that isn't a Snyk host.
+  REMOTE_HOOKS_BASE_URL="${REMOTE_HOOKS_BASE_URL:-}"
+  [[ -n "$REMOTE_HOOKS_BASE_URL" && "$REMOTE_HOOKS_BASE_URL" =~ $ENV_URL_RE ]] || exit 0
+fi
+if in_file MACHINE_ID; then MACHINE_ID="$FILE_MACHINE_ID"; else MACHINE_ID="${MACHINE_ID:-}"; fi
+if in_file MACHINE_SERIAL; then MACHINE_SERIAL="$FILE_MACHINE_SERIAL"; else MACHINE_SERIAL="${MACHINE_SERIAL:-}"; fi
+if in_file AGENT_SCAN_COMMAND; then
+  AGENT_SCAN_COMMAND="$FILE_AGENT_SCAN_COMMAND"
+else
+  AGENT_SCAN_COMMAND="${AGENT_SCAN_COMMAND:-}"
+fi
+# Machine identity comes from the file only, so the environment can never switch to it.
+ADS_TOKEN_COMMAND="${FILE_ADS_TOKEN_COMMAND:-}"
+TENANT_ID="${FILE_TENANT_ID:-}"
+# Without a push key from the file, the environment must supply one: it can't supply a
+# machine identity, so there would be nothing to authenticate with.
+if ! in_file PUSH_KEY && [[ -z "$PUSH_KEY" && -z "$ADS_TOKEN_COMMAND" ]]; then
+  exit 0
+fi
+
 # Every value is exported, even when empty: an inherited one must not stand in for the one
-# captured at install. `guard discover` uses the push key when PUSH_KEY is set, and machine
+# resolved above. `guard discover` uses the push key when PUSH_KEY is set, and machine
 # identity (ADS_TOKEN_COMMAND, TENANT_ID) otherwise, as snyk-agent-guard.sh does.
 export PUSH_KEY ADS_TOKEN_COMMAND TENANT_ID REMOTE_HOOKS_BASE_URL MACHINE_ID MACHINE_SERIAL
 

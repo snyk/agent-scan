@@ -4,16 +4,18 @@
 #
 # Usage:
 #   powershell -File snyk-agent-guard.ps1 -Client claude-code
-#   powershell -File snyk-agent-guard.ps1 -Client claude-code -FromEnv
+#   powershell -File snyk-agent-guard.ps1 -Client claude-code -PushKey '...' -RemoteUrl 'https://...' -MachineId '...'
 #
-# Configuration is read from snyk-agent-guard.conf next to this script, written by
-# `snyk-agent-scan guard install` (see the Configuration section below). Only when there is
-# no such file and the command passes -FromEnv are the values taken from the environment
-# instead (PUSH_KEY, or PUSHKEY when PUSH_KEY is unset; REMOTE_HOOKS_BASE_URL, MACHINE_ID,
-# MACHINE_SERIAL). That mode needs a push key, never uses machine identity, and accepts only
-# an https Snyk host as REMOTE_HOOKS_BASE_URL. Otherwise a missing or unreadable configuration
-# file fails open (see below) without reading the environment, so a lost file does not block
-# the agent.
+# Values are read from snyk-agent-guard.conf next to this script, written by
+# `snyk-agent-scan guard install` (see the Configuration section below), and the file wins: a
+# key it contains is used even when empty, and guard install writes every key, so an installed
+# file pins all values. Only a key the file does not contain, or every key when there is no
+# file, comes from the parameter (-PushKey, -RemoteUrl, -MachineId, -MachineSerial) and then
+# from the environment (PUSH_KEY, or PUSHKEY when PUSH_KEY is unset; REMOTE_HOOKS_BASE_URL,
+# MACHINE_ID, MACHINE_SERIAL). Such a REMOTE_HOOKS_BASE_URL must be https to snyk.io or a
+# subdomain, and machine identity (ADS_TOKEN_COMMAND, TENANT_ID) is taken from the file only.
+# A file that exists but can't be read fails open, and so does a missing file when no other
+# source has a required value (see below), so a lost file does not block the agent.
 #
 # Reads a JSON payload from stdin and POSTs it (base64-encoded) to the Agent Guard endpoint.
 #
@@ -40,17 +42,16 @@ param(
     [ValidateSet("claude-code","cursor","codex","github-copilot")]
     [string]$Client,
 
-    # Accepted but never used: hook commands written by earlier versions still pass these,
-    # and must keep working until `guard install` rewrites them. All values come from the
-    # configuration file; the variables are overwritten from it below.
+    # Used for a key the configuration file does not contain (see the header).
     [string]$PushKey,
-    [string]$TokenCommand,
     [string]$RemoteUrl,
-    [string]$TenantId,
     [string]$MachineId,
     [string]$MachineSerial,
 
-    [switch]$FromEnv
+    # Accepted but never used: machine identity comes from the configuration file only, and
+    # hook commands written by earlier versions still pass these.
+    [string]$TokenCommand,
+    [string]$TenantId
 )
 
 $ErrorActionPreference = "Stop"
@@ -153,57 +154,70 @@ $ConfigFile = Join-Path $PSScriptRoot "snyk-agent-guard.conf"
 # configuration file is trusted and not checked, so a local endpoint goes there.
 $EnvUrlPattern = '^https://([A-Za-z0-9-]+\.)*snyk\.io(:[0-9]+)?(/.*)?$'
 $Config = @{}
-if (-not (Test-Path -LiteralPath $ConfigFile) -and $FromEnv) {
-    $ConfigSource = "the environment"
-    # Push key only: machine identity is never taken from the environment. PUSHKEY stands in
-    # only for an unset PUSH_KEY.
-    $Config["PUSH_KEY"] = if (Test-Path Env:PUSH_KEY) { $env:PUSH_KEY } else { $env:PUSHKEY }
-    $Config["REMOTE_HOOKS_BASE_URL"] = $env:REMOTE_HOOKS_BASE_URL
-    $Config["MACHINE_ID"] = $env:MACHINE_ID
-    $Config["MACHINE_SERIAL"] = $env:MACHINE_SERIAL
-    $envUrl = $Config["REMOTE_HOOKS_BASE_URL"]
-    if ($envUrl -and $envUrl -cnotmatch $EnvUrlPattern) {
-        Write-Error "REMOTE_HOOKS_BASE_URL from the environment is not a Snyk endpoint: $envUrl"
-        exit 1
-    }
-} else {
-    $ConfigSource = $ConfigFile
-    # A file wins over -FromEnv; say so, since the environment is then silently ignored.
-    if ($FromEnv) { $ConfigSource = "$ConfigFile (used instead of the environment while it exists)" }
-    # Fails open like an unreachable API: the hook is installed, only its values are gone, and
-    # exiting 1 would block the agent (Copilot denies the tool call).
-    $configMissing = "configuration file missing or unreadable: $ConfigFile; run 'snyk-agent-scan guard install'"
+$configExists = Test-Path -LiteralPath $ConfigFile
+$configMissing = "configuration file missing or unreadable: $ConfigFile"
+if ($configExists) {
+    # The file's values can't be known, so nothing falls back. Fails open like an unreachable
+    # API: exiting 1 would block the agent (Copilot denies the tool call).
     if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
-        FailOpen $configMissing
+        FailOpen "$configMissing; run 'snyk-agent-scan guard install'"
     }
     try {
         $configLines = @(Get-Content -LiteralPath $ConfigFile -Encoding UTF8)
     } catch {
-        FailOpen $configMissing
+        FailOpen "$configMissing; run 'snyk-agent-scan guard install'"
     }
     foreach ($line in $configLines) {
         $parts = $line.Split([char[]]@('='), 2)
         if ($parts.Count -eq 2) { $Config[$parts[0]] = $parts[1] }
     }
 }
-# Always overwritten, even with nothing: a value passed on the command line is never used.
-$PushKey = $Config["PUSH_KEY"]
+# Where a missing value was looked for, for the error messages.
+$ConfigSource = "$ConfigFile, the parameters or the environment"
+
+# A key in the file wins even when empty; only an absent one comes from the parameter, then
+# the environment.
+function Resolve-Value([string]$key, [string]$parameter, [string]$fromEnv) {
+    if ($Config.ContainsKey($key)) { return $Config[$key] }
+    if ($parameter) { return $parameter }
+    return $fromEnv
+}
+# PUSHKEY stands in only for an unset PUSH_KEY.
+$envPushKey = if (Test-Path Env:PUSH_KEY) { $env:PUSH_KEY } else { $env:PUSHKEY }
+$PushKey = Resolve-Value "PUSH_KEY" $PushKey $envPushKey
+$urlFromFile = $Config.ContainsKey("REMOTE_HOOKS_BASE_URL")
+$RemoteUrl = Resolve-Value "REMOTE_HOOKS_BASE_URL" $RemoteUrl $env:REMOTE_HOOKS_BASE_URL
+if (-not $urlFromFile -and $RemoteUrl -and $RemoteUrl -cnotmatch $EnvUrlPattern) {
+    # Not from the file, which is trusted and never checked.
+    Write-Error "REMOTE_HOOKS_BASE_URL is not a Snyk endpoint: $RemoteUrl"
+    exit 1
+}
+$MachineId = Resolve-Value "MACHINE_ID" $MachineId $env:MACHINE_ID
+$MachineSerial = Resolve-Value "MACHINE_SERIAL" $MachineSerial $env:MACHINE_SERIAL
+# Machine identity comes from the file only, so neither a parameter nor the environment can
+# switch the hook to it.
 $TokenCommand = $Config["ADS_TOKEN_COMMAND"]
 $TenantId = $Config["TENANT_ID"]
-$RemoteUrl = $Config["REMOTE_HOOKS_BASE_URL"]
-$MachineId = $Config["MACHINE_ID"]
-$MachineSerial = $Config["MACHINE_SERIAL"]
+
+# A required value is missing. Without a configuration file that is what a lost file looks
+# like, so it fails open; with one it is a usage error.
+function Stop-MissingValue([string]$message) {
+    if (-not $configExists) {
+        FailOpen "$configMissing, and $message; run 'snyk-agent-scan guard install'"
+    }
+    Write-Error $message
+    exit 1
+}
 
 # A push key wins over machine identity (see the header).
 $machineIdentity = (-not $PushKey) -and [bool]$TokenCommand
 if (-not $RemoteUrl) {
     $required = if ($machineIdentity) { " (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)" } else { "" }
-    Write-Error "REMOTE_HOOKS_BASE_URL is not set in $ConfigSource$required"
-    exit 1
+    Stop-MissingValue "REMOTE_HOOKS_BASE_URL is not set in $ConfigSource$required"
 }
 if ($machineIdentity) {
     if (-not $TenantId) {
-        Write-Error "TENANT_ID is not set in $ConfigSource (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
+        Write-Error "TENANT_ID is not set in $ConfigFile (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
         exit 1
     }
     # A bare name would be looked up in PATH and the current directory.
@@ -217,12 +231,10 @@ if ($machineIdentity) {
         exit 1
     }
 } elseif (-not $PushKey) {
-    Write-Error "PUSH_KEY is not set in $ConfigSource"
-    exit 1
+    Stop-MissingValue "PUSH_KEY is not set in $ConfigSource"
 }
 if (-not $MachineId) {
-    Write-Error "MACHINE_ID is not set in $ConfigSource"
-    exit 1
+    Stop-MissingValue "MACHINE_ID is not set in $ConfigSource"
 }
 
 switch ($Client) {
