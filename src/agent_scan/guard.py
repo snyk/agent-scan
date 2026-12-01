@@ -852,17 +852,18 @@ def _guard_config_path(config_path: Path) -> Path:
 
 
 def _render_guard_config(values: dict[str, str]) -> bytes:
-    """Render the hook scripts' configuration file: one ``KEY=value`` line per set value.
+    """Render the hook scripts' configuration file: one ``KEY=value`` line per key.
 
-    The scripts split each line on the first ``=`` and take the rest verbatim, so values
-    need no quoting; only line breaks and NUL, which would end or corrupt a line, are
-    rejected. Raises ValueError before anything is written.
+    Every key is written, an unset one as ``KEY=``: the scripts take a key the file lacks from
+    their environment (or, in PowerShell, a parameter), so an empty line is what keeps the
+    agent's environment from supplying it, for example a PUSH_KEY that would win over the
+    machine identity. The scripts split each line on the first ``=`` and take the rest
+    verbatim, so values need no quoting; only line breaks and NUL, which would end or corrupt
+    a line, are rejected. Raises ValueError before anything is written.
     """
     lines = ["# Snyk Agent Guard configuration. Written by `snyk-agent-scan guard install`."]
     for key in _GUARD_CONFIG_KEYS:
         value = values.get(key, "")
-        if not value:
-            continue
         if any(c in value for c in "\n\r\0"):
             raise ValueError(f"{key} must not contain line breaks or NUL characters")
         lines.append(f"{key}={value}")
@@ -917,7 +918,6 @@ _ENV_VAR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # $EnvUrlPattern in the .ps1): https to snyk.io or a subdomain. A local endpoint
 # needs the configuration file, which is not checked.
 _ENV_MODE_URL_RE = re.compile(r"https://([A-Za-z0-9-]+\.)*snyk\.io(:[0-9]+)?(/.*)?")
-_FROM_ENV_RE = re.compile(r"(?:^|\s)(?:--from-env|-FromEnv)(?:\s|$)")
 _PLACEHOLDER_VALUE_RE = re.compile(r'"\$([A-Za-z_][A-Za-z0-9_]*)"')
 
 
@@ -1004,8 +1004,8 @@ def _install_hooks(
     (``push_key`` is empty), and the events sent from here authenticate with a machine token.
 
     With *env_placeholders* (``guard install --no-config-file``) no guard configuration
-    file is written: the hook commands pass ``--from-env`` and set the values in their
-    environment, from those placeholders or as literals.
+    file is written: the hook commands set the values in their environment, from those
+    placeholders or as literals, and the scripts fall back to it for every value.
     """
     if client == "codex" and _is_codex_requirements_toml(config_path):
         # Check the edit before any hook script is written.
@@ -1085,18 +1085,12 @@ def _install_hooks(
 
         dest_path = main_script.path
         script_updated = main_script.updated or bool(discover_script and discover_script.updated)
-        # Env mode only: the commands set the values and pass --from-env.
+        # Without a configuration file the commands set the values the scripts fall back to.
         forwarder_env: dict = {}
         discover_env: dict = {}
         if env_placeholders is not None:
-            forwarder_env = {
-                "prefix": _env_mode_prefix(config_values, env_placeholders, _ENV_MODE_FORWARDER_KEYS),
-                "from_env": True,
-            }
-            discover_env = {
-                "prefix": _env_mode_prefix(config_values, env_placeholders, _ENV_MODE_KEYS),
-                "from_env": True,
-            }
+            forwarder_env = {"prefix": _env_mode_prefix(config_values, env_placeholders, _ENV_MODE_FORWARDER_KEYS)}
+            discover_env = {"prefix": _env_mode_prefix(config_values, env_placeholders, _ENV_MODE_KEYS)}
         command = _build_hook_command(dest_path, hook_client, **forwarder_env)
         discover_command = (
             _build_discover_hook_command(discover_script_path, hook_client, **discover_env)
@@ -2107,7 +2101,7 @@ def _uninstall_single_client(client: str, args, managed: bool) -> None:
     _remove_hook_script(client, config_path)
 
     # Try to revoke the push key
-    if info and info.get("env_mode"):
+    if info and info.get("shared_push_key"):
         # The key came from the hooks' environment. Install never minted it, and in cloud-agent
         # or plugin setups every machine usually shares it, so revoking it here would break them.
         rich.print(
@@ -2445,8 +2439,8 @@ def _invoke_hook_script(
 
     # No values are passed on the command line: the script reads them from the guard
     # configuration file, so the handshake also checks that the installed configuration
-    # works. Without one (env mode), *env* holds them, the way the hook's environment will.
-    cmd = _render_argv(_HookInvocation(script_path=script_path, hook_client=hook_client, from_env=env is not None))
+    # works. Without one (--no-config-file), *env* holds them, the way the hook's environment will.
+    cmd = _render_argv(_HookInvocation(script_path=script_path, hook_client=hook_client))
     # Without *env* the script inherits this process's environment, as before.
     run_env = dict(os.environ) if env is None else dict(env)
     # This subprocess verifies the install. Its inherited agent markers do not describe a hook invocation.
@@ -2865,30 +2859,41 @@ def _filter_cursor_hooks(hooks: dict) -> dict:
 
 
 def _parse_command_info(cmd: str, events: list[str], config_path: Path) -> dict:
-    """Describe an installed hook from the guard configuration file, which is what the scripts
-    use. An install made by an earlier version has none; its values are on the hook command."""
-    guard_config_path = _guard_config_path(config_path)
-    # Env mode: no configuration file, and the command opts in with --from-env.
-    env_mode = False
-    if guard_config_path.is_file():
-        values = _read_guard_config(guard_config_path)
-    else:
-        values = {key: _resolve_placeholder(_extract_env_from_cmd(cmd, key)) for key in _PS_PARAM_MAP}
-        env_mode = _FROM_ENV_RE.search(cmd) is not None
-        if env_mode:
-            # An env-mode hook reads a value the command doesn't assign from the variable of
-            # its own name (on Windows the command assigns none), so look there too.
+    """Describe an installed hook the way its scripts resolve it.
+
+    A key in the guard configuration file wins, even when empty. A key the file lacks comes
+    from the command: a literal value (as earlier versions wrote them) or a ``"$VAR"``
+    placeholder; and otherwise from the hook's environment, which this process can only stand
+    in for with its own. Machine identity is taken from the file or a literal only, as the
+    scripts never take it from the environment.
+    """
+    file_values = _read_guard_config(_guard_config_path(config_path))
+    values: dict[str, str] = {}
+    from_environment: set[str] = set()
+    for key in _PS_PARAM_MAP:
+        if key in file_values:
+            values[key] = file_values[key]
+            continue
+        raw = _extract_env_from_cmd(cmd, key)
+        if _PLACEHOLDER_VALUE_RE.fullmatch(raw):
+            values[key] = _resolve_placeholder(raw)
+            from_environment.add(key)
+        elif raw or _command_sets(cmd, key):
+            values[key] = raw
+        elif key in _ENV_FALLBACK_KEYS:
             # As in the scripts: PUSHKEY stands in only for an unset PUSH_KEY.
-            for key in values:
-                if not re.search(rf"(?:^| ){key}=", cmd):
-                    default = os.environ.get("PUSHKEY", "") if key == "PUSH_KEY" else ""
-                    values[key] = os.environ.get(key, default)
+            default = os.environ.get("PUSHKEY", "") if key == "PUSH_KEY" else ""
+            values[key] = os.environ.get(key, default)
+            from_environment.add(key)
+        else:
+            values[key] = ""
+    if "ADS_TOKEN_COMMAND" in from_environment:
+        values["ADS_TOKEN_COMMAND"] = ""
     url = values.get("REMOTE_HOOKS_BASE_URL", "")
     push_key = values.get("PUSH_KEY", "")
     # A push key wins, as in the scripts. A machine identity hook has no push key, so
-    # uninstall has nothing to revoke. Env-mode hooks never use machine identity, so an
-    # ADS_TOKEN_COMMAND in this environment does not make one look like it.
-    machine_identity = not env_mode and not push_key and bool(values.get("ADS_TOKEN_COMMAND", ""))
+    # uninstall has nothing to revoke.
+    machine_identity = not push_key and bool(values.get("ADS_TOKEN_COMMAND", ""))
     host = urlparse(url).netloc if url else "unknown"
 
     return {
@@ -2898,8 +2903,23 @@ def _parse_command_info(cmd: str, events: list[str], config_path: Path) -> dict:
         "tenant_id": values.get("TENANT_ID", ""),
         "url": url or DEFAULT_REMOTE_URL,
         "events": events,
-        "env_mode": env_mode,
+        # A key from the hooks' environment was never minted by install, and in cloud-agent or
+        # plugin setups is usually shared by every machine, so uninstall must not revoke it.
+        "shared_push_key": bool(push_key) and "PUSH_KEY" in from_environment,
     }
+
+
+# The keys a hook takes from its environment when neither the configuration file nor the
+# command sets them; machine identity is never among them.
+_ENV_FALLBACK_KEYS = ("PUSH_KEY", "REMOTE_HOOKS_BASE_URL")
+
+
+def _command_sets(cmd: str, key: str) -> bool:
+    """Whether *cmd* sets *key* at all, even to nothing (``PUSH_KEY=''``, ``-PushKey ''``)."""
+    ps_name = _PS_PARAM_MAP.get(key)
+    if ps_name and re.search(rf"-{re.escape(ps_name)}\s", cmd):
+        return True
+    return re.search(rf"(?:^| ){re.escape(key)}=", cmd) is not None
 
 
 def _resolve_placeholder(value: str) -> str:
@@ -3027,15 +3047,14 @@ def _revoke_after_failure(url: str, tenant_id: str, snyk_token: str, push_key: s
 
 
 class _HookInvocation(NamedTuple):
-    """How a hook script is invoked. Its values come from the guard configuration file or,
-    with ``from_env``, from the environment, which a POSIX ``prefix`` of assignments sets."""
+    """How a hook script is invoked. Its values come from the guard configuration file; a key
+    the file lacks comes from the environment, which a POSIX ``prefix`` of assignments sets."""
 
     script_path: Path
     hook_client: str
     scope: str = ""
     quote_client: bool = False
     prefix: tuple[str, ...] = ()
-    from_env: bool = False
 
 
 def _render_posix_command(invocation: _HookInvocation) -> str:
@@ -3043,8 +3062,6 @@ def _render_posix_command(invocation: _HookInvocation) -> str:
     parts = [*invocation.prefix, f"bash {_shell_quote(invocation.script_path.as_posix())}", f"--client {client}"]
     if invocation.scope:
         parts.append(f"--scope {invocation.scope}")
-    if invocation.from_env:
-        parts.append("--from-env")
     return " ".join(parts)
 
 
@@ -3052,8 +3069,6 @@ def _render_powershell_command(invocation: _HookInvocation) -> str:
     parts = ["powershell", "-File", _ps_quote(str(invocation.script_path)), "-Client", invocation.hook_client]
     if invocation.scope:
         parts.extend(["-Scope", invocation.scope])
-    if invocation.from_env:
-        parts.append("-FromEnv")
     return " ".join(parts)
 
 
@@ -3062,21 +3077,15 @@ def _render_argv(invocation: _HookInvocation) -> list[str]:
         argv = ["powershell", "-File", str(invocation.script_path), "-Client", invocation.hook_client]
         if invocation.scope:
             argv.extend(["-Scope", invocation.scope])
-        if invocation.from_env:
-            argv.append("-FromEnv")
         return argv
     argv = ["bash", str(invocation.script_path), "--client", invocation.hook_client]
     if invocation.scope:
         argv.extend(["--scope", invocation.scope])
-    if invocation.from_env:
-        argv.append("--from-env")
     return argv
 
 
-def _build_hook_command(
-    script_path: Path, hook_client: str, *, prefix: tuple[str, ...] = (), from_env: bool = False
-) -> str:
-    invocation = _HookInvocation(script_path=script_path, hook_client=hook_client, prefix=prefix, from_env=from_env)
+def _build_hook_command(script_path: Path, hook_client: str, *, prefix: tuple[str, ...] = ()) -> str:
+    invocation = _HookInvocation(script_path=script_path, hook_client=hook_client, prefix=prefix)
     if IS_WINDOWS:
         return _render_powershell_command(invocation)
     return _render_posix_command(invocation)
@@ -3099,16 +3108,13 @@ def _agent_scan_command() -> str | None:
     return None
 
 
-def _build_discover_hook_command(
-    script_path: Path, hook_client: str, *, prefix: tuple[str, ...] = (), from_env: bool = False
-) -> str:
+def _build_discover_hook_command(script_path: Path, hook_client: str, *, prefix: tuple[str, ...] = ()) -> str:
     invocation = _HookInvocation(
         script_path=script_path,
         hook_client=hook_client,
         scope="servers",
         quote_client=True,
         prefix=prefix,
-        from_env=from_env,
     )
     if IS_WINDOWS:
         return _render_powershell_command(invocation)

@@ -1131,8 +1131,8 @@ def main():
         default=False,
         dest="no_config_file",
         help=(
-            "Write no snyk-agent-guard.conf: the hook commands pass --from-env and the hooks read their "
-            "values from the environment. Needs PUSH_KEY and --env-placeholder PUSH_KEY=<VAR>"
+            "Write no snyk-agent-guard.conf: the hooks read their values from the environment, which "
+            "the hook commands set. Needs PUSH_KEY and --env-placeholder PUSH_KEY=<VAR>"
         ),
     )
     guard_install_parser.add_argument(

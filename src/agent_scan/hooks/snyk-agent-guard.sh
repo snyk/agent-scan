@@ -8,15 +8,17 @@
 #   bash snyk-agent-guard.sh --client cursor
 #   bash snyk-agent-guard.sh --client codex
 #   bash snyk-agent-guard.sh --client github-copilot
-#   PUSH_KEY=... REMOTE_HOOKS_BASE_URL=... MACHINE_ID=... bash snyk-agent-guard.sh --client cursor --from-env
+#   PUSH_KEY=... REMOTE_HOOKS_BASE_URL=... MACHINE_ID=... bash snyk-agent-guard.sh --client cursor
 #
-# Configuration is read from snyk-agent-guard.conf next to this script, written by
-# `snyk-agent-scan guard install`. Only when there is no such file and the command passes
-# --from-env are the values taken from the environment instead (PUSH_KEY, or PUSHKEY when
-# PUSH_KEY is unset; REMOTE_HOOKS_BASE_URL, MACHINE_ID, MACHINE_SERIAL). That mode needs a
-# push key, never uses machine identity, and accepts only an https Snyk host as
-# REMOTE_HOOKS_BASE_URL. Otherwise a missing or unreadable configuration file fails open
-# (see below) without reading the environment, so a lost file does not block the agent.
+# Values are read from snyk-agent-guard.conf next to this script, written by
+# `snyk-agent-scan guard install`, and the file wins: a key it contains is used even when
+# empty, and guard install writes every key, so an installed file pins all values. Only a key
+# the file does not contain, or every key when there is no file, comes from the environment
+# instead: PUSH_KEY (PUSHKEY stands in only for an unset PUSH_KEY), REMOTE_HOOKS_BASE_URL,
+# MACHINE_ID, MACHINE_SERIAL. Such a REMOTE_HOOKS_BASE_URL must be https to snyk.io or a
+# subdomain, and machine identity (ADS_TOKEN_COMMAND, TENANT_ID) is taken from the file only.
+# A file that exists but can't be read fails open, and so does a missing file when the
+# environment lacks a required value (see below), so a lost file does not block the agent.
 #
 # Reads a JSON payload from stdin and POSTs it (base64-encoded) to the Agent Guard endpoint.
 #
@@ -30,10 +32,10 @@
 #                     The token is never logged and never put on a command line.
 # A push key wins: when PUSH_KEY is set, the hook uses it and ignores ADS_TOKEN_COMMAND. Machine
 # identity applies when no push key is set and ADS_TOKEN_COMMAND is; a missing value is then a
-# usage error. guard install writes only one of the two into the configuration file, and the
-# environment is not read while the file exists. A token command that fails, times out or prints
-# anything other than one token fails open like an unreachable API; there is no fallback to the
-# push key.
+# usage error. guard install writes only one of the two into the configuration file, with the
+# other key empty, so the environment can't add the other. A token command that fails, times
+# out or prints anything other than one token fails open like an unreachable API; there is no
+# fallback to the push key.
 #
 # The request is bounded by TIMEOUT_SECONDS below. Transport and HTTP failures, that timeout
 # included, fail open: exit 0, one line on stderr, and on stdout a systemMessage JSON object
@@ -108,54 +110,63 @@ CFG_TENANT_ID=""
 CFG_REMOTE_HOOKS_BASE_URL=""
 CFG_MACHINE_ID=""
 CFG_MACHINE_SERIAL=""
-CONFIG_SOURCE="$CONFIG_FILE"
+# Where a missing value was looked for, for the error messages.
+CONFIG_SOURCE="${CONFIG_FILE} or the environment"
 
 # The endpoint an environment may name: https to snyk.io or a subdomain. The
 # configuration file is trusted and not checked, so a local endpoint goes there.
 ENV_URL_RE='^https://([A-Za-z0-9-]+\.)*snyk\.io(:[0-9]+)?(/.*)?$'
 
-# Sets CONFIG_SOURCE to the file, or to "the environment" with --from-env and no file.
-# Usage: load_config <from_env> <client>
+# Reads the configuration file, then takes each key it does not contain from the environment.
+# Usage: load_config <client>
 load_config() {
-  local from_env="$1" client="$2"
-  if [[ ! -e "$CONFIG_FILE" && "$from_env" == "1" ]]; then
-    CONFIG_SOURCE="the environment"
-    # Push key only: machine identity is never taken from the environment. PUSHKEY stands in
-    # only for an unset PUSH_KEY, not for a placeholder that expanded to nothing.
-    CFG_PUSH_KEY="${PUSH_KEY-${PUSHKEY:-}}"
+  local client="$1" present=" " line key value
+  if [[ -e "$CONFIG_FILE" ]]; then
+    # The file's values can't be known, so nothing falls back to the environment. Fails open
+    # like an unreachable API: exiting 1 would block the agent (Copilot denies the tool call).
+    if [[ ! -f "$CONFIG_FILE" || ! -r "$CONFIG_FILE" ]]; then
+      fail_open "$client" "configuration file missing or unreadable: ${CONFIG_FILE}; run 'snyk-agent-scan guard install'"
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      [[ "$line" == *=* ]] || continue
+      key="${line%%=*}"
+      value="${line#*=}"
+      case "$key" in
+        PUSH_KEY) CFG_PUSH_KEY="$value" ;;
+        ADS_TOKEN_COMMAND) CFG_ADS_TOKEN_COMMAND="$value" ;;
+        TENANT_ID) CFG_TENANT_ID="$value" ;;
+        REMOTE_HOOKS_BASE_URL) CFG_REMOTE_HOOKS_BASE_URL="$value" ;;
+        MACHINE_ID) CFG_MACHINE_ID="$value" ;;
+        MACHINE_SERIAL) CFG_MACHINE_SERIAL="$value" ;;
+        *) continue ;;
+      esac
+      present+="${key} "
+    done < "$CONFIG_FILE"
+  fi
+  # A key in the file wins even when empty; only an absent one comes from the environment.
+  # PUSHKEY stands in only for an unset PUSH_KEY, not for a placeholder that expanded to nothing.
+  [[ "$present" == *" PUSH_KEY "* ]] || CFG_PUSH_KEY="${PUSH_KEY-${PUSHKEY:-}}"
+  if [[ "$present" != *" REMOTE_HOOKS_BASE_URL "* ]]; then
     CFG_REMOTE_HOOKS_BASE_URL="${REMOTE_HOOKS_BASE_URL:-}"
-    CFG_MACHINE_ID="${MACHINE_ID:-}"
-    CFG_MACHINE_SERIAL="${MACHINE_SERIAL:-}"
     if [[ -n "$CFG_REMOTE_HOOKS_BASE_URL" && ! "$CFG_REMOTE_HOOKS_BASE_URL" =~ $ENV_URL_RE ]]; then
       die "REMOTE_HOOKS_BASE_URL from the environment is not a Snyk endpoint: ${CFG_REMOTE_HOOKS_BASE_URL}"
     fi
-    return 0
   fi
-  CONFIG_SOURCE="$CONFIG_FILE"
-  # A file wins over --from-env; say so, since the environment is then silently ignored.
-  if [[ "$from_env" == "1" ]]; then
-    CONFIG_SOURCE="${CONFIG_FILE} (used instead of the environment while it exists)"
+  [[ "$present" == *" MACHINE_ID "* ]] || CFG_MACHINE_ID="${MACHINE_ID:-}"
+  [[ "$present" == *" MACHINE_SERIAL "* ]] || CFG_MACHINE_SERIAL="${MACHINE_SERIAL:-}"
+  # ADS_TOKEN_COMMAND and TENANT_ID come from the file only, so the environment can never
+  # switch the hook to machine identity.
+}
+
+# A required value is missing. Without a configuration file that is what a lost file looks
+# like, so it fails open; with one it is a usage error.
+# Usage: missing_value <client> <message>
+missing_value() {
+  if [[ -e "$CONFIG_FILE" ]]; then
+    die "$2"
   fi
-  # Fails open like an unreachable API: the hook is installed, only its values are gone, and
-  # exiting 1 would block the agent (Copilot denies the tool call).
-  if [[ ! -f "$CONFIG_FILE" || ! -r "$CONFIG_FILE" ]]; then
-    fail_open "$client" "configuration file missing or unreadable: ${CONFIG_FILE}; run 'snyk-agent-scan guard install'"
-  fi
-  local line key value
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    [[ "$line" == *=* ]] || continue
-    key="${line%%=*}"
-    value="${line#*=}"
-    case "$key" in
-      PUSH_KEY) CFG_PUSH_KEY="$value" ;;
-      ADS_TOKEN_COMMAND) CFG_ADS_TOKEN_COMMAND="$value" ;;
-      TENANT_ID) CFG_TENANT_ID="$value" ;;
-      REMOTE_HOOKS_BASE_URL) CFG_REMOTE_HOOKS_BASE_URL="$value" ;;
-      MACHINE_ID) CFG_MACHINE_ID="$value" ;;
-      MACHINE_SERIAL) CFG_MACHINE_SERIAL="$value" ;;
-    esac
-  done < "$CONFIG_FILE"
+  fail_open "$1" "configuration file missing or unreadable: ${CONFIG_FILE}, and $2; run 'snyk-agent-scan guard install'"
 }
 
 json_escape() {
@@ -311,36 +322,35 @@ fetch_access_token() {
 # ---------------------------------------------------------------------------
 
 hook_main() {
-  local client="" from_env=0
+  local client=""
 
   # Parse arguments
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --client) client="${2:-}"; shift 2 ;;
-      --from-env) from_env=1; shift ;;
       *) shift ;;
     esac
   done
 
   [[ -n "$client" ]] || die "Missing required argument: --client <claude-code|cursor|codex|github-copilot>"
 
-  load_config "$from_env" "$client"
+  load_config "$client"
   local machine_identity=0 pushkey="$CFG_PUSH_KEY"
   # A push key wins over ADS_TOKEN_COMMAND (see the header).
   if [[ -z "$pushkey" && -n "$CFG_ADS_TOKEN_COMMAND" ]]; then
     machine_identity=1
     local required="machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID"
     [[ -n "$CFG_REMOTE_HOOKS_BASE_URL" ]] || die "REMOTE_HOOKS_BASE_URL is not set in ${CONFIG_SOURCE} (${required})"
-    [[ -n "$CFG_TENANT_ID" ]] || die "TENANT_ID is not set in ${CONFIG_SOURCE} (${required})"
+    [[ -n "$CFG_TENANT_ID" ]] || die "TENANT_ID is not set in ${CONFIG_FILE} (${required})"
     # A bare name would be looked up in the agent's PATH.
     [[ "$CFG_ADS_TOKEN_COMMAND" == /* ]] || die "ADS_TOKEN_COMMAND must be an absolute path"
     # Tenant ids are UUIDs; one that would need escaping in the URL path is refused.
     [[ "$CFG_TENANT_ID" =~ ^[A-Za-z0-9._~-]+$ ]] || die "TENANT_ID is not a valid tenant id"
   else
-    [[ -n "$CFG_REMOTE_HOOKS_BASE_URL" ]] || die "REMOTE_HOOKS_BASE_URL is not set in ${CONFIG_SOURCE}"
-    [[ -n "$pushkey" ]] || die "PUSH_KEY is not set in ${CONFIG_SOURCE}"
+    [[ -n "$CFG_REMOTE_HOOKS_BASE_URL" ]] || missing_value "$client" "REMOTE_HOOKS_BASE_URL is not set in ${CONFIG_SOURCE}"
+    [[ -n "$pushkey" ]] || missing_value "$client" "PUSH_KEY is not set in ${CONFIG_SOURCE}"
   fi
-  [[ -n "$CFG_MACHINE_ID" ]] || die "MACHINE_ID is not set in ${CONFIG_SOURCE}"
+  [[ -n "$CFG_MACHINE_ID" ]] || missing_value "$client" "MACHINE_ID is not set in ${CONFIG_SOURCE}"
 
   local cli_version user_agent
   cli_version="$AGENT_SCAN_VERSION"
