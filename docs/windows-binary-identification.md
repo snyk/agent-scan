@@ -117,25 +117,11 @@ Windows CI job and skip on other platforms. Assertions on the native verified
 path include DEBUG rejection reasons and verification duration, including logs
 from the child used by the open-stdin test.
 
-Temporary PR #578 diagnostics compare the fixed full verifier with a test-only
-reconstruction of the old module auto-loading behavior. Stage markers separate
-module imports, Authenticode, version metadata, JSON conversion, console writing
-and completion. Each process prints its whole-process duration and output size.
-
-A Windows-only step before the native tests opts in with
-`AGENT_SCAN_WINDOWS_COLD_DIAGNOSTIC=1` and a 120-second diagnostic cap. It measures
-the fixed full verifier first, then the legacy variant, then a fixed repeat, for
-Snyk CLI and Node. This measures the first verification in our job; OS-image trust
-caches may already exist. The normal suite skips that first-call test and retains
-the after-tests comparison with a 60-second diagnostic cap. Both diagnostics
-print even when passing and never launch the target executables.
-
-Production remains at 15 seconds. If measured cold and warm full-verifier times
-are comfortably below that, the proposed timeout is to keep 15, subject to Xujia's
-confirmation and Guard's 60-second discovery budget. The expected 1–2 second
-fixed-verifier time is a hypothesis until Windows CI measures it. Keep this PR in
-draft until Windows CI passes. Remove the temporary Windows timing diagnostic
-(including its early CI step) before merge.
+Windows CI showed module auto-loading made `ConvertTo-Json` take about
+18–26 seconds. The verifier therefore disables auto-loading and explicitly
+imports Security and Utility from `$PSHOME`. With those imports, the slowest
+measured full verification took 4.5 seconds; the production timeout remains
+15 seconds.
 
 For a real Windows check, supply a trusted, independently obtained Snyk release:
 
