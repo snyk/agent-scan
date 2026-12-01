@@ -4641,15 +4641,18 @@ class TestPowerShellDiscoveryHookScript:
         assert json.loads("\n".join(recorded[1:])) == json.loads(payload)
 
     def test_command_from_an_earlier_version_runs_the_configured_command(self, tmp_path):
-        """Earlier versions passed the values as parameters. They are accepted, so those commands
-        keep working until `guard install` rewrites them, and ignored."""
+        """Earlier versions passed the values as parameters. They are still accepted, so those
+        commands keep working until `guard install` rewrites them, and an installed configuration
+        file, which holds every key, wins over all of them."""
         hooks_dir = tmp_path / "hooks"
         hooks_dir.mkdir()
         script = hooks_dir / "snyk-agent-guard-discover.ps1"
         shutil.copyfile(_get_script_path("snyk-agent-guard-discover.ps1"), script)
         marker = tmp_path / "invoked"
         stub = self._recording_stub(tmp_path, marker)
-        (hooks_dir / guard_module.GUARD_CONFIG_NAME).write_text(f"MACHINE_ID=machine-42\nAGENT_SCAN_COMMAND={stub}\n")
+        (hooks_dir / guard_module.GUARD_CONFIG_NAME).write_bytes(
+            guard_module._render_guard_config({"MACHINE_ID": "machine-42", "AGENT_SCAN_COMMAND": str(stub)})
+        )
         result = subprocess.run(
             [
                 self._ps_cmd(),
