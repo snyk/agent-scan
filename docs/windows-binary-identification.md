@@ -65,7 +65,28 @@ on a particular machine still depends on Windows successfully validating it.
   macOS uses `codesign` but rejects the reserved `windows:` identifier prefix;
   Linux remains unsupported. The upload field remains compatible.
 - Reject missing files, directories and non-`MZ` files before starting PowerShell.
-  Reverify each discovery; do not reuse a previous identity after a failure.
+  Within a discovery run, reuse the verdict for the same resolved path across
+  client configurations and nested local/remote phases. Failures remain failures.
+  Discard all verdicts when that run exits, including on an exception. The next
+  run verifies again; there is no mtime-based or persistent cache. Files replaced
+  during one run may still receive that run's earlier verdict.
+- On Windows, a command that needs search-path resolution is unidentified with
+  `env_overrides_search_path` if its config overrides `PATH` or `PATHEXT`, matched
+  case-insensitively. An absolute command or an explicitly supplied
+  `signature_command` still verifies. Apply this rule before reusing a verdict.
+  macOS search-path handling is unchanged.
+- After trimming whitespace, reject empty program names or characters in Unicode
+  categories `Cc`, `Cf`, `Co`, `Cs`, `Cn`, `Zl` or `Zp` as `unsafe_program_name`.
+  Ordinary non-ASCII names are supported. No NFC/NFKC normalization is applied;
+  the existing case-folding and URL encoding still form the identity.
+- Trust uses the machine's configured roots, including enterprise roots.
+  Revocation and expiry follow `Get-AuthenticodeSignature`'s Windows policy.
+  A valid RFC 3161 timestamp can keep a signature valid after the signing
+  certificate expires; it does not bypass other trust checks. See
+  [Microsoft's Authenticode timestamp guidance](https://learn.microsoft.com/en-us/windows/win32/seccrypto/time-stamping-authenticode-signatures).
+- Planned follow-up: in-process `WinVerifyTrust`, verifying and reading metadata
+  through one file handle without PowerShell, to reduce startup cost, timeouts
+  and the separate-reads gap.
 - Debug logs include fixed rejection reasons (for example `verifier_timeout`,
   `verifier_unavailable`, `no_embedded_signature` or `signature_not_valid`).
   Verifier stdout, stderr and the script are not included in error logs.
@@ -75,7 +96,10 @@ on a particular machine still depends on Windows successfully validating it.
 
 `tests/unit/test_windows_binary.py` exercises the public signature-check entry
 point with synthetic ASN.1 data and a mocked native verifier. It also exercises
-configuration discovery and serialization. Existing macOS tests remain in
+configuration discovery and serialization. Pipeline tests cover one verification
+per path per run, separate paths, failure/recovery across runs, and cleanup after
+a discovery exception. Mocked tests cover environment exclusions and Unicode
+rejections. Existing macOS tests remain in
 `tests/unit/test_signed_binary.py`.
 
 On Windows, `tests/e2e/test_windows_binary.py` downloads Snyk CLI `1.1309.0`
@@ -92,6 +116,8 @@ from the child used by the open-stdin test.
 
 Temporary PR #578 diagnostics run after these tests and print PowerShell startup,
 pinned Security-module import, and Authenticode timings for Snyk CLI and Node.
+The full verifier is also profiled with stage markers for PE extraction, import,
+Authenticode, version metadata and JSON/output, to distinguish later stalls.
 Output is visible even when the diagnostic passes; each diagnostic process has a
 60-second cap and reports errors without asserting trust. Certificate caches may
 already be warm. This does not change the production 15-second timeout or make
@@ -109,3 +135,11 @@ uv run --extra test python -m pytest tests/unit/test_windows_binary.py -k native
 The test reads and verifies the file; it never launches it. Without the two
 environment variables, this native test is skipped. A passing mocked test suite
 does not establish that the native verification path has passed on Windows.
+
+
+On 2026-12-01, the official signed macOS ARM64 Snyk CLI 1.1309.0 was probed in
+an isolated directory using only `--version`. Both the baseline and
+`NODE_OPTIONS=--require <marker.js>` returned `1.1309.0` with exit code zero;
+the marker was not created. No runtime-variable exclusion was added from this
+negative probe. This result does not establish Windows or MCP-launch behavior.
+The permanent Windows tests still never launch their downloaded executable.

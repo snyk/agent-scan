@@ -15,7 +15,6 @@ import pytest
 from asn1crypto import cms, keys, x509
 
 from agent_scan import signed_binary, windows_binary
-from agent_scan.agents import ClaudeCodeDiscoverer
 from agent_scan.models import StdioServer
 from agent_scan.signed_binary import check_server_signature
 
@@ -146,13 +145,73 @@ def test_renames_and_certificate_renewal_keep_identity_but_other_publishers_do_n
     assert identify(windows).binary_identifier != first
 
 
-def test_two_configurations_discover_the_same_identity(windows, tmp_path):
-    discoverer = ClaudeCodeDiscoverer(tmp_path)
-    first = discoverer._validate_servers({"snyk": {"command": str(windows[0]), "args": ["mcp"]}}, source="first.json")
-    second = discoverer._validate_servers({"snyk": {"command": str(windows[0]), "args": ["mcp"]}}, source="second.json")
-    assert isinstance(first, list) and isinstance(second, list)
-    assert first[0][1].binary_identifier is not None
-    assert first[0][1].binary_identifier == second[0][1].binary_identifier
+async def _discover_test_configs(tmp_path, monkeypatch, entries):
+    from agent_scan import pipelines
+
+    monkeypatch.setattr(pipelines, "get_readable_home_directories", lambda **kwargs: [(tmp_path, "test")])
+    paths = []
+    for index, entry in enumerate(entries):
+        path = tmp_path / f"client-{index}.json"
+        path.write_text(json.dumps({"mcpServers": {"server": entry}}))
+        paths.append(str(path))
+    (clients, unresolved, _), _ = await pipelines.discover_clients(
+        pipelines.InspectArgs(timeout=0, tokens=[], paths=paths), mode="off"
+    )
+    assert unresolved == []
+    assert len(clients) == len(entries)
+    servers = []
+    for client in clients:
+        for config in client.mcp_configs.values():
+            assert isinstance(config, list), config
+            servers.extend(server for _, server in config)
+    assert len(servers) == len(entries)
+    return servers
+
+
+@pytest.mark.asyncio
+async def test_two_configurations_discover_the_same_identity_once_per_run(windows, tmp_path, monkeypatch):
+    entries = [{"command": str(windows[0]), "args": ["mcp"]}] * 2
+    first = await _discover_test_configs(tmp_path, monkeypatch, entries)
+    assert first[0].binary_identifier is not None
+    assert first[0].binary_identifier == first[1].binary_identifier
+    assert windows[2].call_count == 1
+    windows[2].return_value.returncode = 1
+    second = await _discover_test_configs(tmp_path, monkeypatch, entries)
+    assert all(server.binary_identifier is None for server in second)
+    assert windows[2].call_count == 2  # No successful verdict survives into the next run.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rejected", "timeout"])
+async def test_failed_verification_is_deduplicated_but_retried_next_run(windows, tmp_path, monkeypatch, failure):
+    if failure == "timeout":
+        windows[2].side_effect = subprocess.TimeoutExpired("powershell", 15)
+    else:
+        windows[2].return_value.returncode = 1
+    entries = [{"command": str(windows[0]), "binary_identifier": "forged"}] * 2
+    first = await _discover_test_configs(tmp_path, monkeypatch, entries)
+    assert all(server.binary_identifier is None for server in first)
+    assert windows[2].call_count == 1
+    windows[2].side_effect = None
+    windows[2].return_value.returncode = 0
+    second = await _discover_test_configs(tmp_path, monkeypatch, entries)
+    assert all(server.binary_identifier is not None for server in second)
+    assert windows[2].call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_different_binaries_get_separate_verdicts(windows, tmp_path, monkeypatch):
+    other = tmp_path / "other.exe"
+    other.write_bytes(b"MZtest placeholder")
+    windows[2].side_effect = [
+        subprocess.CompletedProcess([], 0, stdout=output()),
+        subprocess.CompletedProcess([], 0, stdout=output(certificate(publisher="Other Publisher"))),
+    ]
+    servers = await _discover_test_configs(
+        tmp_path, monkeypatch, [{"command": str(windows[0])}, {"command": str(other)}]
+    )
+    assert all(server.binary_identifier is not None for server in servers)
+    assert servers[0].binary_identifier != servers[1].binary_identifier
     assert windows[2].call_count == 2
 
 
@@ -371,3 +430,89 @@ def test_unicode_original_filename_is_decoded_as_utf8(windows):
     ).encode("utf-8")
     assert identify(windows).binary_identifier is not None
     assert "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)" in windows[2].call_args.args[0][-1]
+
+
+@pytest.mark.parametrize("key", ["Path", "PATH", "pathext"])
+def test_search_path_environment_overrides_skip_windows_identification(windows, monkeypatch, caplog, key):
+    # Even a resolver fallback to an absolute path must not hide a bare configured command.
+    monkeypatch.setattr(signed_binary, "resolve_command_and_args", lambda server: (str(windows[0]), []))
+    with caplog.at_level("DEBUG"):
+        server = check_server_signature(StdioServer(command="snyk", env={key: "override"}, binary_identifier="forged"))
+    assert server.binary_identifier is None
+    assert "env_overrides_search_path" in caplog.text
+    windows[2].assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["absolute", "signature_command", "other_env"])
+def test_unambiguous_windows_commands_still_verify(windows, monkeypatch, kind):
+    if kind == "absolute":
+        server = StdioServer(command=str(windows[0]), env={"PATH": "override"})
+        check_server_signature(server)
+    elif kind == "signature_command":
+        server = StdioServer(command="snyk", env={"PATHEXT": "override"})
+        check_server_signature(server, signature_command=str(windows[0]))
+    else:
+        monkeypatch.setattr(signed_binary.shutil, "which", lambda command: str(windows[0]))
+        server = StdioServer(command="snyk", env={"SNYK_API": "https://example.test"})
+        check_server_signature(server)
+    assert server.binary_identifier is not None
+    windows[2].assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_environment_exclusion_is_checked_before_cached_verdict(windows, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(signed_binary.shutil, "which", lambda command: str(windows[0]))
+    with caplog.at_level("DEBUG"):
+        servers = await _discover_test_configs(
+            tmp_path,
+            monkeypatch,
+            [
+                {"command": str(windows[0])},
+                {"command": "snyk", "env": {"Path": "override"}, "binary_identifier": "forged"},
+            ],
+        )
+    assert servers[0].binary_identifier is not None
+    assert servers[1].binary_identifier is None
+    assert windows[2].call_count == 1
+    assert "env_overrides_search_path" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a\u200bb", "a\u202eb", "a\nb", "a\ue000b", "a\u0378b", "a\u2028b", "a\u2029b"],
+    ids=["zero-width", "bidi", "newline", "private-use", "unassigned", "line-separator", "paragraph-separator"],
+)
+def test_unsafe_unicode_program_names_are_rejected(windows, caplog, name):
+    cert = certificate()
+    windows[2].return_value.stdout = output(cert, signed_data(cert, name).dump())
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert "unsafe_program_name" in caplog.text
+
+
+@pytest.mark.parametrize("name,encoded", [("工具", "%E5%B7%A5%E5%85%B7"), ("é", "%C3%A9"), ("e\u0301", "e%CC%81")])
+def test_safe_unicode_program_names_keep_their_signed_form(windows, name, encoded):
+    cert = certificate()
+    windows[2].return_value.stdout = output(cert, signed_data(cert, name).dump())
+    assert identify(windows).binary_identifier == f"windows:{hashlib.sha256(cert.subject.dump()).hexdigest()}:{encoded}"
+
+
+@pytest.mark.asyncio
+async def test_discovery_exception_discards_windows_verdicts(windows, tmp_path, monkeypatch):
+    from agent_scan import pipelines
+
+    original = pipelines.client_to_inspect_from_path
+
+    async def fail_after_verification(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise RuntimeError("discovery aborted")
+
+    monkeypatch.setattr(pipelines, "client_to_inspect_from_path", fail_after_verification)
+    entries = [{"command": str(windows[0])}]
+    with pytest.raises(RuntimeError, match="discovery aborted"):
+        await _discover_test_configs(tmp_path, monkeypatch, entries)
+    assert windows[2].call_count == 1
+    monkeypatch.setattr(pipelines, "client_to_inspect_from_path", original)
+    servers = await _discover_test_configs(tmp_path, monkeypatch, entries)
+    assert servers[0].binary_identifier is not None
+    assert windows[2].call_count == 2

@@ -5,12 +5,30 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
 from agent_scan.models import StdioServer
 from agent_scan.utils import resolve_command_and_args
 from agent_scan.windows_binary import identify_windows_binary
 
 logger = logging.getLogger(__name__)
+_windows_verdicts: ContextVar[dict[str, str | None] | None] = ContextVar("windows_verdicts", default=None)
+
+
+@asynccontextmanager
+async def signature_verification_run() -> AsyncIterator[None]:
+    """Share Windows verdicts within one discovery, including its nested phases."""
+    if _windows_verdicts.get() is not None:
+        yield
+        return
+    token = _windows_verdicts.set({})
+    try:
+        yield
+    finally:
+        _windows_verdicts.reset(token)
+
 
 # Binaries that execute arbitrary user-supplied code. Even when properly signed,
 # they don't make the MCP server itself trustworthy — the real code being run
@@ -49,6 +67,14 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
         logger.info(f"Binary signature check not supported on {sys.platform}.")
         return server
     try:
+        if (
+            sys.platform == "win32"
+            and signature_command is None
+            and not os.path.isabs(server.command)
+            and any(key.casefold() in {"path", "pathext"} for key in (server.env or {}))
+        ):
+            logger.debug("Binary identification rejected: env_overrides_search_path")
+            return server
         command, _ = (
             (signature_command, server.args) if signature_command is not None else resolve_command_and_args(server)
         )
@@ -62,7 +88,16 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
             return server
 
         if sys.platform == "win32":
+            verdicts = _windows_verdicts.get()
+            if verdicts is not None and binary_path in verdicts:
+                server.binary_identifier = verdicts[binary_path]
+                return server
+            if verdicts is not None:
+                # An exception must remain a failed verdict for the rest of this run.
+                verdicts[binary_path] = None
             server.binary_identifier = identify_windows_binary(binary_path, is_code_launcher=_is_code_launcher)
+            if verdicts is not None:
+                verdicts[binary_path] = server.binary_identifier
             return server
 
         verification = subprocess.run(

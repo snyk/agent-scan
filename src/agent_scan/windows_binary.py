@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import subprocess
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar
@@ -120,14 +121,16 @@ def _identifier_from_verified_signature(certificate_der: bytes, signature_der: b
         return None
     opus = _SpcSpOpusInfo.load(descriptions[0]["values"][0].dump(), strict=True)
     name = opus["program_name"].native
-    if not isinstance(name, str) or not name.strip() or len(name) > 256:
+    if not isinstance(name, str) or len(name) > 256:
         return None
-    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+    name = name.strip()
+    if not name or any(unicodedata.category(char) in {"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"} for char in name):
+        _reject("unsafe_program_name")
         return None
     # A certificate thumbprint changes on renewal. The publisher's subject and
     # signed product description are stable across versions and file renames.
     publisher = hashlib.sha256(certificate.subject.dump()).hexdigest()
-    return f"windows:{publisher}:{quote(name.strip().casefold(), safe='')}"
+    return f"windows:{publisher}:{quote(name.casefold(), safe='')}"
 
 
 def _reject(reason: str) -> None:

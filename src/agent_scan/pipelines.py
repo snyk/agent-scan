@@ -30,6 +30,7 @@ from agent_scan.redact import redact_inspected_path
 from agent_scan.remote_discovery.builder import build_clients
 from agent_scan.remote_discovery.client import RemoteDiscoveryError, run_remote_discovery
 from agent_scan.remote_discovery.parity import LocalPhaseKeys, client_keys, compare, counts, home_counts
+from agent_scan.signed_binary import signature_verification_run
 from agent_scan.utils import get_readable_home_directories
 from agent_scan.verify_api import AgentScanConfig, RemoteDiscoveryMode, analyze_machine
 from agent_scan.well_known_clients import get_well_known_clients
@@ -76,6 +77,7 @@ class PushArgs(BaseModel):
     version: str | None = None
 
 
+@signature_verification_run()
 async def discover_clients_to_inspect(
     inspect_args: InspectArgs,
     phase_keys: LocalPhaseKeys | None = None,
@@ -232,6 +234,7 @@ class RemoteOutcome:
     partial: bool = False
 
 
+@signature_verification_run()
 async def discover_clients_remotely(
     inspect_args: InspectArgs,
     discovery_url: str,
@@ -290,6 +293,7 @@ async def discover_clients_remotely(
 SHADOW_TIMEOUT_S = 90.0
 
 
+@signature_verification_run()
 async def discover_clients(
     inspect_args: InspectArgs,
     mode: RemoteDiscoveryMode,
