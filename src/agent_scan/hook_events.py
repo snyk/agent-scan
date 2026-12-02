@@ -143,23 +143,18 @@ def agent_surface(hook_client: str) -> str | None:
     """Classify the invoking client's surface without sending environment values."""
     env = os.environ
     if hook_client == "claude-code":
-        entrypoint = env.get("CLAUDE_CODE_ENTRYPOINT")
-        if entrypoint is None:
-            return None
-        return {"cli": "cli", "sdk-cli": "cli", "claude-desktop": "desktop", "claude-vscode": "vscode"}.get(
-            entrypoint, "unrecognized"
-        )
-    if hook_client == "cursor":
+        surfaces = {"cli": "cli", "sdk-cli": "cli", "claude-desktop": "desktop", "claude-vscode": "vscode"}
+        if surface := surfaces.get(env.get("CLAUDE_CODE_ENTRYPOINT", "")):
+            return surface
+    elif hook_client == "cursor":
         if env.get("CURSOR_AGENT_SOCKET"):
             return "cloud"
         invocation = env.get("CURSOR_INVOKED_AS")
-        if invocation is not None:
-            return "cli" if invocation in ("agent", "cursor-agent") else "unrecognized"
-        if env.get("CURSOR_CLI_MODE") == "local":
+        if invocation in ("agent", "cursor-agent"):
+            return "cli"
+        if invocation is None and env.get("CURSOR_CLI_MODE") == "local":
             return "desktop"
-        if "CURSOR_CLI_MODE" in env or "CURSOR_CLI" in env:
-            return "unrecognized"
-    if hook_client == "github-copilot":
+    elif hook_client == "github-copilot":
         agent = env.get("AI_AGENT")
         cli = env.get("COPILOT_CLI")
         if agent == "github_copilot_vscode_agent":
@@ -170,8 +165,13 @@ def agent_surface(hook_client: str) -> str | None:
             return "cli"
         if (agent or "").startswith("github_copilot_") or cli:
             return "copilot"
-        if agent is not None or cli is not None:
-            return "unrecognized"
+
+    # A blank socket is equivalent to an absent marker.
+    if any(
+        marker in env and (marker != "CURSOR_AGENT_SOCKET" or bool(env.get(marker)))
+        for marker in SURFACE_MARKERS.get(hook_client, ())
+    ):
+        return "unrecognized"
     return None
 
 
