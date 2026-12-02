@@ -9,8 +9,8 @@
 # Values are read from snyk-agent-guard.conf next to this script, written by
 # `snyk-agent-scan guard install`, with the same rule as snyk-agent-guard.ps1: a key the file
 # contains wins even when empty, and only an absent one comes from the parameter and then the
-# environment. Such a REMOTE_HOOKS_BASE_URL must be an https Snyk host, and machine identity
-# (ADS_TOKEN_COMMAND, TENANT_ID) is taken from the file only. A file that can't be read ends
+# environment. Such a REMOTE_HOOKS_BASE_URL must be an https Snyk host, and such an
+# ADS_TOKEN_COMMAND the fully qualified path of an existing file. A file that can't be read ends
 # discovery quietly.
 #
 # AGENT_SCAN_COMMAND must be the absolute path of an existing file, wherever it comes from. It
@@ -34,8 +34,7 @@ param(
     [string]$MachineSerial,
     [string]$AgentScanCommand,
 
-    # Accepted but never used: machine identity comes from the configuration file only, and
-    # hook commands written by earlier versions still pass these.
+    # Hook commands written by earlier versions pass these for machine identity.
     [string]$TokenCommand,
     [string]$TenantId
 )
@@ -68,16 +67,24 @@ function Resolve-Value([string]$key, [string]$parameter, [string]$fromEnv) {
     if ($parameter) { return $parameter }
     return $fromEnv
 }
-$envPushKey = if (Test-Path Env:PUSH_KEY) { $env:PUSH_KEY } else { $env:PUSHKEY }
+# As in snyk-agent-guard.ps1, a -TokenCommand parameter outranks a push key from the
+# environment.
+$tokenCommandParam = $TokenCommand -and -not $Config.ContainsKey("ADS_TOKEN_COMMAND")
+$envPushKey = if ($tokenCommandParam) { "" } elseif (Test-Path Env:PUSH_KEY) { $env:PUSH_KEY } else { $env:PUSHKEY }
 $Values = @{
     PUSH_KEY = Resolve-Value "PUSH_KEY" $PushKey $envPushKey
     REMOTE_HOOKS_BASE_URL = Resolve-Value "REMOTE_HOOKS_BASE_URL" $RemoteUrl $env:REMOTE_HOOKS_BASE_URL
     MACHINE_ID = Resolve-Value "MACHINE_ID" $MachineId $env:MACHINE_ID
     MACHINE_SERIAL = Resolve-Value "MACHINE_SERIAL" $MachineSerial $env:MACHINE_SERIAL
     AGENT_SCAN_COMMAND = Resolve-Value "AGENT_SCAN_COMMAND" $AgentScanCommand $env:AGENT_SCAN_COMMAND
-    # Machine identity comes from the file only, so the environment can never switch to it.
-    ADS_TOKEN_COMMAND = $Config["ADS_TOKEN_COMMAND"]
-    TENANT_ID = $Config["TENANT_ID"]
+    ADS_TOKEN_COMMAND = Resolve-Value "ADS_TOKEN_COMMAND" $TokenCommand $env:ADS_TOKEN_COMMAND
+    TENANT_ID = Resolve-Value "TENANT_ID" $TenantId $env:TENANT_ID
+}
+# Fully qualified only: IsPathRooted would also accept a drive-relative C:name, which resolves
+# against the working directory.
+function Test-FullyQualified([string]$path) {
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { return $path -match '^([A-Za-z]:[\\/]|[\\/]{2})' }
+    return $path.StartsWith('/')
 }
 # A missing or empty URL, from any source, would make `guard discover` fall back to its
 # default API, and one that isn't from the file must be a Snyk host, so either ends here, as
@@ -85,9 +92,19 @@ $Values = @{
 $url = $Values["REMOTE_HOOKS_BASE_URL"]
 if (-not $url) { exit 0 }
 if (-not $Config.ContainsKey("REMOTE_HOOKS_BASE_URL") -and $url -cnotmatch $EnvUrlPattern) { exit 0 }
-# Without a push key from the file, a parameter or the environment must supply one: neither
-# can supply a machine identity, so there would be nothing to authenticate with.
-if (-not $Config.ContainsKey("PUSH_KEY") -and -not $Values["PUSH_KEY"] -and -not $Values["ADS_TOKEN_COMMAND"]) { exit 0 }
+# Without a push key from the file, a parameter or the environment must supply a push key or a
+# machine identity, or there is nothing to authenticate with.
+$token = $Values["ADS_TOKEN_COMMAND"]
+if (-not $Config.ContainsKey("PUSH_KEY") -and -not $Values["PUSH_KEY"] -and -not $token) { exit 0 }
+# As in snyk-agent-guard.ps1, a token command from a parameter or the environment that would be
+# used (no push key) must be the fully qualified path of an existing file, because it gets run.
+if (-not $Values["PUSH_KEY"] -and $token -and -not $Config.ContainsKey("ADS_TOKEN_COMMAND") -and
+    (-not (Test-FullyQualified $token) -or -not (Test-Path -LiteralPath $token -PathType Leaf))) { exit 0 }
+# A push key wins (see snyk-agent-guard.ps1), so only the auth in use is handed on.
+if ($Values["PUSH_KEY"]) {
+    $Values["ADS_TOKEN_COMMAND"] = ""
+    $Values["TENANT_ID"] = ""
+}
 
 # Every value is set, even when empty (which removes it): an inherited one must not stand in
 # for the one resolved above. `guard discover` uses the push key when PUSH_KEY is set,
@@ -102,14 +119,7 @@ if (-not $env:MACHINE_ID) { exit 0 }
 
 $cmd = $Values["AGENT_SCAN_COMMAND"]
 if (-not $cmd) { exit 0 }
-# Fully qualified only: IsPathRooted would also accept a drive-relative C:name, which resolves
-# against the working directory.
-$absolute = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
-    $cmd -match '^([A-Za-z]:[\\/]|[\\/]{2})'
-} else {
-    $cmd.StartsWith('/')
-}
-if (-not $absolute -or -not (Test-Path -LiteralPath $cmd -PathType Leaf)) {
+if (-not (Test-FullyQualified $cmd) -or -not (Test-Path -LiteralPath $cmd -PathType Leaf)) {
     [Console]::Error.WriteLine("snyk-agent-guard: AGENT_SCAN_COMMAND must be the absolute path of an executable file; session-start discovery skipped")
     exit 0
 }

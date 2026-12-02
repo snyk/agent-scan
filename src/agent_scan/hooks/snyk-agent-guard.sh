@@ -9,14 +9,17 @@
 #   bash snyk-agent-guard.sh --client codex
 #   bash snyk-agent-guard.sh --client github-copilot
 #   PUSH_KEY=... REMOTE_HOOKS_BASE_URL=... MACHINE_ID=... bash snyk-agent-guard.sh --client cursor
+#   PUSH_KEY= PUSHKEY= ADS_TOKEN_COMMAND=... REMOTE_HOOKS_BASE_URL=... TENANT_ID=... \
+#     MACHINE_ID=... bash snyk-agent-guard.sh --client cursor
 #
 # Values are read from snyk-agent-guard.conf next to this script, written by
 # `snyk-agent-scan guard install`, and the file wins: a key it contains is used even when
 # empty, and guard install writes every key, so an installed file pins all values. Only a key
 # the file does not contain, or every key when there is no file, comes from the environment
 # instead: PUSH_KEY (PUSHKEY stands in only for an unset PUSH_KEY), REMOTE_HOOKS_BASE_URL,
-# MACHINE_ID, MACHINE_SERIAL. Such a REMOTE_HOOKS_BASE_URL must be https to snyk.io or a
-# subdomain, and machine identity (ADS_TOKEN_COMMAND, TENANT_ID) is taken from the file only.
+# MACHINE_ID, MACHINE_SERIAL, ADS_TOKEN_COMMAND, TENANT_ID. Such a REMOTE_HOOKS_BASE_URL must
+# be https to snyk.io or a subdomain, and such an ADS_TOKEN_COMMAND the absolute path of an
+# executable file.
 # A file that exists but can't be read fails open, and so does a missing, empty or invalid
 # required value (see below), so a lost or broken configuration does not block the agent.
 #
@@ -112,6 +115,7 @@ CFG_TENANT_ID=""
 CFG_REMOTE_HOOKS_BASE_URL=""
 CFG_MACHINE_ID=""
 CFG_MACHINE_SERIAL=""
+CFG_TOKEN_COMMAND_FROM_ENV=0
 
 # The endpoint an environment may name: https to snyk.io or a subdomain. The
 # configuration file is trusted and not checked, so a local endpoint goes there.
@@ -155,8 +159,14 @@ load_config() {
   fi
   [[ "$present" == *" MACHINE_ID "* ]] || CFG_MACHINE_ID="${MACHINE_ID:-}"
   [[ "$present" == *" MACHINE_SERIAL "* ]] || CFG_MACHINE_SERIAL="${MACHINE_SERIAL:-}"
-  # ADS_TOKEN_COMMAND and TENANT_ID come from the file only, so the environment can never
-  # switch the hook to machine identity.
+  # Machine identity falls back too, so main's commands, which carry it in the environment,
+  # keep working without a file. A token command from the environment is checked harder (see
+  # main), because the hook runs it on every call.
+  if [[ "$present" != *" ADS_TOKEN_COMMAND "* ]]; then
+    CFG_ADS_TOKEN_COMMAND="${ADS_TOKEN_COMMAND:-}"
+    CFG_TOKEN_COMMAND_FROM_ENV=1
+  fi
+  [[ "$present" == *" TENANT_ID "* ]] || CFG_TENANT_ID="${TENANT_ID:-}"
 }
 
 
@@ -334,6 +344,10 @@ hook_main() {
     [[ -n "$CFG_REMOTE_HOOKS_BASE_URL" && -n "$CFG_TENANT_ID" ]] || fail_open "$client"
     # A bare name would be looked up in the agent's PATH.
     [[ "$CFG_ADS_TOKEN_COMMAND" == /* ]] || fail_open "$client"
+    # One from the environment must also be an existing executable file. The file is trusted.
+    if (( CFG_TOKEN_COMMAND_FROM_ENV )); then
+      [[ -f "$CFG_ADS_TOKEN_COMMAND" && -x "$CFG_ADS_TOKEN_COMMAND" ]] || fail_open "$client"
+    fi
     # Tenant ids are UUIDs; one that would need escaping in the URL path is refused.
     [[ "$CFG_TENANT_ID" =~ ^[A-Za-z0-9._~-]+$ ]] || fail_open "$client"
   else
