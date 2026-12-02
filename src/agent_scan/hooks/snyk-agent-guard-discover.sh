@@ -71,11 +71,13 @@ if in_file PUSH_KEY; then PUSH_KEY="$FILE_PUSH_KEY"; else PUSH_KEY="${PUSH_KEY-$
 if in_file REMOTE_HOOKS_BASE_URL; then
   REMOTE_HOOKS_BASE_URL="$FILE_REMOTE_HOOKS_BASE_URL"
 else
-  # A missing URL would make `guard discover` fall back to its default API, so it ends here,
-  # like the forwarder's error for a URL that isn't a Snyk host.
+  # Not from the file, so it must be a Snyk host, as in snyk-agent-guard.sh.
   REMOTE_HOOKS_BASE_URL="${REMOTE_HOOKS_BASE_URL:-}"
-  [[ -n "$REMOTE_HOOKS_BASE_URL" && "$REMOTE_HOOKS_BASE_URL" =~ $ENV_URL_RE ]] || exit 0
+  [[ -z "$REMOTE_HOOKS_BASE_URL" || "$REMOTE_HOOKS_BASE_URL" =~ $ENV_URL_RE ]] || exit 0
 fi
+# A missing or empty URL, from any source, would make `guard discover` fall back to its
+# default API, so it ends here, as the forwarder fails open.
+[[ -n "$REMOTE_HOOKS_BASE_URL" ]] || exit 0
 if in_file MACHINE_ID; then MACHINE_ID="$FILE_MACHINE_ID"; else MACHINE_ID="${MACHINE_ID:-}"; fi
 if in_file MACHINE_SERIAL; then MACHINE_SERIAL="$FILE_MACHINE_SERIAL"; else MACHINE_SERIAL="${MACHINE_SERIAL:-}"; fi
 if in_file AGENT_SCAN_COMMAND; then
