@@ -24,16 +24,17 @@
 # and TENANT_ID). With machine identity every run calls
 # `<token command> token --base-url <remote url>` and POSTs to the tenant route with the token as
 # a bearer token. A push key wins: when PUSH_KEY is set, ADS_TOKEN_COMMAND is ignored. Machine
-# identity applies when no push key is set and ADS_TOKEN_COMMAND is; a missing value is then a
-# usage error. A token command that fails, times out or prints anything other than one token
+# identity applies when no push key is set and ADS_TOKEN_COMMAND is; a missing value then fails
+# open. A token command that fails, times out or prints anything other than one token
 # fails open like an unreachable API; there is no fallback to the push key. The token is never
 # logged and never put on a command line.
 #
 # The request is bounded by $TIMEOUT_SECONDS below. Transport and HTTP failures, that timeout
 # included, fail open: exit 0, one line on stderr, and on stdout a systemMessage JSON object
 # for the clients whose hook output defines one (Claude Code, Codex) so the user is told
-# that Agent Guard did not validate the action; nothing on stdout for the others. A missing
-# or unreadable configuration file fails open the same way. Usage errors exit 1.
+# that Agent Guard did not validate the action; nothing on stdout for the others. A missing,
+# unreadable or incomplete configuration fails open the same way. Errors in the hook command
+# itself exit 1.
 #
 # Requirements: PowerShell 5.1+ (built-in on Windows 10+)
 #
@@ -76,14 +77,15 @@ $FAIL_OPEN_MESSAGE = "Unable to reach Snyk Evo to validate agent behavior. Pleas
 # get nothing on stdout).
 $SYSTEM_MESSAGE_CLIENTS = @("claude-code", "codex")
 
-# Transport and HTTP failures must not block the agent (see snyk-agent-guard.sh): exit 0,
-# the user-facing sentence plus the technical reason on stderr, and the sentence as a
-# systemMessage on stdout only where the client renders it. [Console]::Error is used
-# instead of Write-Error, which $ErrorActionPreference = "Stop" would turn into a
-# terminating error, a multi-line ErrorRecord and exit code 1. Usage errors below keep
-# Write-Error and exit 1.
-function FailOpen([string]$reason) {
-    [Console]::Error.WriteLine("snyk-agent-guard: $FAIL_OPEN_MESSAGE ($reason; failing open)")
+# Transport and HTTP failures, and a configuration that can't be used, must not block the
+# agent (see snyk-agent-guard.sh): exit 0, the user-facing sentence plus the technical reason
+# on stderr, and the sentence as a systemMessage on stdout only where the client renders it.
+# [Console]::Error is used instead of Write-Error, which $ErrorActionPreference = "Stop" would
+# turn into a terminating error, a multi-line ErrorRecord and exit code 1. Errors in the hook
+# command itself (no payload) keep Write-Error and exit 1.
+function FailOpen([string]$reason = "") {
+    $detail = if ($reason) { "$reason; " } else { "" }
+    [Console]::Error.WriteLine("snyk-agent-guard: $FAIL_OPEN_MESSAGE (${detail}failing open)")
     if ($SYSTEM_MESSAGE_CLIENTS -contains $Client) {
         [Console]::Out.WriteLine('{"systemMessage":"' + $FAIL_OPEN_MESSAGE + '"}')
     }
@@ -154,26 +156,22 @@ $ConfigFile = Join-Path $PSScriptRoot "snyk-agent-guard.conf"
 # configuration file is trusted and not checked, so a local endpoint goes there.
 $EnvUrlPattern = '^https://([A-Za-z0-9-]+\.)*snyk\.io(:[0-9]+)?(/.*)?$'
 $Config = @{}
-$configExists = Test-Path -LiteralPath $ConfigFile
-$configMissing = "configuration file missing or unreadable: $ConfigFile"
-if ($configExists) {
+if (Test-Path -LiteralPath $ConfigFile) {
     # The file's values can't be known, so nothing falls back. Fails open like an unreachable
     # API: exiting 1 would block the agent (Copilot denies the tool call).
     if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
-        FailOpen "$configMissing; run 'snyk-agent-scan guard install'"
+        FailOpen
     }
     try {
         $configLines = @(Get-Content -LiteralPath $ConfigFile -Encoding UTF8)
     } catch {
-        FailOpen "$configMissing; run 'snyk-agent-scan guard install'"
+        FailOpen
     }
     foreach ($line in $configLines) {
         $parts = $line.Split([char[]]@('='), 2)
         if ($parts.Count -eq 2) { $Config[$parts[0]] = $parts[1] }
     }
 }
-# Where a missing value was looked for, for the error messages.
-$ConfigSource = "$ConfigFile, the parameters or the environment"
 
 # A key in the file wins even when empty; only an absent one comes from the parameter, then
 # the environment.
@@ -189,8 +187,7 @@ $urlFromFile = $Config.ContainsKey("REMOTE_HOOKS_BASE_URL")
 $RemoteUrl = Resolve-Value "REMOTE_HOOKS_BASE_URL" $RemoteUrl $env:REMOTE_HOOKS_BASE_URL
 if (-not $urlFromFile -and $RemoteUrl -and $RemoteUrl -cnotmatch $EnvUrlPattern) {
     # Not from the file, which is trusted and never checked.
-    Write-Error "REMOTE_HOOKS_BASE_URL is not a Snyk endpoint: $RemoteUrl"
-    exit 1
+    FailOpen
 }
 $MachineId = Resolve-Value "MACHINE_ID" $MachineId $env:MACHINE_ID
 $MachineSerial = Resolve-Value "MACHINE_SERIAL" $MachineSerial $env:MACHINE_SERIAL
@@ -199,43 +196,21 @@ $MachineSerial = Resolve-Value "MACHINE_SERIAL" $MachineSerial $env:MACHINE_SERI
 $TokenCommand = $Config["ADS_TOKEN_COMMAND"]
 $TenantId = $Config["TENANT_ID"]
 
-# A required value is missing. Without a configuration file that is what a lost file looks
-# like, so it fails open; with one it is a usage error.
-function Stop-MissingValue([string]$message) {
-    if (-not $configExists) {
-        FailOpen "$configMissing, and $message; run 'snyk-agent-scan guard install'"
-    }
-    Write-Error $message
-    exit 1
-}
-
 # A push key wins over machine identity (see the header).
 $machineIdentity = (-not $PushKey) -and [bool]$TokenCommand
-if (-not $RemoteUrl) {
-    $required = if ($machineIdentity) { " (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)" } else { "" }
-    Stop-MissingValue "REMOTE_HOOKS_BASE_URL is not set in $ConfigSource$required"
-}
+# A missing or invalid value fails open, like a lost configuration file (see FailOpen).
+if (-not $RemoteUrl) { FailOpen }
 if ($machineIdentity) {
-    if (-not $TenantId) {
-        Write-Error "TENANT_ID is not set in $ConfigFile (machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID)"
-        exit 1
-    }
+    # Machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID.
+    if (-not $TenantId) { FailOpen }
     # A bare name would be looked up in PATH and the current directory.
-    if (-not [System.IO.Path]::IsPathRooted($TokenCommand)) {
-        Write-Error "ADS_TOKEN_COMMAND must be an absolute path"
-        exit 1
-    }
+    if (-not [System.IO.Path]::IsPathRooted($TokenCommand)) { FailOpen }
     # Tenant ids are UUIDs; one that would need escaping in the URL path is refused.
-    if ($TenantId -notmatch '^[A-Za-z0-9._~-]+$') {
-        Write-Error "TENANT_ID is not a valid tenant id"
-        exit 1
-    }
+    if ($TenantId -notmatch '^[A-Za-z0-9._~-]+$') { FailOpen }
 } elseif (-not $PushKey) {
-    Stop-MissingValue "PUSH_KEY is not set in $ConfigSource"
+    FailOpen
 }
-if (-not $MachineId) {
-    Stop-MissingValue "MACHINE_ID is not set in $ConfigSource"
-}
+if (-not $MachineId) { FailOpen }
 
 switch ($Client) {
     "claude-code" {

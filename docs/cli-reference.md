@@ -430,10 +430,10 @@ The scripts resolve each value on its own:
    This applies to `PUSH_KEY`, `REMOTE_HOOKS_BASE_URL`, `MACHINE_ID`, `MACHINE_SERIAL` and `AGENT_SCAN_COMMAND`.
    Machine identity (`ADS_TOKEN_COMMAND`, `TENANT_ID`) is taken from the file only.
 
-If a required value is missing everywhere, the hook stops with a usage error when there's a configuration file, and
-fails open when there isn't: exit 0, one line on stderr, and the `systemMessage` where supported. A lost file then
-doesn't block the agent. A file that exists but can't be read, for example one without read permission, also fails
-open, and nothing falls back. The discovery hook does nothing in these cases.
+If a required value is missing everywhere or isn't valid, for example a `REMOTE_HOOKS_BASE_URL` from the environment
+that isn't a Snyk endpoint, the hook fails open: exit 0, one line on stderr, and the `systemMessage` where supported.
+A lost or broken configuration then doesn't block the agent. A file that exists but can't be read, for example one
+without read permission, also fails open, and nothing falls back. The discovery hook does nothing in these cases.
 
 This lets the hook scripts run without `guard install`, for example from a plugin that ships them with commands like
 `PUSH_KEY="$PUSH_KEY" bash .../snyk-agent-guard.sh --client claude-code`.

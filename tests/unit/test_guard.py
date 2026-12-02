@@ -4392,7 +4392,7 @@ class TestBashHookScript:
         assert json.loads(req["headers"]["X-User"])["cli_version"] == "unknown"
         assert "__AGENT_SCAN_VERSION__" not in req["headers"]["User-Agent"]
 
-    def test_missing_machine_id_fails(self, tmp_path, hook_server):
+    def test_missing_machine_id_fails_open(self, tmp_path, hook_server):
         script = _get_script_path("snyk-agent-guard.sh")
         result = _run_installed_hook(
             tmp_path,
@@ -4407,10 +4407,9 @@ class TestBashHookScript:
                 "REMOTE_HOOKS_BASE_URL": hook_server,
             },
         )
-        assert result.returncode != 0
-        assert "MACHINE_ID" in result.stderr
+        _assert_generic_fail_open(result)
 
-    def test_missing_push_key_fails(self, tmp_path, hook_server):
+    def test_missing_push_key_fails_open(self, tmp_path, hook_server):
         script = _get_script_path("snyk-agent-guard.sh")
         result = _run_installed_hook(
             tmp_path,
@@ -4424,10 +4423,9 @@ class TestBashHookScript:
                 "REMOTE_HOOKS_BASE_URL": hook_server,
             },
         )
-        assert result.returncode != 0
-        assert "PUSH_KEY" in result.stderr
+        _assert_generic_fail_open(result)
 
-    def test_missing_url_fails(self, tmp_path):
+    def test_missing_url_fails_open(self, tmp_path):
         script = _get_script_path("snyk-agent-guard.sh")
         result = _run_installed_hook(
             tmp_path,
@@ -4442,8 +4440,7 @@ class TestBashHookScript:
                 "MACHINE_ID": "machine-42",
             },
         )
-        assert result.returncode != 0
-        assert "REMOTE_HOOKS_BASE_URL" in result.stderr
+        _assert_generic_fail_open(result)
 
     # --- failure handling: transport and HTTP failures fail open -----------------------
 
@@ -4962,7 +4959,7 @@ class TestPowerShellHookScript:
         assert json.loads(req["headers"]["X-User"])["cli_version"] == "unknown"
         assert "__AGENT_SCAN_VERSION__" not in req["headers"]["User-Agent"]
 
-    def test_missing_machine_id_fails(self, hook_server):
+    def test_missing_machine_id_fails_open(self, hook_server):
         script = _get_script_path("snyk-agent-guard.ps1")
         env = dict(__import__("os").environ)
         env.pop("MACHINE_ID", None)
@@ -4984,10 +4981,9 @@ class TestPowerShellHookScript:
             timeout=15,
             env=env,
         )
-        assert result.returncode != 0
-        assert "MACHINE_ID" in result.stderr
+        _assert_generic_fail_open(result)
 
-    def test_missing_push_key_fails(self, hook_server):
+    def test_missing_push_key_fails_open(self, hook_server):
         script = _get_script_path("snyk-agent-guard.ps1")
         env = dict(__import__("os").environ)
         env.pop("PUSH_KEY", None)
@@ -5000,7 +4996,7 @@ class TestPowerShellHookScript:
             timeout=15,
             env=env,
         )
-        assert result.returncode != 0
+        _assert_generic_fail_open(result)
 
     # --- failure handling: transport and HTTP failures fail open -----------------------
 
@@ -9914,8 +9910,7 @@ class TestBashHookScriptMachineIdentity:
         else:
             # No file and no push key: what a lost file looks like, so it fails open.
             assert result.returncode == 0, result.stderr
-            assert "PUSH_KEY is not set in" in result.stderr
-            assert "failing open" in result.stderr
+            assert result.stderr.strip() == f"snyk-agent-guard: {FAIL_OPEN_MESSAGE} (failing open)"
 
         # With a push key it runs, and guard discover gets no machine identity to prefer.
         env["PUSH_KEY"] = "pk-env"
@@ -9971,10 +9966,9 @@ class TestBashHookScriptMachineIdentity:
         _fake_token_command(tmp_path)
         result = self._run(hook_server, tmp_path, client="cursor", ADS_TOKEN_COMMAND="ads-installer")
 
-        assert result.returncode != 0
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
         assert not (tmp_path / "token-runs").exists()
-        assert "ADS_TOKEN_COMMAND must be an absolute path" in result.stderr
 
     def test_hung_token_command_fails_open_within_the_budget(self, hook_server, tmp_path):
         script = _forwarder_with_budget(tmp_path, "snyk-agent-guard.sh", 1)
@@ -9990,20 +9984,18 @@ class TestBashHookScriptMachineIdentity:
         assert "token command did not finish in time" in result.stderr
 
     @pytest.mark.parametrize("missing", ["TENANT_ID", "REMOTE_HOOKS_BASE_URL"])
-    def test_partial_machine_identity_is_a_usage_error(self, hook_server, tmp_path, missing):
+    def test_partial_machine_identity_fails_open(self, hook_server, tmp_path, missing):
         """The environment's value does not fill in one the file leaves empty."""
         result = self._run(hook_server, tmp_path, **{missing: ""})
 
-        assert result.returncode == 1
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
-        assert f"{missing} is not set in" in result.stderr
         assert not (tmp_path / "token-runs").exists()
 
-    def test_tenant_id_that_needs_escaping_is_a_usage_error(self, hook_server, tmp_path):
+    def test_tenant_id_that_needs_escaping_fails_open(self, hook_server, tmp_path):
         result = self._run(hook_server, tmp_path, TENANT_ID="../other")
 
-        assert result.returncode == 1
-        assert "not a valid tenant id" in result.stderr
+        _assert_generic_fail_open(result)
         assert not (tmp_path / "token-runs").exists()
 
     def test_http_error_on_the_tenant_route_fails_open(self, error_hook_server, tmp_path):
@@ -10329,28 +10321,25 @@ class TestPowerShellHookScriptMachineIdentity:
         _fake_ps_token_command(tmp_path)
         result = self._run(tmp_path, self._machine_config(hook_server, "ads-installer"), client="cursor")
 
-        assert result.returncode != 0
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
         assert not (tmp_path / "token-runs").exists()
-        assert "ADS_TOKEN_COMMAND must be an absolute path" in result.stderr
 
     @pytest.mark.parametrize("missing", ["TENANT_ID", "REMOTE_HOOKS_BASE_URL"])
-    def test_partial_machine_identity_is_a_usage_error(self, hook_server, tmp_path, missing):
+    def test_partial_machine_identity_fails_open(self, hook_server, tmp_path, missing):
         config = self._machine_config(hook_server, _fake_ps_token_command(tmp_path), **{missing: None})
         result = self._run(tmp_path, config)
 
-        assert result.returncode != 0
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
-        assert f"{missing} is not set in" in result.stderr
         assert not (tmp_path / "token-runs").exists()
 
-    def test_tenant_id_that_needs_escaping_is_a_usage_error(self, hook_server, tmp_path):
+    def test_tenant_id_that_needs_escaping_fails_open(self, hook_server, tmp_path):
         config = self._machine_config(hook_server, _fake_ps_token_command(tmp_path), TENANT_ID="../other")
         result = self._run(tmp_path, config)
 
-        assert result.returncode != 0
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
-        assert "not a valid tenant id" in result.stderr
         assert not (tmp_path / "token-runs").exists()
 
     def test_http_error_on_the_tenant_route_fails_open(self, error_hook_server, tmp_path):
@@ -10907,12 +10896,17 @@ def _unreadable(path: Path):
                 path.chmod(0o600)
 
 
+def _assert_generic_fail_open(result: subprocess.CompletedProcess) -> None:
+    """A configuration that can't be used fails open with only the generic sentence: the user
+    may not know Guard is installed, so the problem is not spelled out to them."""
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.strip() == f"snyk-agent-guard: {FAIL_OPEN_MESSAGE} (failing open)"
+
+
 def _assert_failed_open_for_missing_config(result: subprocess.CompletedProcess, client: str) -> None:
     assert result.returncode == 0, result.stderr
-    assert "configuration file missing or unreadable" in result.stderr
-    assert guard_module.GUARD_CONFIG_NAME in result.stderr
-    assert "failing open" in result.stderr
-    assert len(result.stderr.strip().splitlines()) == 1
+    # The user may not know Guard is installed: only the generic sentence, no path or command.
+    assert result.stderr.strip() == f"snyk-agent-guard: {FAIL_OPEN_MESSAGE} (failing open)"
     if client in SYSTEM_MESSAGE_CLIENTS:
         assert json.loads(result.stdout) == {"systemMessage": FAIL_OPEN_MESSAGE}
     else:
@@ -10984,7 +10978,6 @@ class TestHookScriptsReadOnlyTheHookConfig:
         script = self._install(tmp_path, "snyk-agent-guard.sh", None)
         result = self._run(["bash", str(script), "--client", client], {"PATH": "/usr/bin:/bin:/usr/local/bin"})
         _assert_failed_open_for_missing_config(result, client)
-        assert "is not set in" in result.stderr
 
     def test_unreadable_guard_config_fails_open_without_the_environment(self, tmp_path, hook_server):
         """The file's values can't be known, so nothing falls back to the environment."""
@@ -11226,8 +11219,7 @@ class TestHookScriptsEnvMode:
         args = ["--client", "claude-code"]
         result = self._run(["bash", str(script), *args], env, payload="{}")
         if name == "snyk-agent-guard.sh":
-            assert result.returncode == 1
-            assert "not a Snyk endpoint" in result.stderr
+            _assert_generic_fail_open(result)
         else:
             assert result.returncode == 0
             assert not marker.exists()
@@ -11265,9 +11257,7 @@ class TestHookScriptsEnvMode:
             assert not marker.exists()
         else:
             # No file and no push key: what a lost file looks like, so it fails open.
-            assert result.returncode == 0, result.stderr
-            assert "PUSH_KEY is not set in" in result.stderr
-            assert "failing open" in result.stderr
+            _assert_failed_open_for_missing_config(result, "cursor")
 
     @pytest.mark.parametrize("key_variable", ["PUSH_KEY", "PUSHKEY"])
     def test_values_come_from_the_environment(self, tmp_path, hook_server, key_variable):
@@ -11360,14 +11350,12 @@ class TestHookScriptsEnvMode:
         assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-agent"
 
     def test_an_empty_key_in_the_guard_config_is_not_taken_from_the_environment(self, tmp_path, hook_server):
-        """`PUSH_KEY=` pins the push key as unset, so a readable file without one is a usage error."""
+        """`PUSH_KEY=` pins the push key as unset, so a readable file without one fails open."""
         script = self._install(
             tmp_path, "snyk-agent-guard.sh", f"PUSH_KEY=\nREMOTE_HOOKS_BASE_URL={hook_server}\nMACHINE_ID=m\n"
         )
         result = self._run(["bash", str(script), "--client", "claude-code"], {"PATH": _ENV_PATH, "PUSH_KEY": "pk-env"})
-        assert result.returncode == 1
-        assert "PUSH_KEY is not set in" in result.stderr
-        assert "or the environment" in result.stderr
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
 
     @pytest.mark.parametrize("url", [None, ""])
@@ -11388,14 +11376,12 @@ class TestHookScriptsEnvMode:
         assert result.returncode == 0
         assert not record.exists()
 
-    def test_a_missing_value_names_the_environment(self, tmp_path, hook_server):
+    def test_a_missing_value_without_a_file_fails_open_with_the_generic_message(self, tmp_path, hook_server):
         script = self._install(tmp_path, "snyk-agent-guard.sh", None)
         env = {"PATH": _ENV_PATH, "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "m"}
         result = self._run(["bash", str(script), "--client", "claude-code"], env)
-        # No file: what a lost file looks like, so it fails open, naming what is missing.
-        assert result.returncode == 0, result.stderr
-        assert "PUSH_KEY is not set in" in result.stderr
-        assert "or the environment" in result.stderr
+        # No file: what a lost file looks like, so it fails open without naming what is missing.
+        _assert_failed_open_for_missing_config(result, "claude-code")
         assert _HookHandler.last_request is None
 
     @pytest.mark.parametrize(
@@ -11411,8 +11397,8 @@ class TestHookScriptsEnvMode:
         script = self._install(tmp_path, "snyk-agent-guard.sh", None)
         env = {"PATH": _ENV_PATH, "PUSH_KEY": "pk", "REMOTE_HOOKS_BASE_URL": url, "MACHINE_ID": "m"}
         result = self._run(["bash", str(script), "--client", "claude-code"], env)
-        assert result.returncode == 1
-        assert "not a Snyk endpoint" in result.stderr
+        _assert_generic_fail_open(result)
+        assert _HookHandler.last_request is None
 
     @pytest.mark.parametrize(
         "url",
@@ -11957,7 +11943,6 @@ class TestPowerShellScriptsEnvMode:
     def test_a_missing_guard_config_and_no_values_fails_open(self, tmp_path, hook_server, client):
         result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", client], {}, payload=self._EVENT)
         _assert_failed_open_for_missing_config(result, client)
-        assert "is not set in" in result.stderr
 
     def test_a_key_the_guard_config_lacks_comes_from_the_parameter_then_the_environment(self, tmp_path, hook_server):
         config = f"REMOTE_HOOKS_BASE_URL={hook_server}\nMACHINE_ID=m-file\n"
@@ -11977,8 +11962,7 @@ class TestPowerShellScriptsEnvMode:
         config = f"PUSH_KEY=\nREMOTE_HOOKS_BASE_URL={hook_server}\nMACHINE_ID=m\n"
         args = ["-Client", "claude-code", "-PushKey", "pk-param"]
         result = self._run("snyk-agent-guard.ps1", tmp_path, args, {"PUSH_KEY": "pk-env"}, config, self._EVENT)
-        assert result.returncode == 1
-        assert "PUSH_KEY is not set in" in result.stderr
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
 
     def test_unreadable_guard_config_fails_open(self, tmp_path, hook_server):
@@ -11995,8 +11979,7 @@ class TestPowerShellScriptsEnvMode:
     def test_an_endpoint_other_than_snyk_is_refused(self, tmp_path):
         env = {"PUSH_KEY": "pk", "REMOTE_HOOKS_BASE_URL": "https://attacker.example", "MACHINE_ID": "m"}
         result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT)
-        assert result.returncode == 1
-        assert "not a Snyk endpoint" in result.stderr
+        _assert_generic_fail_open(result)
 
     def test_discover_never_evaluates_a_command_string(self, tmp_path):
         hijack = tmp_path / "hijack"
@@ -12021,8 +12004,7 @@ class TestPowerShellScriptsEnvMode:
             payload=self._EVENT,
             local=False,
         )
-        assert result.returncode == 1
-        assert "not a Snyk endpoint" in result.stderr
+        _assert_generic_fail_open(result)
 
     def test_never_takes_machine_identity_from_the_environment(self, tmp_path, hook_server):
         env = {
@@ -12035,7 +12017,7 @@ class TestPowerShellScriptsEnvMode:
         result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT)
         # No file and no push key: what a lost file looks like, so it fails open.
         assert result.returncode == 0, result.stderr
-        assert "PUSH_KEY is not set in" in result.stderr
+        assert result.stderr.strip() == f"snyk-agent-guard: {FAIL_OPEN_MESSAGE} (failing open)"
         assert _HookHandler.last_request is None
 
     def test_discover_does_nothing_without_an_endpoint(self, tmp_path):
