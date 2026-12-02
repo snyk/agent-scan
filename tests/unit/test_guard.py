@@ -10349,3 +10349,220 @@ class TestRunDiscoverMachineIdentity:
         fetch.assert_not_called()
         send.assert_not_called()
         assert "PUSH_KEY is required" in str(mock_rich.print.call_args_list)
+
+
+# ===================================================================
+# Hooks written by later versions (values in snyk-agent-guard.conf)
+# ===================================================================
+
+# Later versions keep the hook values in snyk-agent-guard.conf next to the scripts and write
+# commands that carry none. This version must recognise them, so that it stays a safe rollback
+# target: install replaces them, status reports them and uninstall removes them, instead of
+# leaving commands behind that run deleted or incompatible scripts.
+_CONF_POSIX_CMD = "bash '/home/u/.claude/hooks/snyk-agent-guard.sh' --client claude-code"
+_CONF_POSIX_DISCOVER_CMD = (
+    "bash '/home/u/.claude/hooks/snyk-agent-guard-discover.sh' --client 'claude-code' --scope servers"
+)
+_CONF_PS_CMD = "powershell -File 'C:\\Users\\u\\.claude\\hooks\\snyk-agent-guard.ps1' -Client claude-code"
+_CONF_PS_DISCOVER_CMD = (
+    "powershell -File 'C:\\Users\\u\\.claude\\hooks\\snyk-agent-guard-discover.ps1' -Client claude-code -Scope servers"
+)
+# guard install --no-config-file: the values come from placeholders in the hook's environment.
+_CONF_ENV_MODE_CMD = (
+    "PUSH_KEY=\"$SNYK_PUSH_KEY\" MACHINE_ID='m-1' MACHINE_SERIAL='' "
+    "bash '/etc/cursor/hooks/snyk-agent-guard.sh' --client cursor"
+)
+
+
+def _write_guard_conf(config_path: Path, **values: str) -> Path:
+    conf = guard_module._hooks_dir(config_path) / guard_module.GUARD_CONFIG_NAME
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Snyk Agent Guard configuration. Written by `snyk-agent-scan guard install`."]
+    lines += [f"{key}={value}" for key, value in values.items()]
+    conf.write_text("\n".join(lines) + "\n")
+    return conf
+
+
+def _claude_settings_with(path: Path, command: str, *, extra_group: dict | None = None) -> None:
+    groups = [{"matcher": "*", "hooks": [{"type": "command", "command": command}]}]
+    if extra_group is not None:
+        groups.append(extra_group)
+    path.write_text(json.dumps({"hooks": {"PreToolUse": groups, "Stop": [{"hooks": groups[0]["hooks"]}]}}))
+
+
+class TestConfigFileHookDetection:
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            _CONF_POSIX_CMD,
+            _CONF_POSIX_DISCOVER_CMD,
+            _CONF_PS_CMD,
+            _CONF_PS_DISCOVER_CMD,
+            _CONF_ENV_MODE_CMD,
+            "bash /opt/hooks/snyk-agent-guard.sh --client codex",
+            'bash "/opt/my hooks/snyk-agent-guard.sh" --client codex',
+            "bash 'C:/Users/o'\"'\"'brien/.codex/hooks/snyk-agent-guard.sh' --client codex",
+        ],
+    )
+    def test_matches_config_file_commands(self, cmd):
+        assert guard_module._is_agent_scan_command(cmd)
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            OTHER_CMD,
+            "bash /opt/hooks/other-hook.sh --client claude-code",
+            "bash /opt/hooks/snyk-agent-guard.sh.bak --client claude-code",
+            "cat /opt/hooks/snyk-agent-guard.sh --client claude-code",
+            "bash /opt/hooks/snyk-agent-guard.sh",
+        ],
+    )
+    def test_does_not_match_other_commands(self, cmd):
+        assert not guard_module._is_agent_scan_command(cmd)
+
+    def test_still_matches_commands_with_values(self):
+        assert guard_module._is_agent_scan_command(AGENT_SCAN_CMD)
+
+
+class TestConfigFileHookInstallAndUninstall:
+    def test_install_replaces_config_file_hooks(self, tmp_path):
+        config = tmp_path / "settings.json"
+        user_group = {"matcher": "Bash", "hooks": [{"type": "command", "command": OTHER_CMD}]}
+        _claude_settings_with(config, _CONF_POSIX_CMD, extra_group=user_group)
+
+        settings, _, _ = _prepare_claude_config(AGENT_SCAN_CMD, config)
+
+        commands = [h["command"] for g in settings["hooks"]["PreToolUse"] for h in g["hooks"]]
+        assert _CONF_POSIX_CMD not in commands
+        assert commands.count(AGENT_SCAN_CMD) == 1
+        assert OTHER_CMD in commands
+
+    def test_uninstall_removes_hooks_scripts_and_config_file(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("SNYK_TOKEN", raising=False)
+        config = tmp_path / ".claude" / "settings.json"
+        config.parent.mkdir()
+        _claude_settings_with(config, _CONF_POSIX_CMD)
+        main_script = guard_module._forwarder_script_path(config)
+        discover_script = guard_module._discover_script_path(config)
+        guard_module._copy_hook_script(main_script)
+        guard_module._copy_hook_script(discover_script)
+        conf = _write_guard_conf(config, PUSH_KEY="pk-conf", TENANT_ID="tid-conf")
+
+        _run_uninstall(SimpleNamespace(client="claude", file=str(config), managed=False))
+
+        assert not config.exists()
+        assert not main_script.exists()
+        assert not discover_script.exists()
+        assert not conf.exists()
+        assert not guard_module._hooks_dir(config).exists()
+
+    def test_uninstall_removes_config_file_copilot_hooks(self, tmp_path):
+        # Copilot denies the tool call when a hook exits non-zero, so a command left behind
+        # with its script deleted would block every tool call.
+        path = tmp_path / "hooks" / "snyk-agent-guard.json"
+        path.parent.mkdir()
+        user_entry = {"type": "command", "bash": OTHER_CMD}
+        guard_entry = {"type": "command", "bash": f"bash '{path.parent}/snyk-agent-guard.sh' --client github-copilot"}
+        path.write_text(json.dumps({"version": 1, "hooks": {"PreToolUse": [guard_entry, user_entry]}}))
+
+        assert _detect_copilot_install(path) is not None
+        _uninstall_test_client("github-copilot", path)
+
+        remaining = json.loads(path.read_text())["hooks"]["PreToolUse"]
+        assert remaining == [user_entry]
+
+    def test_remove_hook_script_leaves_a_directory_named_like_the_config_file(self, tmp_path):
+        config = tmp_path / "settings.json"
+        conf = guard_module._hooks_dir(config) / guard_module.GUARD_CONFIG_NAME
+        conf.mkdir(parents=True)
+
+        guard_module._remove_hook_script("claude", config)
+
+        assert conf.is_dir()
+
+
+class TestRestoreHookScript:
+    def test_rewrites_replaced_script(self, tmp_path):
+        dest = tmp_path / "snyk-agent-guard.sh"
+        dest.write_bytes(b"new")
+        guard_module._restore_hook_script(guard_module._CopiedScript(dest, True, True, "c", "n", b"old"))
+        assert dest.read_bytes() == b"old"
+
+    def test_deletes_created_script(self, tmp_path):
+        dest = tmp_path / "snyk-agent-guard.sh"
+        dest.write_bytes(b"new")
+        guard_module._restore_hook_script(guard_module._CopiedScript(dest, False, True, None, "n", None))
+        assert not dest.exists()
+
+    def test_leaves_unchanged_script(self, tmp_path):
+        dest = tmp_path / "snyk-agent-guard.sh"
+        dest.write_bytes(b"same")
+        guard_module._restore_hook_script(guard_module._CopiedScript(dest, True, False, "c", "c", b"same"))
+        assert dest.read_bytes() == b"same"
+
+    def test_copy_records_previous_content(self, tmp_path):
+        dest = tmp_path / "hooks" / ("snyk-agent-guard.ps1" if guard_module.IS_WINDOWS else "snyk-agent-guard.sh")
+        dest.parent.mkdir()
+        dest.write_bytes(b"from a later version")
+
+        copied = guard_module._copy_hook_script(dest)
+
+        assert copied.updated
+        assert copied.previous_content == b"from a later version"
+
+    @staticmethod
+    def _install_over_later_version(tmp_path, *patches, expect=SystemExit):
+        """Run an install over a later version's hooks and scripts, with *patches* applied.
+
+        Returns the config path and the two script paths, whose content before the install
+        was b"later forwarder" / b"later discover".
+        """
+        config = tmp_path / "settings.json"
+        _claude_settings_with(config, _CONF_POSIX_CMD)
+        main_script = guard_module._forwarder_script_path(config)
+        discover_script = guard_module._discover_script_path(config)
+        main_script.parent.mkdir()
+        main_script.write_bytes(b"later forwarder")
+        discover_script.write_bytes(b"later discover")
+        with contextlib.ExitStack() as stack:
+            for p in (
+                patch(f"{_G}._agent_scan_command", return_value="/usr/local/bin/snyk-agent-scan"),
+                patch(f"{_G}.rich"),
+                *patches,
+            ):
+                stack.enter_context(p)
+            stack.enter_context(pytest.raises(expect))
+            _install_hooks(
+                "claude",
+                "claude-code",
+                "pk-test",
+                "https://api.snyk.io",
+                config,
+                "user",
+                "Claude Code",
+                False,
+                "tid-1",
+                "",
+                "m-1",
+                machine_serial="",
+            )
+        return config, main_script, discover_script
+
+    def test_failed_install_puts_back_scripts_of_a_later_version(self, tmp_path):
+        # A later version's hooks stay in the agent config when this install fails before
+        # writing it, so the scripts they run must be the later version's, not this one's.
+        config, main_script, discover_script = self._install_over_later_version(
+            tmp_path, patch(f"{_G}._send_test_event", return_value=_TEST_EVENT_REJECTED)
+        )
+
+        assert main_script.read_bytes() == b"later forwarder"
+        assert discover_script.read_bytes() == b"later discover"
+        assert _CONF_POSIX_CMD in config.read_text()
+
+    def test_install_error_puts_back_scripts(self, tmp_path):
+        _, main_script, discover_script = self._install_over_later_version(
+            tmp_path, patch(f"{_G}._send_test_event", side_effect=RuntimeError("boom")), expect=RuntimeError
+        )
+
+        assert main_script.read_bytes() == b"later forwarder"
+        assert discover_script.read_bytes() == b"later discover"
