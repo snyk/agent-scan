@@ -9893,58 +9893,6 @@ class TestBashHookScriptMachineIdentity:
         assert result.returncode == 0, result.stderr
         assert _HookHandler.last_request["headers"]["Authorization"] == "Bearer machine-token-123"
 
-    @pytest.mark.parametrize("name", ["snyk-agent-guard.sh", "snyk-agent-guard-discover.sh"])
-    def test_never_takes_machine_identity_from_the_environment(self, tmp_path, name):
-        """Without a configuration file the hook needs a push key: an ADS_TOKEN_COMMAND and
-        TENANT_ID in the environment never switch it to machine identity."""
-        record = tmp_path / "record"
-        stub = tmp_path / "snyk-agent-scan"
-        stub.write_text('#!/bin/sh\nprintf "%s|%s|%s\\n" "$PUSH_KEY" "$ADS_TOKEN_COMMAND" "$TENANT_ID" > "$RECORD"\n')
-        stub.chmod(0o755)
-        script = tmp_path / name
-        shutil.copyfile(_get_script_path(name), script)
-        env = {
-            "PATH": "/usr/bin:/bin:/usr/local/bin",
-            "RECORD": str(record),
-            "ADS_TOKEN_COMMAND": str(_fake_token_command(tmp_path)),
-            "TENANT_ID": "tenant-1",
-            "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
-            "MACHINE_ID": "machine-42",
-            "AGENT_SCAN_COMMAND": str(stub),
-        }
-        args = ["--client", "cursor"] + (["--scope", "servers"] if "discover" in name else [])
-        result = subprocess.run(
-            ["bash", str(script), *args],
-            input='{"hook_event_name":"PreToolUse","session_id":"s1"}',
-            capture_output=True,
-            text=True,
-            timeout=20,
-            env=env,
-        )
-        assert not (tmp_path / "token-runs").exists()
-        if "discover" in name:
-            assert result.returncode == 0
-            assert not record.exists()  # no push key, so guard discover never runs
-        else:
-            # No file and no push key: what a lost file looks like, so it fails open.
-            assert result.returncode == 0, result.stderr
-            assert result.stderr.strip() == f"snyk-agent-guard: {FAIL_OPEN_MESSAGE} (failing open)"
-
-        # With a push key it runs, and guard discover gets no machine identity to prefer.
-        env["PUSH_KEY"] = "pk-env"
-        if "discover" in name:
-            result = subprocess.run(
-                ["bash", str(script), *args],
-                input="{}",
-                capture_output=True,
-                text=True,
-                timeout=20,
-                env=env,
-            )
-            assert result.returncode == 0, result.stderr
-            assert record.read_text() == "pk-env||\n"
-        assert not (tmp_path / "token-runs").exists()
-
     def test_runs_the_token_command_on_every_invocation(self, hook_server, tmp_path):
         self._run(hook_server, tmp_path)
         self._run(hook_server, tmp_path)
@@ -11242,6 +11190,150 @@ class TestHookScriptsEnvMode:
             assert result.returncode == 0
             assert not marker.exists()
 
+    def test_machine_identity_comes_from_the_environment_without_a_config_file(self, tmp_path, hook_server):
+        """main's machine identity command, run by the new script with no configuration file: its
+        empty PUSH_KEY pins out an ambient one, and the token command comes from the command."""
+        token_command = _fake_token_command(tmp_path)
+        script = self._install(tmp_path, "snyk-agent-guard.sh", None)
+        command = (
+            f"PUSH_KEY= PUSHKEY= ADS_TOKEN_COMMAND={_shell_quote(str(token_command))} "
+            f"REMOTE_HOOKS_BASE_URL={_shell_quote(hook_server + '/')} TENANT_ID='tenant-1' MACHINE_ID='m' "
+            f"bash {_shell_quote(str(script))} --client cursor"
+        )
+        env = {"PATH": _ENV_PATH, "PUSH_KEY": "pk-ambient"}
+        result = self._run(["bash", "-c", command], env)
+        assert result.returncode == 0, result.stderr
+        req = _HookHandler.last_request
+        assert req["path"] == "/hidden/tenants/tenant-1/agent-monitor/hooks/cursor?version=2025-11-11"
+        assert req["headers"]["Authorization"] == "Bearer machine-token-123"
+        assert "X-Client-Id" not in req["headers"]
+
+    def test_an_installed_config_file_pins_the_push_key_over_an_env_token_command(self, tmp_path, hook_server):
+        """guard install writes every key, ADS_TOKEN_COMMAND empty, so the environment adds nothing."""
+        token_command = _fake_token_command(tmp_path)
+        config = guard_module._render_guard_config(
+            {"PUSH_KEY": "pk-file", "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "m"}
+        ).decode()
+        script = self._install(tmp_path, "snyk-agent-guard.sh", config)
+        env = {"PATH": _ENV_PATH, "ADS_TOKEN_COMMAND": str(token_command), "TENANT_ID": "tenant-1"}
+        result = self._run(["bash", str(script), "--client", "claude-code"], env)
+        assert result.returncode == 0, result.stderr
+        assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-file"
+        assert not (tmp_path / "token-runs").exists()
+
+    def test_a_push_key_from_the_environment_wins_over_its_token_command(self, tmp_path, hook_server):
+        token_command = _fake_token_command(tmp_path)
+        script = self._install(tmp_path, "snyk-agent-guard.sh", None)
+        env = {
+            "PATH": _ENV_PATH,
+            "PUSH_KEY": "pk-env",
+            "ADS_TOKEN_COMMAND": str(token_command),
+            "TENANT_ID": "tenant-1",
+            "REMOTE_HOOKS_BASE_URL": hook_server,
+            "MACHINE_ID": "m",
+        }
+        result = self._run(["bash", str(script), "--client", "claude-code"], env)
+        assert result.returncode == 0, result.stderr
+        assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-env"
+        assert not (tmp_path / "token-runs").exists()
+
+    @pytest.mark.parametrize("kind", ["relative", "missing", "not-executable", "directory"])
+    def test_an_env_token_command_must_be_an_executable_file(self, tmp_path, hook_server, kind):
+        """The hook runs the token command on every call, so one from the environment must be the
+        absolute path of an executable file; anything else fails open without running it."""
+        token_command = _fake_token_command(tmp_path)
+        value = {
+            "relative": "ads-installer",
+            "missing": str(tmp_path / "no-such-installer"),
+            "not-executable": str(token_command),
+            "directory": str(tmp_path),
+        }[kind]
+        if kind == "not-executable":
+            token_command.chmod(0o644)
+        script = self._install(tmp_path, "snyk-agent-guard.sh", None)
+        env = {
+            # The relative name would resolve here.
+            "PATH": f"{tmp_path}:{_ENV_PATH}",
+            "ADS_TOKEN_COMMAND": value,
+            "TENANT_ID": "tenant-1",
+            "REMOTE_HOOKS_BASE_URL": hook_server,
+            "MACHINE_ID": "m",
+        }
+        result = self._run(["bash", str(script), "--client", "claude-code"], env)
+        _assert_generic_fail_open(result)
+        assert _HookHandler.last_request is None
+        assert not (tmp_path / "token-runs").exists()
+
+    def test_a_token_command_in_the_config_file_is_trusted(self, tmp_path, hook_server):
+        """Only the existing absolute-path check applies to the file's own value."""
+        token_command = _fake_token_command(tmp_path)
+        config = guard_module._render_guard_config(
+            {
+                "ADS_TOKEN_COMMAND": str(token_command),
+                "TENANT_ID": "tenant-1",
+                "REMOTE_HOOKS_BASE_URL": hook_server + "/",
+                "MACHINE_ID": "m",
+            }
+        ).decode()
+        script = self._install(tmp_path, "snyk-agent-guard.sh", config)
+        result = self._run(["bash", str(script), "--client", "claude-code"], {"PATH": _ENV_PATH})
+        assert result.returncode == 0, result.stderr
+        assert _HookHandler.last_request["headers"]["Authorization"] == "Bearer machine-token-123"
+
+    def test_machine_identity_from_the_environment_needs_a_snyk_endpoint(self, tmp_path, hook_server):
+        token_command = _fake_token_command(tmp_path)
+        script = TestHookScriptsReadOnlyTheHookConfig._install(tmp_path, "snyk-agent-guard.sh", None)
+        env = {
+            "PATH": _ENV_PATH,
+            "ADS_TOKEN_COMMAND": str(token_command),
+            "TENANT_ID": "tenant-1",
+            "REMOTE_HOOKS_BASE_URL": hook_server,
+            "MACHINE_ID": "m",
+        }
+        result = self._run(["bash", str(script), "--client", "claude-code"], env)
+        _assert_generic_fail_open(result)
+        assert not (tmp_path / "token-runs").exists()
+
+    @staticmethod
+    def _auth_recording_stub(tmp_path: Path) -> tuple[Path, Path]:
+        record = tmp_path / "record"
+        stub = tmp_path / "snyk-agent-scan"
+        stub.write_text('#!/bin/sh\nprintf "%s|%s|%s\\n" "$PUSH_KEY" "$ADS_TOKEN_COMMAND" "$TENANT_ID" > "$RECORD"\n')
+        stub.chmod(0o755)
+        return stub, record
+
+    def test_discover_hands_a_machine_identity_from_the_environment_to_guard_discover(self, tmp_path):
+        stub, record = self._auth_recording_stub(tmp_path)
+        token_command = _fake_token_command(tmp_path)
+        script = self._install(tmp_path, "snyk-agent-guard-discover.sh", None)
+        env = {
+            "PATH": _ENV_PATH,
+            "RECORD": str(record),
+            "ADS_TOKEN_COMMAND": str(token_command),
+            "TENANT_ID": "tenant-1",
+            "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
+            "MACHINE_ID": "m",
+            "AGENT_SCAN_COMMAND": str(stub),
+        }
+        args = ["--client", "cursor", "--scope", "servers"]
+        result = self._run(["bash", str(script), *args], env, payload="{}")
+        assert result.returncode == 0, result.stderr
+        assert record.read_text() == f"|{token_command}|tenant-1\n"
+
+        # A push key wins, so guard discover gets no machine identity to prefer.
+        record.unlink()
+        result = self._run(["bash", str(script), *args], {**env, "PUSH_KEY": "pk-env"}, payload="{}")
+        assert result.returncode == 0, result.stderr
+        assert record.read_text() == "pk-env||\n"
+
+        # A token command from the environment that isn't an executable file ends discovery.
+        record.unlink()
+        token_command.chmod(0o644)
+        result = self._run(["bash", str(script), *args], env, payload="{}")
+        assert result.returncode == 0
+        assert not record.exists()
+        assert not (tmp_path / "token-runs").exists()
+
     def test_a_config_file_may_name_a_local_endpoint(self, tmp_path, hook_server):
         """The local developer setup: the configuration file is trusted and not checked."""
         script = TestHookScriptsReadOnlyTheHookConfig._install(
@@ -11728,6 +11820,17 @@ class TestEnvModeInstallOptions:
         cmd = "PUSH_KEY=\"$SNYK_ADS_PUSH_KEY\" bash '/x/snyk-agent-guard.sh' --client cursor"
         assert _parse_command_info(cmd, [], tmp_path / "hooks.json")["auth_value"] == ""
 
+    def test_a_token_command_parameter_outranks_a_push_key_from_the_environment(self, tmp_path, monkeypatch):
+        """main's PowerShell machine identity command, without a configuration file: as in the
+        script, the -TokenCommand parameter wins over a PUSH_KEY in the environment."""
+        monkeypatch.setenv("PUSH_KEY", "pk-ambient")
+        cmd = (
+            "powershell -NoProfile -ExecutionPolicy Bypass -File 'C:/x/snyk-agent-guard.ps1' -Client cursor "
+            "-TokenCommand 'C:/ads/ads-installer.exe' -RemoteUrl 'https://api.snyk.io' -TenantId 'tid-1'"
+        )
+        info = _parse_command_info(cmd, [], tmp_path / "hooks.json")
+        assert (info["auth_type"], info["auth_value"], info["tenant_id"]) == ("machine", "", "tid-1")
+
     def test_an_unset_push_key_placeholder_stays_a_push_key_install(self, tmp_path, monkeypatch):
         """--no-config-file installs are push-key only: an ADS_TOKEN_COMMAND in the uninstaller's
         environment must not make one look like machine identity, which would skip the revoke note."""
@@ -12039,19 +12142,123 @@ class TestPowerShellScriptsEnvMode:
         )
         _assert_generic_fail_open(result)
 
-    def test_never_takes_machine_identity_from_the_environment(self, tmp_path, hook_server):
+    def test_machine_identity_comes_from_the_environment_without_a_config_file(self, tmp_path, hook_server):
+        token_command = _fake_ps_token_command(tmp_path)
         env = {
-            # Never run: machine identity comes from the configuration file only.
-            "ADS_TOKEN_COMMAND": sys.executable,
+            "ADS_TOKEN_COMMAND": str(token_command),
+            "TENANT_ID": "tenant-1",
+            "REMOTE_HOOKS_BASE_URL": hook_server + "/",
+            "MACHINE_ID": "m",
+        }
+        result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "cursor"], env, payload=self._EVENT)
+        assert result.returncode == 0, result.stderr
+        req = _HookHandler.last_request
+        assert req["path"] == "/hidden/tenants/tenant-1/agent-monitor/hooks/cursor?version=2025-11-11"
+        assert req["headers"]["Authorization"] == "Bearer machine-token-123"
+
+    def test_an_earlier_machine_identity_command_works_without_a_config_file(self, tmp_path, hook_server):
+        """main's -TokenCommand/-TenantId parameters, which outrank a push key in the environment."""
+        token_command = _fake_ps_token_command(tmp_path)
+        args = [
+            "-Client",
+            "cursor",
+            "-TokenCommand",
+            str(token_command),
+            "-RemoteUrl",
+            hook_server + "/",
+            "-TenantId",
+            "tenant-1",
+            "-MachineId",
+            "m",
+        ]
+        env = {"PUSH_KEY": "pk-ambient", "TENANT_ID": "tenant-env"}
+        result = self._run("snyk-agent-guard.ps1", tmp_path, args, env, payload=self._EVENT)
+        assert result.returncode == 0, result.stderr
+        req = _HookHandler.last_request
+        assert req["path"] == "/hidden/tenants/tenant-1/agent-monitor/hooks/cursor?version=2025-11-11"
+        assert req["headers"]["Authorization"] == "Bearer machine-token-123"
+        assert "X-Client-Id" not in req["headers"]
+
+    def test_an_installed_config_file_pins_the_push_key_over_an_env_token_command(self, tmp_path, hook_server):
+        token_command = _fake_ps_token_command(tmp_path)
+        config = guard_module._render_guard_config(
+            {"PUSH_KEY": "pk-file", "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "m"}
+        ).decode()
+        env = {"ADS_TOKEN_COMMAND": str(token_command), "TENANT_ID": "tenant-1"}
+        args = ["-Client", "claude-code", "-TokenCommand", str(token_command), "-TenantId", "tenant-1"]
+        result = self._run("snyk-agent-guard.ps1", tmp_path, args, env, config, self._EVENT)
+        assert result.returncode == 0, result.stderr
+        assert _HookHandler.last_request["headers"]["X-Client-Id"] == "pk-file"
+        assert not (tmp_path / "token-runs").exists()
+
+    @pytest.mark.parametrize("kind", ["relative", "missing", "directory"])
+    def test_an_env_token_command_must_be_an_existing_file(self, tmp_path, hook_server, kind):
+        token_command = _fake_ps_token_command(tmp_path)
+        value = {
+            "relative": token_command.name,
+            "missing": str(tmp_path / "no-such-installer"),
+            "directory": str(tmp_path),
+        }[kind]
+        env = {
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}",
+            "ADS_TOKEN_COMMAND": value,
             "TENANT_ID": "tenant-1",
             "REMOTE_HOOKS_BASE_URL": hook_server,
             "MACHINE_ID": "m",
         }
         result = self._run("snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT)
-        # No file and no push key: what a lost file looks like, so it fails open.
-        assert result.returncode == 0, result.stderr
-        assert result.stderr.strip() == f"snyk-agent-guard: {FAIL_OPEN_MESSAGE} (failing open)"
+        _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
+        assert not (tmp_path / "token-runs").exists()
+
+    def test_machine_identity_from_the_environment_needs_a_snyk_endpoint(self, tmp_path, hook_server):
+        token_command = _fake_ps_token_command(tmp_path)
+        env = {
+            "ADS_TOKEN_COMMAND": str(token_command),
+            "TENANT_ID": "tenant-1",
+            "REMOTE_HOOKS_BASE_URL": hook_server,
+            "MACHINE_ID": "m",
+        }
+        result = self._run(
+            "snyk-agent-guard.ps1", tmp_path, ["-Client", "claude-code"], env, payload=self._EVENT, local=False
+        )
+        _assert_generic_fail_open(result)
+        assert not (tmp_path / "token-runs").exists()
+
+    def test_discover_hands_a_machine_identity_from_the_environment_to_guard_discover(self, tmp_path):
+        stub, record = TestPowerShellDiscoveryHookScriptMachineIdentity._env_recording_stub(tmp_path)
+        token_command = _fake_ps_token_command(tmp_path)
+        env = {
+            "ADS_TOKEN_COMMAND": str(token_command),
+            "TENANT_ID": "tenant-1",
+            "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
+            "MACHINE_ID": "m",
+            "AGENT_SCAN_COMMAND": str(stub),
+        }
+        args = ["-Client", "cursor", "-Scope", "servers"]
+        result = self._run("snyk-agent-guard-discover.ps1", tmp_path, args, env)
+        assert result.returncode == 0, result.stderr
+        seen = json.loads(record.read_text())
+        assert (seen["PUSH_KEY"] or "", seen["ADS_TOKEN_COMMAND"], seen["TENANT_ID"]) == (
+            "",
+            str(token_command),
+            "tenant-1",
+        )
+
+        # A push key wins, so guard discover gets no machine identity to prefer.
+        record.unlink()
+        result = self._run("snyk-agent-guard-discover.ps1", tmp_path, args, {**env, "PUSH_KEY": "pk-env"})
+        assert result.returncode == 0, result.stderr
+        seen = json.loads(record.read_text())
+        assert (seen["PUSH_KEY"], seen["ADS_TOKEN_COMMAND"] or "", seen["TENANT_ID"] or "") == ("pk-env", "", "")
+
+        # A token command from the environment that isn't a fully qualified existing file ends discovery.
+        record.unlink()
+        result = self._run(
+            "snyk-agent-guard-discover.ps1", tmp_path, args, {**env, "ADS_TOKEN_COMMAND": token_command.name}
+        )
+        assert result.returncode == 0
+        assert not record.exists()
 
     def test_discover_does_nothing_with_an_empty_endpoint_in_the_guard_config(self, tmp_path):
         """`REMOTE_HOOKS_BASE_URL=` pins the URL as unset, and `guard discover` would fall back to its

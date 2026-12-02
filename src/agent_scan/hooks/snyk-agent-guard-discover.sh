@@ -11,8 +11,8 @@ set -euo pipefail
 # Values are read from snyk-agent-guard.conf next to this script, written by
 # `snyk-agent-scan guard install`, with the same rule as snyk-agent-guard.sh: a key the file
 # contains wins even when empty, and only an absent one comes from the environment. Such a
-# REMOTE_HOOKS_BASE_URL must be an https Snyk host, and machine identity (ADS_TOKEN_COMMAND,
-# TENANT_ID) is taken from the file only. A file that can't be read ends discovery quietly.
+# REMOTE_HOOKS_BASE_URL must be an https Snyk host, and such an ADS_TOKEN_COMMAND the absolute
+# path of an executable file. A file that can't be read ends discovery quietly.
 #
 # AGENT_SCAN_COMMAND must be the absolute path of an executable file, wherever it comes from.
 # It is run as that file and never evaluated; a relative path would resolve against the agent's
@@ -85,13 +85,27 @@ if in_file AGENT_SCAN_COMMAND; then
 else
   AGENT_SCAN_COMMAND="${AGENT_SCAN_COMMAND:-}"
 fi
-# Machine identity comes from the file only, so the environment can never switch to it.
-ADS_TOKEN_COMMAND="${FILE_ADS_TOKEN_COMMAND:-}"
-TENANT_ID="${FILE_TENANT_ID:-}"
-# Without a push key from the file, the environment must supply one: it can't supply a
-# machine identity, so there would be nothing to authenticate with.
+if in_file ADS_TOKEN_COMMAND; then
+  ADS_TOKEN_COMMAND="$FILE_ADS_TOKEN_COMMAND"
+else
+  ADS_TOKEN_COMMAND="${ADS_TOKEN_COMMAND:-}"
+  # As in snyk-agent-guard.sh, a token command from the environment that would be used (no
+  # push key) must be the absolute path of an executable file, because it gets run.
+  if [[ -z "$PUSH_KEY" && -n "$ADS_TOKEN_COMMAND" ]] \
+    && [[ "$ADS_TOKEN_COMMAND" != /* || ! -f "$ADS_TOKEN_COMMAND" || ! -x "$ADS_TOKEN_COMMAND" ]]; then
+    exit 0
+  fi
+fi
+if in_file TENANT_ID; then TENANT_ID="$FILE_TENANT_ID"; else TENANT_ID="${TENANT_ID:-}"; fi
+# Without a push key from the file, the environment must supply a push key or a machine
+# identity, or there is nothing to authenticate with.
 if ! in_file PUSH_KEY && [[ -z "$PUSH_KEY" && -z "$ADS_TOKEN_COMMAND" ]]; then
   exit 0
+fi
+# A push key wins (see snyk-agent-guard.sh), so only the auth in use is handed on.
+if [[ -n "$PUSH_KEY" ]]; then
+  ADS_TOKEN_COMMAND=""
+  TENANT_ID=""
 fi
 
 # Every value is exported, even when empty: an inherited one must not stand in for the one

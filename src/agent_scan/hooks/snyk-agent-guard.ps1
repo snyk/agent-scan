@@ -10,12 +10,14 @@
 # `snyk-agent-scan guard install` (see the Configuration section below), and the file wins: a
 # key it contains is used even when empty, and guard install writes every key, so an installed
 # file pins all values. Only a key the file does not contain, or every key when there is no
-# file, comes from the parameter (-PushKey, -RemoteUrl, -MachineId, -MachineSerial) and then
-# from the environment (PUSH_KEY, or PUSHKEY when PUSH_KEY is unset; REMOTE_HOOKS_BASE_URL,
-# MACHINE_ID, MACHINE_SERIAL). Such a REMOTE_HOOKS_BASE_URL must be https to snyk.io or a
-# subdomain, and machine identity (ADS_TOKEN_COMMAND, TENANT_ID) is taken from the file only.
-# A file that exists but can't be read fails open, and so does a missing file when no other
-# source has a required value (see below), so a lost file does not block the agent.
+# file, comes from the parameter (-PushKey, -RemoteUrl, -MachineId, -MachineSerial,
+# -TokenCommand, -TenantId) and then from the environment (PUSH_KEY, or PUSHKEY when PUSH_KEY
+# is unset; REMOTE_HOOKS_BASE_URL, MACHINE_ID, MACHINE_SERIAL, ADS_TOKEN_COMMAND, TENANT_ID).
+# Such a REMOTE_HOOKS_BASE_URL must be https to snyk.io or a subdomain, and such an
+# ADS_TOKEN_COMMAND the fully qualified path of an existing file. A -TokenCommand parameter
+# outranks a push key from the environment. A file that exists but can't be read fails open,
+# and so does a missing, empty or invalid required value (see below), so a lost or broken
+# configuration does not block the agent.
 #
 # Reads a JSON payload from stdin and POSTs it (base64-encoded) to the Agent Guard endpoint.
 #
@@ -49,8 +51,7 @@ param(
     [string]$MachineId,
     [string]$MachineSerial,
 
-    # Accepted but never used: machine identity comes from the configuration file only, and
-    # hook commands written by earlier versions still pass these.
+    # Hook commands written by earlier versions pass these for machine identity.
     [string]$TokenCommand,
     [string]$TenantId
 )
@@ -180,8 +181,11 @@ function Resolve-Value([string]$key, [string]$parameter, [string]$fromEnv) {
     if ($parameter) { return $parameter }
     return $fromEnv
 }
-# PUSHKEY stands in only for an unset PUSH_KEY.
-$envPushKey = if (Test-Path Env:PUSH_KEY) { $env:PUSH_KEY } else { $env:PUSHKEY }
+# PUSHKEY stands in only for an unset PUSH_KEY. As in earlier versions, a -TokenCommand
+# parameter outranks a push key from the environment, so the environment can't switch a
+# machine-identity command to the push key.
+$tokenCommandParam = $TokenCommand -and -not $Config.ContainsKey("ADS_TOKEN_COMMAND")
+$envPushKey = if ($tokenCommandParam) { "" } elseif (Test-Path Env:PUSH_KEY) { $env:PUSH_KEY } else { $env:PUSHKEY }
 $PushKey = Resolve-Value "PUSH_KEY" $PushKey $envPushKey
 $urlFromFile = $Config.ContainsKey("REMOTE_HOOKS_BASE_URL")
 $RemoteUrl = Resolve-Value "REMOTE_HOOKS_BASE_URL" $RemoteUrl $env:REMOTE_HOOKS_BASE_URL
@@ -191,10 +195,11 @@ if (-not $urlFromFile -and $RemoteUrl -and $RemoteUrl -cnotmatch $EnvUrlPattern)
 }
 $MachineId = Resolve-Value "MACHINE_ID" $MachineId $env:MACHINE_ID
 $MachineSerial = Resolve-Value "MACHINE_SERIAL" $MachineSerial $env:MACHINE_SERIAL
-# Machine identity comes from the file only, so neither a parameter nor the environment can
-# switch the hook to it.
-$TokenCommand = $Config["ADS_TOKEN_COMMAND"]
-$TenantId = $Config["TENANT_ID"]
+# Machine identity falls back too, so earlier versions' commands keep working without a file.
+# A token command from elsewhere is checked harder (below), because the hook runs it every time.
+$tokenCommandFromFile = $Config.ContainsKey("ADS_TOKEN_COMMAND")
+$TokenCommand = Resolve-Value "ADS_TOKEN_COMMAND" $TokenCommand $env:ADS_TOKEN_COMMAND
+$TenantId = Resolve-Value "TENANT_ID" $TenantId $env:TENANT_ID
 
 # A push key wins over machine identity (see the header).
 $machineIdentity = (-not $PushKey) -and [bool]$TokenCommand
@@ -205,6 +210,17 @@ if ($machineIdentity) {
     if (-not $TenantId) { FailOpen }
     # A bare name would be looked up in PATH and the current directory.
     if (-not [System.IO.Path]::IsPathRooted($TokenCommand)) { FailOpen }
+    # One from a parameter or the environment must also be fully qualified (IsPathRooted accepts a
+    # drive-relative C:name, which resolves against the working directory) and an existing file.
+    # The file is trusted.
+    if (-not $tokenCommandFromFile) {
+        $qualified = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+            $TokenCommand -match '^([A-Za-z]:[\\/]|[\\/]{2})'
+        } else {
+            $TokenCommand.StartsWith('/')
+        }
+        if (-not $qualified -or -not (Test-Path -LiteralPath $TokenCommand -PathType Leaf)) { FailOpen }
+    }
     # Tenant ids are UUIDs; one that would need escaping in the URL path is refused.
     if ($TenantId -notmatch '^[A-Za-z0-9._~-]+$') { FailOpen }
 } elseif (-not $PushKey) {

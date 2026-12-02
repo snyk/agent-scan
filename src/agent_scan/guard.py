@@ -2871,8 +2871,9 @@ def _parse_command_info(cmd: str, events: list[str], config_path: Path) -> dict:
     A key in the guard configuration file wins, even when empty. A key the file lacks comes
     from the command: a literal value (as earlier versions wrote them) or a ``"$VAR"``
     placeholder; and otherwise from the hook's environment, which this process can only stand
-    in for with its own. Machine identity is taken from the file or a literal only, as the
-    scripts never take it from the environment.
+    in for with its own (machine identity excepted, see ``_ENV_FALLBACK_KEYS``). As in the
+    scripts, a push key wins, and a ``-TokenCommand`` parameter outranks a push key from the
+    environment.
     """
     guard_config_path = _guard_config_path(config_path)
     file_values: dict[str, str] = {}
@@ -2911,8 +2912,14 @@ def _parse_command_info(cmd: str, events: list[str], config_path: Path) -> dict:
             from_environment.add(key)
         else:
             values[key] = ""
-    if "ADS_TOKEN_COMMAND" in from_environment:
-        values["ADS_TOKEN_COMMAND"] = ""
+    if (
+        "PUSH_KEY" in from_environment
+        and "ADS_TOKEN_COMMAND" not in file_values
+        and re.search(r"(?:^| )-TokenCommand '[^']+'", cmd)
+    ):
+        # The PowerShell scripts: a -TokenCommand parameter outranks a push key from the
+        # environment.
+        values["PUSH_KEY"] = ""
     url = values.get("REMOTE_HOOKS_BASE_URL", "")
     push_key = values.get("PUSH_KEY", "")
     # A push key wins, as in the scripts. A machine identity hook has no push key, so
@@ -2935,7 +2942,9 @@ def _parse_command_info(cmd: str, events: list[str], config_path: Path) -> dict:
 
 
 # The keys a hook takes from its environment when neither the configuration file nor the
-# command sets them; machine identity is never among them.
+# command sets them, as far as this process can stand in for it. The hooks fall back to an
+# ADS_TOKEN_COMMAND and TENANT_ID there too, but this process's own ones say nothing about the
+# hook's, and taking them would hide the note that a push key was not revoked.
 _ENV_FALLBACK_KEYS = ("PUSH_KEY", "REMOTE_HOOKS_BASE_URL")
 
 
