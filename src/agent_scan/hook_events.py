@@ -135,10 +135,6 @@ SURFACE_MARKERS = {
     "github-copilot": ("AI_AGENT", "COPILOT_CLI"),
 }
 
-_INSTALLER_EVENTS = frozenset(
-    {"hooksConfigured", "hooksConfiguredServerDiscovery", "hooksConfiguredTestEventUnconfirmed"}
-)
-
 
 def agent_surface(hook_client: str) -> str | None:
     """Classify the invoking client's surface without sending environment values."""
@@ -178,15 +174,6 @@ def agent_surface(hook_client: str) -> str | None:
     ):
         return "unrecognized"
     return None
-
-
-def _is_installer_payload(payload: str) -> bool:
-    try:
-        body = json.loads(payload)
-    except (ValueError, RecursionError):
-        return False
-    event = body.get("hook_event_name") if isinstance(body, dict) else None
-    return isinstance(event, str) and event in _INSTALLER_EVENTS
 
 
 async def _post_hook_event(
@@ -243,8 +230,11 @@ def send_hook_event(
     retry_policy: RetryPolicy | None = None,
     machine_serial: str,
     machine_auth: MachineAuth | None = None,
+    surface: str | None = None,
 ) -> tuple[bool, str]:
     """POST a hook event using the same wire contract as the hook scripts.
+
+    Runtime callers can supply a locally classified ``surface`` for the header.
 
     With ``machine_auth`` (machine identity) the event goes to the tenant route on its base URL
     with its bearer token and no push key, as the hook scripts do; ``base_url`` and ``push_key``
@@ -290,7 +280,7 @@ def send_hook_event(
             base_url = f"http://{base_url}"
         url = f"{base_url.rstrip('/')}{client.endpoint}?version={HOOK_VERSION}"
         headers["X-Client-Id"] = push_key
-    if not _is_installer_payload(payload) and (surface := agent_surface(hook_client)) is not None:
+    if surface is not None:
         headers["X-Agent-Surface"] = surface
 
     try:

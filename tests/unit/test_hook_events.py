@@ -10,6 +10,7 @@ from unittest.mock import patch
 import aiohttp
 import pytest
 
+from agent_scan import guard
 from agent_scan.hook_events import _HOOK_REQUEST_TIMEOUT_SECONDS, classify_failure_detail, send_hook_event
 from agent_scan.hook_version import HOOK_VERSION
 from agent_scan.version import version_info
@@ -118,25 +119,43 @@ def test_machine_auth_posts_to_the_tenant_route_with_a_bearer_token(client):
 @pytest.mark.parametrize(("client", "runtime_env", "expected_surface"), HOOK_SURFACE_CASES)
 def test_discovery_distinguishes_installation_from_runtime(client, runtime_env, expected_surface):
     session = _FakeSession()
-    with patch.dict(os.environ, runtime_env, clear=True), _patch_session(session):
-        for event in (
-            "hooksConfigured",
-            "hooksConfiguredServerDiscovery",
-            "hooksConfiguredTestEventUnconfirmed",
-            "sessionStartServerDiscovery",
-        ):
-            send_hook_event(
-                "https://api.snyk.io",
-                client,
-                "push-key",
-                json.dumps({"hook_event_name": event}),
-                "machine",
-                machine_serial="serial-1",
-            )
-    assert [json.loads(post["headers"]["X-User"])["machine_serial"] for post in session.posts] == ["serial-1"] * 4
+    with (
+        patch.dict(os.environ, runtime_env, clear=True),
+        patch.object(guard, "_discover_servers_payload", return_value=[]),
+        _patch_session(session),
+    ):
+        assert guard._send_servers_discovered_event(
+            "push-key", "https://api.snyk.io", client, "machine", machine_serial="serial-1"
+        )
+        guard._report_test_event_unconfirmed(
+            "push-key",
+            "https://api.snyk.io",
+            client,
+            "machine",
+            guard._TestEventResult("unconfirmed", 1, 0.1, "timeout", ""),
+            machine_serial="serial-1",
+        )
+        assert guard._send_servers_discovered_event(
+            "push-key",
+            "https://api.snyk.io",
+            client,
+            "machine",
+            event_name="sessionStartServerDiscovery",
+            machine_serial="serial-1",
+        )
+    payloads = [json.loads(base64.b64decode(post["data"].removeprefix(b"base64:"))) for post in session.posts]
+    assert [payload["hook_event_name"] for payload in payloads] == [
+        "hooksConfiguredServerDiscovery",
+        "hooksConfiguredTestEventUnconfirmed",
+        "sessionStartServerDiscovery",
+    ]
+    assert [json.loads(post["headers"]["X-User"])["machine_serial"] for post in session.posts] == ["serial-1"] * 3
     installer_posts = session.posts[:-1]
     runtime_headers = session.posts[-1]["headers"]
-    assert runtime_headers.get("X-Agent-Surface") == expected_surface
+    if expected_surface is None:
+        assert "X-Agent-Surface" not in runtime_headers
+    else:
+        assert runtime_headers["X-Agent-Surface"] == expected_surface
     assert all("X-Agent-Surface" not in post["headers"] for post in installer_posts)
 
 
@@ -153,11 +172,19 @@ def test_other_clients_never_send_copilot_surface(client):
 
     with (
         patch.dict(os.environ, copilot_env, clear=True),
+        patch.object(guard, "_discover_servers_payload", return_value=[]),
         patch("agent_scan.hook_events.get_hostname", return_value="host-1"),
         patch("agent_scan.hook_events.get_username", return_value="user-1"),
         _patch_session(session),
     ):
-        send_hook_event("https://api.snyk.io", client, "push-key", "{}", "machine-1", machine_serial="")
+        assert guard._send_servers_discovered_event(
+            "push-key",
+            "https://api.snyk.io",
+            client,
+            "machine-1",
+            event_name="sessionStartServerDiscovery",
+            machine_serial="",
+        )
 
     assert "X-Agent-Surface" not in session.posts[0]["headers"]
 
