@@ -1435,6 +1435,27 @@ class TestSubmitAsyncAnalysis:
         assert error_text == "The analysis server returned an error for your request: 400 - Bad Request"
 
     @pytest.mark.asyncio
+    async def test_error_response_prints_source_headers_and_body(self, capsys):
+        payload = MagicMock()
+        payload.model_dump_json.return_value = "{}"
+        html = "<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD>Reference&#32;&#35;18.abc</HTML>"
+
+        with patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_cls:
+            session = _make_post_session(status=403, reason="Forbidden")
+            response = session.post.return_value.__aenter__.return_value
+            response.headers = {"server": "AkamaiGHost", "content-type": "text/html", "set-cookie": "secret"}
+            response.read = AsyncMock(return_value=html.encode())
+            response.json = AsyncMock(side_effect=ValueError("not json"))
+            mock_cls.return_value = session
+            await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+
+        message = capsys.readouterr().err
+        assert "Async analysis returned 403 Forbidden" in message
+        assert "AkamaiGHost" in message
+        assert "Reference&#32;&#35;18.abc" in message
+        assert "set-cookie" not in message
+
+    @pytest.mark.asyncio
     async def test_4xx_body_read_timeout_does_not_retry(self):
         payload = MagicMock()
         payload.model_dump_json.return_value = "{}"

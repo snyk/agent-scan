@@ -240,6 +240,36 @@ async def _response_detail(response: aiohttp.ClientResponse) -> str | None:
     return detail if isinstance(detail, str) and detail else None
 
 
+# Headers that show which hop (proxy, CDN/WAF, backend) produced an error response.
+_ERROR_SOURCE_HEADERS = (
+    "server",
+    "via",
+    "content-type",
+    "snyk-request-id",
+    "akamai-grn",
+    "x-akamai-request-id",
+    "x-zscaler-transaction-id",
+)
+_ERROR_BODY_PREVIEW_CHARS = 2000
+
+
+async def _print_error_response(response: aiohttp.ClientResponse, context: str) -> None:
+    """Print status, source headers and a body preview of a failed response to stderr."""
+    headers = {name: response.headers[name] for name in _ERROR_SOURCE_HEADERS if name in response.headers}
+    try:
+        raw = await response.read()
+        body = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else ""
+    except (aiohttp.ClientError, TimeoutError) as e:
+        body = f"<unreadable: {e}>"
+    preview = "".join(ch if ch.isprintable() or ch in "\n\t" else "?" for ch in body[:_ERROR_BODY_PREVIEW_CHARS])
+    rich.print(
+        f"[yellow]{context} returned {response.status} {escape(str(response.reason))}[/yellow]\n"
+        f"headers: {escape(str(headers))}\n"
+        f"body: {escape(preview)}",
+        file=sys.stderr,
+    )
+
+
 async def _submit_async_analysis(
     async_url: str,
     payload: ScanRequest,
@@ -288,6 +318,7 @@ async def _submit_async_analysis(
                     if response.status == 202:
                         logger.info("Scan accepted for asynchronous analysis.")
                         return True, None, None
+                    await _print_error_response(response, "Async analysis")
                     if response.status == 401:
                         try:
                             retry = await auth_retry.should_retry(response.status)
