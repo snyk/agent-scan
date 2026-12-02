@@ -42,10 +42,14 @@ on a particular machine still depends on Windows successfully validating it.
 
 ## Verification boundaries
 
-- Use the system Windows PowerShell executable and system module directory;
-  require a nonempty absolute `SYSTEMROOT`, never resolve the verifier through
-  `PATH`, and never load a user profile. Close verifier stdin and suppress its
-  console window so hook hosts cannot leave it waiting for input. Disable module
+- Locate system Windows PowerShell and its module directory using
+  [`GetSystemDirectoryW`](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw)
+  and [`GetSystemWindowsDirectoryW`](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemwindowsdirectoryw),
+  loading `kernel32.dll` from the Windows system directory. Never select the
+  verifier through the parent `SYSTEMROOT`, `WINDIR` or `PATH`; set the child
+  `SYSTEMROOT` and `WINDIR` from the API result. A failed or invalid directory
+  lookup leaves the binary unidentified. Never load a user profile. Close verifier
+  stdin and suppress its console window so hook hosts cannot leave it waiting for input. Disable module
   auto-loading, explicitly import Security and Utility from `$PSHOME`, and call
   their cmdlets by module-qualified names. Keep profile/cache variables such as
   `LOCALAPPDATA`, `APPDATA` and `USERPROFILE` out of the verifier environment.
@@ -64,6 +68,9 @@ on a particular machine still depends on Windows successfully validating it.
 - Exclude known code launchers such as Node, Python and PowerShell, including
   Windows executable suffixes. Also check the verified original filename when
   present, so renaming `node.exe` does not identify the script it launches.
+  Windows also excludes `py`, `pyw`, `pythonw` and `wsl`, including renamed copies
+  whose verified original filename names one of these hosts. These additional
+  exclusions do not change macOS behavior.
 - Clear supplied or previous identifiers on every platform before verification.
   macOS uses `codesign` but rejects the reserved `windows:` identifier prefix;
   Linux remains unsupported. The upload field remains compatible.
@@ -108,11 +115,15 @@ rejections. Existing macOS tests remain in
 On Windows, `tests/e2e/test_windows_binary.py` downloads Snyk CLI `1.1309.0`
 from the official release URL (or the GitHub Actions fixture cache), always
 verifies its pinned SHA-256, and checks native
-identification before and after a rename. It then modifies a covered byte and
+identification before and after a rename. Network download failures get at most
+three attempts; partial downloads are discarded and only a hash-verified file
+enters the cache. Digest mismatches and size-limit failures are not retried. It then modifies a covered byte and
 requires verification to reject it. The test never launches the downloaded
 executable. Additional native tests cover an unsigned PE, a command shim, Node,
 a catalog-only Notepad when present, and verification with an open parent stdin
-pipe. Tests copy the cached release before changing it. They run in the existing
+pipe. A native regression also poisons the parent `SYSTEMROOT` and `WINDIR`
+and requires identification to keep using the system verifier. Tests copy the
+cached release before changing it. They run in the existing
 Windows CI job and skip on other platforms. Assertions on the native verified
 path include DEBUG rejection reasons and verification duration, including logs
 from the child used by the open-stdin test.

@@ -52,6 +52,8 @@ def _is_code_launcher(command: str) -> bool:
     basename = ntpath.basename(command).casefold()
     if basename.endswith((".exe", ".cmd", ".bat")):
         basename = basename.rsplit(".", 1)[0]
+    if sys.platform == "win32" and basename in {"py", "pyw", "pythonw", "wsl"}:
+        return True
     return any(p.match(basename) for p in _CODE_LAUNCHER_PATTERNS)
 
 

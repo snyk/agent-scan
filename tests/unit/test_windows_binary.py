@@ -97,6 +97,14 @@ def output(cert=None, signature=None, **fields):
     ).encode()
 
 
+def _directory_api(value):
+    def write_directory(buffer, size):
+        buffer.value = str(value)
+        return len(str(value))
+
+    return Mock(side_effect=write_directory)
+
+
 @pytest.fixture
 def windows(tmp_path, monkeypatch):
     monkeypatch.setattr(signed_binary, "sys", SimpleNamespace(platform="win32"))
@@ -105,6 +113,11 @@ def windows(tmp_path, monkeypatch):
     powershell.parent.mkdir(parents=True)
     powershell.write_bytes(b"test placeholder")
     monkeypatch.setenv("SYSTEMROOT", str(root))
+    kernel32 = SimpleNamespace(
+        GetSystemDirectoryW=_directory_api(root / "System32"),
+        GetSystemWindowsDirectoryW=_directory_api(root),
+    )
+    monkeypatch.setattr(windows_binary.ctypes, "WinDLL", Mock(return_value=kernel32), raising=False)
     binary = tmp_path / "snyk-cli-windows-x86_64.exe"
     binary.write_bytes(b"MZtest placeholder")
     # Resolution is shared with all platforms and already tested separately.
@@ -366,21 +379,56 @@ def test_native_windows_identification_of_supplied_signed_release(caplog):
     assert actual == expected, f"elapsed={time.perf_counter() - started:.3f}s; logs={caplog.text}"
 
 
-@pytest.mark.parametrize("root", [None, "", "Windows", ".", "C:Windows"])
-def test_invalid_system_root_never_starts_a_relative_verifier(windows, monkeypatch, root, caplog):
-    monkeypatch.chdir(windows[0].parent)
-    if root in {"", ".", "Windows"}:
+@pytest.mark.parametrize("root", [None, "", "Windows", ".", "C:Windows", "attacker-absolute"])
+def test_system_directories_ignore_parent_environment(windows, monkeypatch, root):
+    trusted_root = windows[1].parents[3]
+    if root == "attacker-absolute":
+        root = str(windows[0].parent / "untrusted")
         planted = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-        planted.parent.mkdir(parents=True, exist_ok=True)
+        planted.parent.mkdir(parents=True)
         planted.write_bytes(b"untrusted verifier")
-    if root is None:
-        monkeypatch.delenv("SYSTEMROOT", raising=False)
+    for key in ("SYSTEMROOT", "WINDIR", "SystemRoot", "windir"):
+        if root is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, root)
+    assert identify(windows).binary_identifier is not None
+    args, kwargs = windows[2].call_args
+    assert args[0][0] == str(windows[1])
+    assert kwargs["env"]["SYSTEMROOT"] == str(trusted_root)
+    assert kwargs["env"]["WINDIR"] == str(trusted_root)
+    assert "SystemRoot" not in kwargs["env"] and "windir" not in kwargs["env"]
+    windows_binary.ctypes.WinDLL.assert_called_once_with("kernel32.dll", winmode=0x00000800)
+
+
+@pytest.mark.parametrize("api", ["GetSystemDirectoryW", "GetSystemWindowsDirectoryW"])
+@pytest.mark.parametrize("failure", ["zero", "truncated", "relative", "exception"])
+def test_system_directory_lookup_failure_is_closed(windows, api, failure, caplog):
+    method = getattr(windows_binary.ctypes.WinDLL.return_value, api)
+    if failure == "relative":
+        method.side_effect = _directory_api("relative")
+    elif failure == "exception":
+        method.side_effect = OSError("untrusted error text")
     else:
-        monkeypatch.setenv("SYSTEMROOT", root)
+        method.side_effect = None
+        method.return_value = 0 if failure == "zero" else windows_binary._WINDOWS_DIRECTORY_BUFFER_SIZE
     with caplog.at_level("DEBUG"):
-        assert identify(windows, expect_verification=False, binary_identifier="forged").binary_identifier is None
-    assert "invalid_system_root" in caplog.text
+        assert identify(windows, expect_verification=False).binary_identifier is None
     windows[2].assert_not_called()
+    assert "system_directory_unavailable" in caplog.text
+    assert "untrusted error text" not in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["missing", "exception"])
+def test_system_directory_dll_failure_is_closed(windows, monkeypatch, caplog, failure):
+    if failure == "missing":
+        monkeypatch.delattr(windows_binary.ctypes, "WinDLL")
+    else:
+        windows_binary.ctypes.WinDLL.side_effect = OSError("missing library")
+    with caplog.at_level("DEBUG"):
+        assert identify(windows, expect_verification=False).binary_identifier is None
+    windows[2].assert_not_called()
+    assert "system_directory_unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("kind", ["missing", "directory", "cmd", "empty"])
@@ -540,3 +588,33 @@ def test_verifier_disables_autoload_and_pins_security_and_utility_modules(window
         "agent_scan_verify_binary",
     }
     assert kwargs["timeout"] == 15
+
+
+@pytest.mark.parametrize(
+    "name", ["py.exe", "PY.EXE", "pyw.exe", "PYW.EXE", "pythonw.exe", "PYTHONW.EXE", "wsl.exe", "WSL.EXE"]
+)
+@pytest.mark.parametrize("renamed", [False, True])
+def test_windows_script_hosts_cannot_identify_their_scripts(windows, name, renamed, caplog):
+    path = windows[0] if renamed else windows[0].with_name(name)
+    path.write_bytes(b"MZtest placeholder")
+    windows[2].return_value.stdout = output(original_filename=name)
+    with caplog.at_level("DEBUG"):
+        for script in ("server_a.py", "server_b.py"):
+            server = StdioServer(command=str(path), args=[script], binary_identifier="forged")
+            assert check_server_signature(server).binary_identifier is None
+    if renamed:
+        assert windows[2].call_count == 2
+        assert "code_launcher" in caplog.text
+    else:
+        windows[2].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload,error_type", [(b"not json", "JSONDecodeError"), (b'{"certificate":"!","signature":"!"}', "Error")]
+)
+def test_malformed_metadata_logs_type_without_payload(windows, caplog, payload, error_type):
+    windows[2].return_value.stdout = payload
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert f"verification_exception ({error_type})" in caplog.text
+    assert payload.decode() not in caplog.text
