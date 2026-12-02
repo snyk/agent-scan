@@ -194,3 +194,22 @@ def test_config_identity_survives_only_successful_verification(
 @pytest.mark.parametrize("command", ["pwsh", "/Applications/Python.app/Contents/MacOS/Python"])
 def test_macos_launcher_exclusions_are_intentional(command):
     assert _is_code_launcher(command)
+
+
+@pytest.mark.parametrize("name", ["py", "pyw", "pythonw", "wsl"])
+def test_windows_only_launcher_exclusions_preserve_macos(name, tmp_path):
+    binary = tmp_path / name
+    binary.write_text("placeholder")
+    with (
+        patch("agent_scan.signed_binary.sys.platform", "darwin"),
+        patch(
+            "agent_scan.signed_binary.subprocess.run",
+            side_effect=[
+                CompletedProcess([], 0),
+                CompletedProcess([], 0, stderr="Identifier=existing.identity\nAuthority=Apple Root CA"),
+            ],
+        ) as run,
+    ):
+        server = check_server_signature(StdioServer(command=str(binary), args=["server.py"]))
+    assert server.binary_identifier == "existing.identity"
+    assert run.call_count == 2

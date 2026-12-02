@@ -1,6 +1,7 @@
 """Native Windows trust validation against a pinned, never-executed public release."""
 
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -21,31 +23,58 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires Windows Authen
 
 _URL = "https://static.snyk.io/cli/v1.1309.0/snyk-win.exe"
 _SHA256 = "659f2bb5e86a2f72e0ec880eab57b841b251fe58ef18a50733ed86c705f14cf1"
+_MAX_RELEASE_BYTES = 256 * 1024 * 1024
+_DOWNLOAD_ATTEMPTS = 3
+_DOWNLOAD_TIMEOUT_SECONDS = 60
 _IDENTITY = "windows:873a08bbe267cf21a7fd892a2cf4565e903cbc3b68ed8505facc13baed6a4546:snyk%20cli"
+
+
+def _verify_release(binary):
+    assert binary.stat().st_size <= _MAX_RELEASE_BYTES
+    digest = hashlib.sha256()
+    with binary.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    assert digest.hexdigest() == _SHA256, "downloaded or cached fixture does not match the pinned release"
+
+
+def _cached_signed_release(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    binary = directory / "snyk-win-1.1309.0.exe"
+    if binary.exists():
+        _verify_release(binary)
+        return binary
+    download = binary.with_suffix(".download")
+    try:
+        for attempt in range(_DOWNLOAD_ATTEMPTS):
+            try:
+                size = 0
+                with (
+                    urllib.request.urlopen(_URL, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response,
+                    download.open("wb") as target,
+                ):
+                    while chunk := response.read(1024 * 1024):
+                        size += len(chunk)
+                        assert size <= _MAX_RELEASE_BYTES, "signed test release exceeds the download limit"
+                        target.write(chunk)
+                break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+                if attempt == _DOWNLOAD_ATTEMPTS - 1:
+                    raise
+                time.sleep(attempt + 1)
+        # An integrity failure is not retried or published to the cache.
+        _verify_release(download)
+        download.replace(binary)
+    finally:
+        download.unlink(missing_ok=True)
+    return binary
 
 
 @pytest.fixture(scope="module")
 def signed_release(tmp_path_factory):
     cache_dir = os.environ.get("AGENT_SCAN_WINDOWS_TEST_CACHE")
     directory = Path(cache_dir) if cache_dir else tmp_path_factory.mktemp("signed-release")
-    directory.mkdir(parents=True, exist_ok=True)
-    binary = directory / "snyk-win-1.1309.0.exe"
-    if not binary.exists():
-        download = binary.with_suffix(".download")
-        size = 0
-        with urllib.request.urlopen(_URL, timeout=60) as response, download.open("wb") as target:
-            while chunk := response.read(1024 * 1024):
-                size += len(chunk)
-                assert size <= 256 * 1024 * 1024, "signed test release exceeds the download limit"
-                target.write(chunk)
-        download.replace(binary)
-    assert binary.stat().st_size <= 256 * 1024 * 1024
-    digest = hashlib.sha256()
-    with binary.open("rb") as source:
-        while chunk := source.read(1024 * 1024):
-            digest.update(chunk)
-    assert digest.hexdigest() == _SHA256, "downloaded or cached fixture does not match the pinned release"
-    return binary
+    return _cached_signed_release(directory)
 
 
 def _check_with_diagnostics(server, caplog):
@@ -185,3 +214,14 @@ def test_renamed_node_is_rejected_by_verified_original_filename(tmp_path, caplog
     # Require successful native verification followed by original-filename rejection.
     # A timeout, missing verifier or untrusted signature must not pass this test.
     assert "Windows binary identification rejected: code_launcher" in caplog.text, evidence
+
+
+def test_parent_environment_cannot_redirect_verifier(tmp_path, signed_release, monkeypatch, caplog):
+    fake_root = tmp_path / "untrusted-windows"
+    fake_verifier = fake_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    fake_verifier.parent.mkdir(parents=True)
+    fake_verifier.write_bytes(b"not the system verifier")
+    monkeypatch.setenv("SYSTEMROOT", str(fake_root))
+    monkeypatch.setenv("WINDIR", str(fake_root))
+    server, evidence = _check_with_diagnostics(StdioServer(command=str(signed_release)), caplog)
+    assert server.binary_identifier == _IDENTITY, evidence

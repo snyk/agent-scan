@@ -1,6 +1,7 @@
 """Identify a PE executable by its verified publisher and signed program name."""
 
 import base64
+import ctypes
 import hashlib
 import json
 import logging
@@ -8,6 +9,7 @@ import os
 import subprocess
 import unicodedata
 from collections.abc import Callable
+from ctypes import wintypes
 from pathlib import Path
 from typing import ClassVar
 from urllib.parse import quote
@@ -15,6 +17,10 @@ from urllib.parse import quote
 from asn1crypto import cms, core, x509
 
 _MAX_SIGNATURE_BYTES = 256 * 1024
+_VERIFY_TIMEOUT_SECONDS = 15
+_MAX_PROGRAM_NAME_LENGTH = 256
+_WINDOWS_DIRECTORY_BUFFER_SIZE = 32768
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 _OPUS_INFO_OID = "1.3.6.1.4.1.311.2.1.12"
 _NESTED_SIGNATURE_OID = "1.3.6.1.4.1.311.2.4.1"
 _PATH_VARIABLE = "AGENT_SCAN_VERIFY_BINARY"
@@ -123,7 +129,7 @@ def _identifier_from_verified_signature(certificate_der: bytes, signature_der: b
         return None
     opus = _SpcSpOpusInfo.load(descriptions[0]["values"][0].dump(), strict=True)
     name = opus["program_name"].native
-    if not isinstance(name, str) or len(name) > 256:
+    if not isinstance(name, str) or len(name) > _MAX_PROGRAM_NAME_LENGTH:
         return None
     name = name.strip()
     if not name or any(unicodedata.category(char) in {"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"} for char in name):
@@ -139,13 +145,38 @@ def _reject(reason: str) -> None:
     logger.debug("Windows binary identification rejected: %s", reason)
 
 
+def _system_directories() -> tuple[Path, Path] | None:
+    """Ask Windows for trusted paths; never derive verifier paths from the environment."""
+    try:
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return None
+        kernel32 = win_dll("kernel32.dll", winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        paths = []
+        for name in ("GetSystemDirectoryW", "GetSystemWindowsDirectoryW"):
+            get_directory = getattr(kernel32, name)
+            get_directory.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+            get_directory.restype = wintypes.UINT
+            buffer = ctypes.create_unicode_buffer(_WINDOWS_DIRECTORY_BUFFER_SIZE)
+            length = get_directory(buffer, len(buffer))
+            if not 0 < length < len(buffer):
+                return None
+            path = Path(buffer.value)
+            if not path.is_absolute():
+                return None
+            paths.append(path)
+        return paths[0], paths[1]
+    except (AttributeError, OSError):
+        return None
+
+
 def identify_windows_binary(binary_path: str, *, is_code_launcher: Callable[[str], bool]) -> str | None:
     """Return a catalog key only after Windows accepts the embedded signature."""
-    root = os.environ.get("SYSTEMROOT", "")
-    system_root = Path(root)
-    if not root or not system_root.is_absolute():
-        _reject("invalid_system_root")
+    directories = _system_directories()
+    if directories is None:
+        _reject("system_directory_unavailable")
         return None
+    system_directory, windows_directory = directories
     # Reject scripts, shims, directories and missing files before starting PowerShell.
     # This is only an optimization; PowerShell checks the opened file again.
     try:
@@ -160,13 +191,15 @@ def identify_windows_binary(binary_path: str, *, is_code_launcher: Callable[[str
     except OSError:
         _reject("file_unreadable")
         return None
-    powershell_home = system_root / "System32" / "WindowsPowerShell" / "v1.0"
+    powershell_home = system_directory / "WindowsPowerShell" / "v1.0"
     # No PATH fallback: an untrusted powershell.exe must not supply the verdict.
     powershell = powershell_home / "powershell.exe"
     if not powershell.is_file():
         _reject("verifier_missing")
         return None
-    env = {key: value for key, value in os.environ.items() if key.lower() in {"systemroot", "windir", "temp", "tmp"}}
+    env = {key: value for key, value in os.environ.items() if key.lower() in {"temp", "tmp"}}
+    env["SYSTEMROOT"] = str(windows_directory)
+    env["WINDIR"] = str(windows_directory)
     env["PSModulePath"] = str(powershell_home / "Modules")
     env[_PATH_VARIABLE] = binary_path
     try:
@@ -176,7 +209,7 @@ def identify_windows_binary(binary_path: str, *, is_code_launcher: Callable[[str
             stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
-            timeout=15,
+            timeout=_VERIFY_TIMEOUT_SECONDS,
             check=False,
         )
     except subprocess.TimeoutExpired:
