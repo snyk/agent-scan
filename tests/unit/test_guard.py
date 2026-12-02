@@ -11576,14 +11576,29 @@ class TestEnvModeInstallOptions:
             )
         assert command == (
             'PUSH_KEY="$SNYK_ADS_PUSH_KEY" REMOTE_HOOKS_BASE_URL="$SNYK_API" MACHINE_ID="$SNYK_ADS_MACHINE_ID" '
-            "bash '/etc/cursor/hooks/snyk-agent-guard.sh' --client cursor"
+            "MACHINE_SERIAL='' bash '/etc/cursor/hooks/snyk-agent-guard.sh' --client cursor"
         )
         assert discover == (
             'PUSH_KEY="$SNYK_ADS_PUSH_KEY" REMOTE_HOOKS_BASE_URL="$SNYK_API" MACHINE_ID="$SNYK_ADS_MACHINE_ID" '
-            "AGENT_SCAN_COMMAND='/usr/local/bin/snyk-agent-scan' "
+            "MACHINE_SERIAL='' AGENT_SCAN_COMMAND='/usr/local/bin/snyk-agent-scan' "
             "bash '/etc/cursor/hooks/snyk-agent-guard-discover.sh' --client 'cursor' --scope servers"
         )
         assert _is_agent_scan_command(command) and _is_agent_scan_command(discover)
+
+    @pytest.mark.parametrize("serial", [None, ""])
+    def test_an_empty_serial_is_pinned_so_a_later_one_cannot_supply_it(self, serial):
+        """As in main and the configuration file: the serial is an install-time snapshot."""
+        values = {k: v for k, v in {**self._VALUES, "MACHINE_SERIAL": serial}.items() if v is not None}
+        with patch(f"{_G}.IS_WINDOWS", False):
+            prefix = guard_module._env_mode_prefix(values, {}, guard_module._ENV_MODE_FORWARDER_KEYS)
+        assert "MACHINE_SERIAL=''" in prefix
+
+    def test_a_serial_placeholder_still_reads_the_environment(self):
+        with patch(f"{_G}.IS_WINDOWS", False):
+            prefix = guard_module._env_mode_prefix(
+                {"MACHINE_SERIAL": ""}, {"MACHINE_SERIAL": "SNYK_ADS_MACHINE_SERIAL"}, ("MACHINE_SERIAL",)
+            )
+        assert prefix == ('MACHINE_SERIAL="$SNYK_ADS_MACHINE_SERIAL"',)
 
     def test_windows_commands_carry_no_values(self):
         with patch(f"{_G}.IS_WINDOWS", True):
@@ -11817,7 +11832,7 @@ class TestEnvModeInstallEndToEnd:
         forwarder = next(c for c in commands if "discover" not in c)
         assert forwarder.startswith(
             f'PUSH_KEY="$SNYK_TEST_PUSH_KEY" REMOTE_HOOKS_BASE_URL={_shell_quote(success_hook_server)} '
-            'MACHINE_ID="$SNYK_TEST_MACHINE_ID" bash '
+            "MACHINE_ID=\"$SNYK_TEST_MACHINE_ID\" MACHINE_SERIAL='' bash "
         )
         assert all(c.endswith(("--client claude-code", "--scope servers")) for c in commands)
         assert all("pk-1" not in c for c in commands)

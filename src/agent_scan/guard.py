@@ -968,8 +968,10 @@ def _env_mode_prefix(
     for key in keys:
         if key in placeholders:
             parts.append(f'{key}="${placeholders[key]}"')
-        elif values.get(key):
-            parts.append(f"{key}={_shell_quote(values[key])}")
+        elif values.get(key) or key == "MACHINE_SERIAL":
+            # The serial is an install-time snapshot: an empty one is pinned too, so a later
+            # MACHINE_SERIAL in the agent's environment can't supply a different value.
+            parts.append(f"{key}={_shell_quote(values.get(key, ''))}")
     return tuple(parts)
 
 
