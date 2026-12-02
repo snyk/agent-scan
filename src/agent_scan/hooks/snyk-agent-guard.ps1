@@ -280,6 +280,14 @@ function Get-AgentSurface([string]$HookClient) {
                 "claude-vscode" { return "vscode" }
             }
         }
+        "codex" {
+            $originator = $surfaceEnv["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"]
+            if ($null -eq $originator) { return }
+            switch -CaseSensitive ($originator) {
+                "Codex Desktop" { return "desktop" }
+                "codex_vscode" { return "vscode" }
+            }
+        }
         "cursor" {
             $invocation = $surfaceEnv["CURSOR_INVOKED_AS"]
             $mode = $surfaceEnv["CURSOR_CLI_MODE"]

@@ -130,6 +130,7 @@ def next_retry_delay(policy: RetryPolicy, attempt: int, started: float, now: flo
 
 SURFACE_MARKERS = {
     "claude-code": ("CLAUDE_CODE_ENTRYPOINT",),
+    "codex": ("CODEX_INTERNAL_ORIGINATOR_OVERRIDE",),
     "cursor": ("CURSOR_INVOKED_AS", "CURSOR_CLI_MODE", "CURSOR_CLI", "CURSOR_AGENT_SOCKET"),
     "github-copilot": ("AI_AGENT", "COPILOT_CLI"),
 }
@@ -145,6 +146,10 @@ def agent_surface(hook_client: str) -> str | None:
     if hook_client == "claude-code":
         surfaces = {"cli": "cli", "sdk-cli": "cli", "claude-desktop": "desktop", "claude-vscode": "vscode"}
         if surface := surfaces.get(env.get("CLAUDE_CODE_ENTRYPOINT", "")):
+            return surface
+    elif hook_client == "codex":
+        surfaces = {"Codex Desktop": "desktop", "codex_vscode": "vscode"}
+        if surface := surfaces.get(env.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "")):
             return surface
     elif hook_client == "cursor":
         if env.get("CURSOR_AGENT_SOCKET"):

@@ -31,7 +31,22 @@ The `sdk-cli` marker also appears in noninteractive `claude --print` runs, so bo
 
 ## Codex
 
-Client `codex`. The sender omits the surface header because the originator override can be absent or supplied by a caller. The override therefore cannot reliably identify the hook surface.
+Client `codex`. Local marker `CODEX_INTERNAL_ORIGINATOR_OVERRIDE`. This optional internal override can be supplied by a caller. The classification is based on values observed in hook captures.
+
+| Environment | Marker | Sent label | Source |
+| --- | --- | --- | --- |
+| Interactive CLI and `codex exec` | Unset | Header omitted | macOS hook |
+| Codex Desktop | `Codex Desktop` | `desktop` | macOS hook |
+| VS Code | `codex_vscode` | `vscode` | macOS hook |
+
+```mermaid
+flowchart LR
+    E{CODEX_INTERNAL_ORIGINATOR_OVERRIDE}
+    E -->|Codex Desktop| D["desktop"]
+    E -->|codex_vscode| V["vscode"]
+    E -->|unset| M["Omit header"]
+    E -->|any other value| U["unrecognized"]
+```
 
 ## Cursor
 

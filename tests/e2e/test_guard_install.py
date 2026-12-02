@@ -119,8 +119,11 @@ def _run_installed_grouped_hooks(config_file, *, powershell=False):
             "hooks.json",
             "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
             "Codex Desktop",
-            None,
-            id="codex-with-originator-override",
+            "desktop",
+            id="codex-desktop",
+        ),
+        pytest.param(
+            "codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "codex_vscode", "vscode", id="codex-vscode"
         ),
         pytest.param("codex", "hooks.json", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", None, None, id="codex-cli"),
     ],

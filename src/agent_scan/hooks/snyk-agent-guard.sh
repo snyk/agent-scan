@@ -149,6 +149,12 @@ get_agent_surface() {
         claude-desktop) surface=desktop ;;
         claude-vscode) surface=vscode ;;
       esac ;;
+    codex)
+      [[ -n "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE+x}" ]] || return 0
+      case "$CODEX_INTERNAL_ORIGINATOR_OVERRIDE" in
+        'Codex Desktop') surface=desktop ;;
+        codex_vscode) surface=vscode ;;
+      esac ;;
     cursor)
       if [[ -n "${CURSOR_AGENT_SOCKET:-}" ]]; then
         surface=cloud
