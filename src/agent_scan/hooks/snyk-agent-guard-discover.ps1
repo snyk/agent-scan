@@ -79,11 +79,12 @@ $Values = @{
     ADS_TOKEN_COMMAND = $Config["ADS_TOKEN_COMMAND"]
     TENANT_ID = $Config["TENANT_ID"]
 }
-# A URL that isn't from the file must be a Snyk host, and a missing one would make
-# `guard discover` fall back to its default API, so either ends here, like the forwarder's
-# error.
+# A missing or empty URL, from any source, would make `guard discover` fall back to its
+# default API, and one that isn't from the file must be a Snyk host, so either ends here, as
+# the forwarder fails open.
 $url = $Values["REMOTE_HOOKS_BASE_URL"]
-if (-not $Config.ContainsKey("REMOTE_HOOKS_BASE_URL") -and (-not $url -or $url -cnotmatch $EnvUrlPattern)) { exit 0 }
+if (-not $url) { exit 0 }
+if (-not $Config.ContainsKey("REMOTE_HOOKS_BASE_URL") -and $url -cnotmatch $EnvUrlPattern) { exit 0 }
 # Without a push key from the file, a parameter or the environment must supply one: neither
 # can supply a machine identity, so there would be nothing to authenticate with.
 if (-not $Config.ContainsKey("PUSH_KEY") -and -not $Values["PUSH_KEY"] -and -not $Values["ADS_TOKEN_COMMAND"]) { exit 0 }

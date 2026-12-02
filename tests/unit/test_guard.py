@@ -1152,6 +1152,7 @@ class TestDiscoveryHookScriptFiles:
             **os.environ,
             "AGENT_SCAN_COMMAND": str(tmp_path / "deleted" / "snyk-agent-scan"),
             "MACHINE_ID": "machine-42",
+            "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
             "MARKER": str(marker),
             "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         }
@@ -1180,6 +1181,7 @@ class TestDiscoveryHookScriptFiles:
         env = {
             **os.environ,
             "MACHINE_ID": "machine-42",
+            "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
             "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         }
         env.pop("AGENT_SCAN_COMMAND", None)
@@ -1228,6 +1230,7 @@ class TestDiscoveryHookScriptFiles:
                 "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
                 "AGENT_SCAN_COMMAND": command.format(stub=stub, dir=_shell_quote(str(tmp_path))),
                 "MACHINE_ID": "machine-42",
+                "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
                 "MARKER": str(marker),
             },
         )
@@ -1256,6 +1259,7 @@ class TestDiscoveryHookScriptFiles:
                 **os.environ,
                 "AGENT_SCAN_COMMAND": str(stub),
                 "MACHINE_ID": "machine-42",
+                "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
                 "MARKER": str(tmp_path / "invoked"),
             },
         )
@@ -1284,6 +1288,7 @@ class TestDiscoveryHookScriptFiles:
                 **os.environ,
                 "AGENT_SCAN_COMMAND": str(stub),
                 "MACHINE_ID": "machine-42",
+                "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
                 "MARKER": str(marker),
             },
         )
@@ -1304,7 +1309,12 @@ class TestDiscoveryHookScriptFiles:
             text=True,
             capture_output=True,
             timeout=5,
-            env={**os.environ, "AGENT_SCAN_COMMAND": str(stub), "MACHINE_ID": "machine-42"},
+            env={
+                **os.environ,
+                "AGENT_SCAN_COMMAND": str(stub),
+                "MACHINE_ID": "machine-42",
+                "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
+            },
         )
 
         assert result.returncode == 0
@@ -1315,7 +1325,7 @@ class TestDiscoveryHookScriptFiles:
         stub = tmp_path / "snyk-agent-scan"
         stub.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
         stub.chmod(0o755)
-        env = {**os.environ, "AGENT_SCAN_COMMAND": str(stub)}
+        env = {**os.environ, "AGENT_SCAN_COMMAND": str(stub), "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io"}
         env.pop("MACHINE_ID", None)
 
         result = _run_installed_hook(
@@ -4579,8 +4589,10 @@ class TestPowerShellDiscoveryHookScript:
         return stub
 
     def _run(self, script: Path, extra_args: list[str], env: dict, payload: str = "{}", cwd: Path | None = None):
+        # Without a URL discovery ends before anything these tests look at.
+        url = [] if "-RemoteUrl" in extra_args else ["-RemoteUrl", "https://api.snyk.io"]
         return _run_installed_ps_hook(
-            [self._ps_cmd(), "-File", str(script), "-Client", "claude-code", *extra_args],
+            [self._ps_cmd(), "-File", str(script), "-Client", "claude-code", *url, *extra_args],
             input=payload,
             capture_output=True,
             text=True,
@@ -4648,7 +4660,13 @@ class TestPowerShellDiscoveryHookScript:
         marker = tmp_path / "invoked"
         stub = self._recording_stub(tmp_path, marker)
         (hooks_dir / guard_module.GUARD_CONFIG_NAME).write_bytes(
-            guard_module._render_guard_config({"MACHINE_ID": "machine-42", "AGENT_SCAN_COMMAND": str(stub)})
+            guard_module._render_guard_config(
+                {
+                    "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
+                    "MACHINE_ID": "machine-42",
+                    "AGENT_SCAN_COMMAND": str(stub),
+                }
+            )
         )
         result = subprocess.run(
             [
@@ -11358,6 +11376,21 @@ class TestHookScriptsEnvMode:
         _assert_generic_fail_open(result)
         assert _HookHandler.last_request is None
 
+    def test_discover_does_nothing_with_an_empty_endpoint_in_the_guard_config(self, tmp_path):
+        """`REMOTE_HOOKS_BASE_URL=` pins the URL as unset, and `guard discover` would fall back to its
+        default API, so it ends discovery, as the forwarder fails open."""
+        stub, record = self._discover_stub(tmp_path)
+        env = {"PATH": _ENV_PATH, "RECORD": str(record), "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io"}
+        args = ["--client", "claude-code", "--scope", "servers"]
+        for url in ("https://api.eu.snyk.io", ""):
+            config = f"PUSH_KEY=pk\nREMOTE_HOOKS_BASE_URL={url}\nMACHINE_ID=m\nAGENT_SCAN_COMMAND={stub}\n"
+            script = self._install(tmp_path, "snyk-agent-guard-discover.sh", config)
+            result = self._run(["bash", str(script), *args], env, payload="{}")
+            assert result.returncode == 0, result.stderr
+            # The control (a URL in the file) runs guard discover; the empty one never does.
+            assert record.exists() == bool(url)
+            record.unlink(missing_ok=True)
+
     @pytest.mark.parametrize("url", [None, ""])
     def test_discover_does_nothing_without_an_endpoint(self, tmp_path, url):
         """`guard discover` would fall back to its default API, so a missing URL ends discovery."""
@@ -12019,6 +12052,20 @@ class TestPowerShellScriptsEnvMode:
         assert result.returncode == 0, result.stderr
         assert result.stderr.strip() == f"snyk-agent-guard: {FAIL_OPEN_MESSAGE} (failing open)"
         assert _HookHandler.last_request is None
+
+    def test_discover_does_nothing_with_an_empty_endpoint_in_the_guard_config(self, tmp_path):
+        """`REMOTE_HOOKS_BASE_URL=` pins the URL as unset, and `guard discover` would fall back to its
+        default API, so it ends discovery, as the forwarder fails open."""
+        stub, record = TestPowerShellDiscoveryHookScriptMachineIdentity._env_recording_stub(tmp_path)
+        env = {"REMOTE_HOOKS_BASE_URL": "https://api.snyk.io"}
+        args = ["-Client", "cursor", "-Scope", "servers"]
+        for url in ("https://api.eu.snyk.io", ""):
+            config = f"PUSH_KEY=pk\nREMOTE_HOOKS_BASE_URL={url}\nMACHINE_ID=m\nAGENT_SCAN_COMMAND={stub}\n"
+            result = self._run("snyk-agent-guard-discover.ps1", tmp_path, args, env, config)
+            assert result.returncode == 0, result.stderr
+            # The control (a URL in the file) runs guard discover; the empty one never does.
+            assert record.exists() == bool(url)
+            record.unlink(missing_ok=True)
 
     def test_discover_does_nothing_without_an_endpoint(self, tmp_path):
         """`guard discover` would fall back to its default API, so a missing URL ends discovery."""
