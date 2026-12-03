@@ -508,6 +508,11 @@ class FakeWindows:
         self.version_values = {}
         self.verify_error = None
         self.mui = mui
+        self.thread_error = 0
+        self.resource_error = 1813  # ERROR_RESOURCE_TYPE_NOT_FOUND
+        self.imagehlp_active = 0
+        self.imagehlp_overlap = 0
+        self.imagehlp_delay = 0
         self.entries = entries
         signature = data.dump() + padding
         self.entry = struct.pack("<IHH", 8 + len(signature), 0x0200, certificate_type) + signature
@@ -525,7 +530,7 @@ class FakeWindows:
         self.provider_cert = windows_binary._CRYPT_PROVIDER_CERT(0, ctypes.pointer(context))
         self.signer = windows_binary._CRYPT_PROVIDER_SGNR(psSigner=ctypes.pointer(info))
         self.namespace = SimpleNamespace(
-            get_last_error=lambda: self.last_error,
+            get_last_error=lambda: self.thread_error,
             CreateFileW=self.create_file,
             ReadFile=self.read_file,
             SetFilePointerEx=lambda *args: 1,
@@ -545,9 +550,8 @@ class FakeWindows:
             VerQueryValueW=self.query_value,
             LoadLibraryExW=lambda path, reserved, flags: self.calls.append(("LoadLibraryExW", path, flags))
             or self.MODULE,
-            FindResourceW=lambda module, name, kind: 1
-            if (module, name, kind, self.mui) == (self.MODULE, 1, 222, True)
-            else None,
+            EnumResNameProc=lambda function: function,
+            EnumResourceNamesW=self.enum_resource_names,
             FreeLibrary=lambda module: self.calls.append(("FreeLibrary", module)) or 1,
             ImageEnumerateCertificates=self.enumerate_certificates,
             ImageGetCertificateData=self.certificate_data,
@@ -627,13 +631,32 @@ class FakeWindows:
             return ctypes.pointer(self.signer)
         return ctypes.POINTER(windows_binary._CRYPT_PROVIDER_SGNR)()
 
+    def enum_resource_names(self, module, resource_type, callback, parameter):
+        assert module == self.MODULE
+        self.calls.append(("EnumResourceNamesW", resource_type))
+        if self.mui and resource_type == "MUI":
+            # A real MUI configuration resource; its ID is irrelevant to the check.
+            assert callback(module, None, 7, parameter) is False
+            self.thread_error = 15106  # ERROR_RESOURCE_ENUM_USER_STOP
+            return 0
+        self.thread_error = self.resource_error
+        return 0
+
+    def _imagehlp_call(self):
+        self.imagehlp_active += 1
+        self.imagehlp_overlap = max(self.imagehlp_overlap, self.imagehlp_active)
+        time.sleep(self.imagehlp_delay)
+        self.imagehlp_active -= 1
+
     def enumerate_certificates(self, handle, type_filter, count, indices, index_count):
         assert (handle, type_filter) == (self.HANDLE, 0x00FF)
+        self._imagehlp_call()
         count._obj.value = self.entries
         return 1
 
     def certificate_data(self, handle, index, buffer, required):
         assert (handle, index) == (self.HANDLE, 0)
+        self._imagehlp_call()
         if buffer is None or required._obj.value < len(self.entry):
             required._obj.value = len(self.entry)
             return 0
@@ -643,6 +666,7 @@ class FakeWindows:
 
     def version_size_call(self, flags, path, ignored):
         self.calls.append(("GetFileVersionInfoSizeExW", flags, path))
+        self.thread_error = self.last_error if not self.version_size else 0
         return self.version_size
 
     def query_value(self, block, sub_block, pointer, length):
@@ -797,7 +821,40 @@ def test_mui_enabled_files_are_not_identified(fake_windows, caplog):
     assert _native_identity(binary, caplog) is None
     assert "rejected: localized_version_info" in caplog.text
     assert ("LoadLibraryExW", os.path.realpath(binary), 0x00000002) in fake.calls
+    # MUI configuration is the named resource type "MUI", not a numeric type.
+    assert ("EnumResourceNamesW", "MUI") in fake.calls
     assert ("FreeLibrary", FakeWindows.MODULE) in fake.calls
+
+
+@pytest.mark.parametrize("error,identified", [(1813, True), (1812, True), (5, False)])
+def test_unreadable_resource_table_cannot_hide_mui_configuration(fake_windows, caplog, error, identified):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.resource_error = error
+    assert (_native_identity(binary, caplog) is not None) == identified
+    if not identified:
+        assert "rejected: version_info_unreadable" in caplog.text
+
+
+def test_imagehlp_calls_are_serialized_across_workers(fake_windows):
+    _, install, _ = fake_windows
+    fake = install()
+    fake.imagehlp_delay = 0.05
+    errors = []
+
+    def check():
+        try:
+            windows_binary._require_single_unpadded_signature(fake.namespace, FakeWindows.HANDLE)
+        except BaseException as error:
+            errors.append(error)
+
+    workers = [threading.Thread(target=check) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(5)
+    assert errors == []
+    assert fake.imagehlp_overlap == 1
 
 
 def test_every_translation_is_checked_or_the_file_is_rejected(fake_windows, caplog):
@@ -924,6 +981,7 @@ def test_windows_dlls_are_loaded_only_from_system32(monkeypatch):
 
     monkeypatch.setattr(windows_binary.ctypes, "WinDLL", Library, raising=False)
     monkeypatch.setattr(windows_binary.ctypes, "get_last_error", lambda: 0, raising=False)
+    monkeypatch.setattr(windows_binary.ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
     native = windows_binary._native.__wrapped__()
     assert loaded == [
         (name, {"use_last_error": True, "winmode": 0x00000800})

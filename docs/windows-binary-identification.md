@@ -74,7 +74,8 @@ on a particular machine still depends on Windows successfully validating it.
   locked handle with `ImageEnumerateCertificates` and `ImageGetCertificateData`.
   At most seven zero bytes may follow the signature inside it. Windows enforces
   this (CVE-2013-3900) only when `EnableCertPaddingCheck` is set on the machine;
-  Agent Scan enforces it everywhere.
+  Agent Scan enforces it everywhere. ImageHlp functions are single-threaded, so
+  these calls are serialized across verification workers.
 - Wait at most 15 seconds for verification, because chain building and revocation
   can wait on the network. Windows calls cannot be cancelled: after a timeout the
   worker thread keeps running, and keeps the file locked, until Windows returns,
@@ -89,7 +90,7 @@ on a particular machine still depends on Windows successfully validating it.
   name rejects the file, and more than 32 languages rejects it rather than skipping
   some. Version strings of MUI-enabled files can come from a separate `.mui` file
   that the signature does not cover, so files with MUI resource configuration
-  (`RT_MUI`) are not identified at all. A missing version resource is allowed; an
+  (a resource of the named type `"MUI"`, whatever its ID) are not identified at all. A missing version resource is allowed; an
   unreadable one is not.
   Windows also excludes `py`, `pyw`, `pythonw` and `wsl`, including renamed copies
   whose verified original filename names one of these hosts. These additional
