@@ -41,12 +41,15 @@ def _say(message: str) -> None:
     rich.print(message, file=sys.stderr)
 
 
-def _reference(body: str, headers: dict[str, str]) -> str:
-    """The `18.…` reference Akamai's error decoder accepts, else the GRN header."""
+ACCESS_DENIED_MARKER = "<h1>access denied</h1>"
+
+
+def _reference(body: str) -> str:
+    """The `18.…` reference from the deny page, for Akamai's error decoder."""
     marker = "Reference&#32;&#35;"
     if marker in body:
         return body.split(marker, 1)[1].split("<", 1)[0].strip().replace("&#46;", ".")
-    return headers.get("akamai-grn", "-")
+    return "-"
 
 
 async def _send(session: aiohttp.ClientSession, url: str, request: ScanRequest) -> ProbeResult:
@@ -59,11 +62,9 @@ async def _send(session: aiohttp.ClientSession, url: str, request: ScanRequest) 
     try:
         async with session.post(url, data=body, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as resp:
             text = (await resp.read()).decode("utf-8", errors="replace")
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            from_waf = "akamaighost" in resp_headers.get("server", "").lower() or "Access Denied" in text
-            if resp.status == 403 and from_waf:
-                return ProbeResult(True, resp.status, f"WAF reference {_reference(text, resp_headers)}")
-            return ProbeResult(False, resp.status, resp_headers.get("server", ""))
+            if resp.status == 403 and ACCESS_DENIED_MARKER in text.lower():
+                return ProbeResult(True, resp.status, f"WAF reference {_reference(text)}")
+            return ProbeResult(False, resp.status, resp.headers.get("server", ""))
     except (aiohttp.ClientError, TimeoutError) as e:
         return ProbeResult(False, None, f"request failed: {e}")
 
