@@ -373,6 +373,8 @@ snyk-agent-scan guard [install|uninstall|discover] [OPTIONS]
 snyk-agent-scan guard
 ```
 
+See [Agent Guard hook surface detection](agent-surfaces.md) for the runtime markers and labels used by Guard hooks.
+
 ### `guard install`
 
 ```bash

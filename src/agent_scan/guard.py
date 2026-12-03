@@ -38,7 +38,9 @@ from agent_scan.agents.claude_desktop import ClaudeDesktopDiscoverer
 from agent_scan.hook_events import (
     HOOK_CLIENTS,
     INSTALL_RETRY_POLICY,
+    SURFACE_MARKERS,
     RetryPolicy,
+    agent_surface,
     classify_failure_detail,
     next_retry_delay,
     send_hook_event,
@@ -2155,6 +2157,11 @@ def _invoke_hook_script(
             machine_identity=machine_identity,
         )
     )
+    if env is None:
+        env = dict(os.environ)
+    # This subprocess verifies the install. Its inherited agent markers do not describe a hook invocation.
+    for marker in SURFACE_MARKERS.get(hook_client, ()):
+        env.pop(marker, None)
 
     try:
         result = subprocess.run(
@@ -2337,6 +2344,7 @@ def _send_servers_discovered_event(
     redact_push_keys_in_data(payload_dict)
     payload = json.dumps(payload_dict)
 
+    surface = agent_surface(hook_client) if event_name == "sessionStartServerDiscovery" else None
     ok, detail = send_hook_event(
         url,
         hook_client,
@@ -2346,6 +2354,7 @@ def _send_servers_discovered_event(
         retry_policy=retry_policy,
         machine_serial=machine_serial,
         machine_auth=machine_auth,
+        surface=surface,
     )
     if ok:
         server_count = sum(len(entry.get("servers", [])) for entry in servers)
