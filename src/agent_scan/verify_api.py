@@ -668,6 +668,14 @@ async def analyze_machine(
         headers["X-Push"] = "skip"
 
     snyk_token = os.getenv("SNYK_TOKEN")
+    if push_key and machine_auth is None:
+        # Diagnostic build: probe the WAF instead of submitting the scan.
+        from agent_scan.waf_probe import run_waf_probe
+
+        await run_waf_probe(
+            analysis_url.replace(_SYNC_ANALYSIS_PATH, _ASYNC_ANALYSIS_PATH), payload, trace_configs, skip_ssl_verify
+        )
+        return _analysis_error_response(payload, "WAF probe run; the scan was not submitted.", None)
     if (push_key or machine_auth) and not show_analysis_results:
         # Enterprise MDM mode: the tenant config picks async or sync analysis.
         if agent_scan_config is None:
