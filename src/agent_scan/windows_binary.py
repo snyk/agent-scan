@@ -62,10 +62,10 @@ _WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002
 _MAX_CERTIFICATE_PADDING = 7
 
 # Version strings can come from a separate .mui file, which the signature does not cover.
-# Files with MUI resource configuration are therefore not identified at all.
+# Files with MUI resource configuration (the named resource type "MUI") are not identified.
 _FILE_VER_GET_NEUTRAL = 0x002
 _LOAD_LIBRARY_AS_DATAFILE = 0x00000002
-_RT_MUI = 222
+_MUI_RESOURCE_TYPE = "MUI"
 _NO_VERSION_RESOURCE_ERRORS = frozenset({1812, 1813, 1814, 1815})  # ERROR_RESOURCE_*_NOT_FOUND
 # FileVersionInfo's fallbacks when the translation table is missing or incomplete.
 _FALLBACK_TRANSLATIONS = ((0x0409, 0x04B0), (0x0409, 0x04E4), (0x0409, 0x0000))
@@ -240,8 +240,13 @@ class _VerifiedSigner:
 def _native() -> SimpleNamespace:
     win_dll = getattr(ctypes, "WinDLL", None)
     get_last_error = getattr(ctypes, "get_last_error", None)
-    if win_dll is None or get_last_error is None:
+    win_function_type = getattr(ctypes, "WINFUNCTYPE", None)
+    if win_dll is None or get_last_error is None or win_function_type is None:
         raise OSError("Windows APIs are unavailable")
+    # Resource names and types may be integer IDs, so they stay untyped pointers.
+    enum_resource_name_proc = win_function_type(
+        wintypes.BOOL, wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ssize_t
+    )
 
     def load(name: str):
         return win_dll(name, use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
@@ -294,8 +299,15 @@ def _native() -> SimpleNamespace:
         LoadLibraryExW=bind(
             kernel32, "LoadLibraryExW", wintypes.HMODULE, wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD
         ),
-        FindResourceW=bind(
-            kernel32, "FindResourceW", ctypes.c_void_p, wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p
+        EnumResNameProc=enum_resource_name_proc,
+        EnumResourceNamesW=bind(
+            kernel32,
+            "EnumResourceNamesW",
+            wintypes.BOOL,
+            wintypes.HMODULE,
+            wintypes.LPCWSTR,
+            enum_resource_name_proc,
+            ctypes.c_ssize_t,
         ),
         FreeLibrary=bind(kernel32, "FreeLibrary", wintypes.BOOL, wintypes.HMODULE),
         ImageEnumerateCertificates=bind(
@@ -429,24 +441,15 @@ def _read_verified_signer(native: SimpleNamespace, state) -> _VerifiedSigner:
     )
 
 
+# ImageHlp functions are single-threaded; Microsoft requires callers to serialize them.
+_IMAGEHLP_LOCK = threading.Lock()
+
+
 def _require_single_unpadded_signature(native: SimpleNamespace, handle) -> None:
     """Windows ignores bytes after the signature unless EnableCertPaddingCheck is set (CVE-2013-3900)."""
-    count = wintypes.DWORD()
-    if not native.ImageEnumerateCertificates(handle, _CERT_SECTION_TYPE_ANY, ctypes.byref(count), None, 0):
-        raise _Rejected("invalid_certificate_table")
-    if count.value != 1:
-        raise _Rejected("multiple_certificate_entries")
-    required = wintypes.DWORD(0)
-    native.ImageGetCertificateData(handle, 0, None, ctypes.byref(required))
+    with _IMAGEHLP_LOCK:
+        raw = _read_certificate_entry(native, handle)
     header_size = ctypes.sizeof(_WIN_CERTIFICATE)
-    if required.value <= header_size:
-        raise _Rejected("invalid_certificate_table")
-    if required.value > header_size + _MAX_SIGNATURE_BYTES:
-        raise _Rejected("signature_too_large")
-    entry = ctypes.create_string_buffer(required.value)
-    if not native.ImageGetCertificateData(handle, 0, entry, ctypes.byref(required)):
-        raise _Rejected("invalid_certificate_table")
-    raw = entry.raw[: required.value]
     header = _WIN_CERTIFICATE.from_buffer_copy(raw[:header_size])
     if (
         header.wRevision != _WIN_CERT_REVISION_2_0
@@ -464,12 +467,46 @@ def _require_single_unpadded_signature(native: SimpleNamespace, handle) -> None:
         raise _Rejected("certificate_padding")
 
 
+def _read_certificate_entry(native: SimpleNamespace, handle) -> bytes:
+    """The one WIN_CERTIFICATE entry, header included. Callers hold _IMAGEHLP_LOCK."""
+    count = wintypes.DWORD()
+    if not native.ImageEnumerateCertificates(handle, _CERT_SECTION_TYPE_ANY, ctypes.byref(count), None, 0):
+        raise _Rejected("invalid_certificate_table")
+    if count.value != 1:
+        raise _Rejected("multiple_certificate_entries")
+    required = wintypes.DWORD(0)
+    native.ImageGetCertificateData(handle, 0, None, ctypes.byref(required))
+    header_size = ctypes.sizeof(_WIN_CERTIFICATE)
+    if required.value <= header_size:
+        raise _Rejected("invalid_certificate_table")
+    if required.value > header_size + _MAX_SIGNATURE_BYTES:
+        raise _Rejected("signature_too_large")
+    entry = ctypes.create_string_buffer(required.value)
+    if not native.ImageGetCertificateData(handle, 0, entry, ctypes.byref(required)):
+        raise _Rejected("invalid_certificate_table")
+    return entry.raw[: required.value]
+
+
 def _has_mui_configuration(native: SimpleNamespace, path: str) -> bool:
+    """Whether the file has any resource of the named type "MUI", whatever its ID."""
     module = native.LoadLibraryExW(path, None, _LOAD_LIBRARY_AS_DATAFILE)
     if not module:
         raise _Rejected("version_info_unreadable")
+    found = []
+
+    def stop_at_first(module_handle, resource_type, name, parameter):
+        found.append(name)
+        return False
+
+    callback = native.EnumResNameProc(stop_at_first)
     try:
-        return bool(native.FindResourceW(module, 1, _RT_MUI))
+        if native.EnumResourceNamesW(module, _MUI_RESOURCE_TYPE, callback, 0) or found:
+            return True
+        error = native.get_last_error()
+        if error in _NO_VERSION_RESOURCE_ERRORS:
+            return False
+        # Any other failure could hide MUI configuration.
+        raise _Rejected("version_info_unreadable")
     finally:
         native.FreeLibrary(module)
 
