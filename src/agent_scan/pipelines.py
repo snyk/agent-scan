@@ -299,6 +299,7 @@ async def discover_clients(
     identifier: str | None = None,
     skip_ssl_verify: bool = False,
     machine_auth: MachineCredential | None = None,
+    home_dirs_with_users: list[tuple[Path, str]] | None = None,
 ) -> tuple[DiscoveredClients, dict[str, Any]]:
     """Discover per ``mode`` and return the clients plus the ``discovery`` scan metadata.
 
@@ -309,15 +310,19 @@ async def discover_clients(
 
     Remote needs a push key or ``machine_auth``, and whole-machine discovery; otherwise
     every mode is local. ``machine_auth`` wins over the push key.
+
+    ``home_dirs_with_users``, if given, is used instead of looking the homes up again.
     """
+    # Looked up once: on Windows the lookup can time out, and both sides must see the same homes.
+    homes = home_dirs_with_users
+    if homes is None:
+        homes = get_readable_home_directories(all_users=inspect_args.all_users)
     if mode == "off" or not (push_key or machine_auth) or not supports_remote_discovery(inspect_args):
-        discovered = await discover_clients_to_inspect(inspect_args)
+        discovered = await discover_clients_to_inspect(inspect_args, home_dirs_with_users=homes)
         metadata: dict[str, Any] = {"mode": mode, "source": "local", "local": counts(discovered[0])}
         if mode != "off":
             metadata["remote_skipped"] = "not_eligible"
         return discovered, metadata
-    # Looked up once: on Windows the lookup can time out, and both sides must see the same homes.
-    homes = get_readable_home_directories(all_users=inspect_args.all_users)
     scanned = home_counts(homes)
     run_remote = discover_clients_remotely(
         inspect_args,
@@ -440,9 +445,12 @@ async def inspect_analyze_push_pipeline(
     stream_stderr: bool = False,
     declined_servers: set[tuple[str, str]] | None = None,
     do_stdio_handshake: bool = False,
+    home_dirs: list[Path] | None = None,
 ) -> ScanResponse:
     """
     Pipeline the scan and analyze the machine.
+
+    ``home_dirs`` are the homes discovery scanned; skill uploads are relative to them.
     """
     # inspect
     inspected_paths, scanned_usernames = await inspect_pipeline(
@@ -475,7 +483,7 @@ async def inspect_analyze_push_pipeline(
         show_analysis_results=analyze_args.show_analysis_results,
         agent_scan_config=analyze_args.agent_scan_config,
         machine_auth=analyze_args.machine_auth,
-        home_dirs=[home for home, _user in get_readable_home_directories(all_users=inspect_args.all_users)],
+        home_dirs=home_dirs,
     )
 
     return response

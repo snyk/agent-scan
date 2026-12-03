@@ -79,6 +79,26 @@ async def test_push_args_push_key_passed_through_verbatim():
 
 
 @pytest.mark.asyncio
+async def test_scan_pipeline_uploads_relative_to_the_discovered_homes(tmp_path):
+    """A second Windows lookup can stall or return other homes, so the pipeline reuses discovery's."""
+    response = ScanResponse(scan_path_responses=[])
+    with (
+        patch("agent_scan.pipelines.inspect_pipeline", new_callable=AsyncMock, return_value=([], [])),
+        patch("agent_scan.pipelines.analyze_machine", new_callable=AsyncMock, return_value=response) as analyze,
+        patch("agent_scan.pipelines.get_readable_home_directories") as lookup,
+    ):
+        await inspect_analyze_push_pipeline(
+            InspectArgs(timeout=10, tokens=[], paths=[], all_users=True),
+            AnalyzeArgs(analysis_url="https://test.example/api"),
+            PushArgs(control_servers=[], version="0.6.0"),
+            home_dirs=[tmp_path / "alice"],
+        )
+
+    lookup.assert_not_called()
+    assert analyze.await_args.kwargs["home_dirs"] == [tmp_path / "alice"]
+
+
+@pytest.mark.asyncio
 async def test_push_args_push_key_none_is_not_derived_from_control_server_header():
     """If the caller passes push_key=None, this pipeline does NOT fall back
     to deriving it from the control_servers x-client-id header itself —
@@ -457,3 +477,22 @@ async def test_shadow_looks_up_homes_once(tmp_path):
     assert local.await_args.kwargs["home_dirs_with_users"] == first
     assert remote.await_args.kwargs["home_dirs_with_users"] == first
     find.assert_called_once_with(tmp_path / "alice")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_given_homes_are_used_without_another_lookup(tmp_path, mode):
+    homes = [(tmp_path / "alice", "alice")]
+    local = AsyncMock(return_value=([], [], ["alice"]))
+    with (
+        patch("agent_scan.pipelines.get_readable_home_directories") as lookup,
+        patch("agent_scan.pipelines.run_remote_discovery", new_callable=AsyncMock, return_value=RemoteResult()),
+        patch("agent_scan.pipelines.discover_clients_to_inspect", new=local),
+        patch("agent_scan.pipelines.find_discoverers", return_value=[]),
+    ):
+        await discover_clients(
+            InspectArgs(timeout=10, tokens=[], paths=[]), mode, "https://x", "k", home_dirs_with_users=homes
+        )
+
+    lookup.assert_not_called()
+    assert local.await_args.kwargs["home_dirs_with_users"] == homes

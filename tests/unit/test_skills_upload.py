@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
@@ -105,6 +106,25 @@ class TestPlanUpload:
         plan = plan_upload(request, [tmp_path, nested_home])
 
         assert plan.refs[(0, 0)].root == ".cursor/skills/x"
+
+    def test_home_given_through_a_symlink_matches_resolved_skill_paths(self, tmp_path):
+        real_home = tmp_path / "real"
+        real_home.mkdir()
+        linked_home = tmp_path / "link"
+        linked_home.symlink_to(real_home, target_is_directory=True)
+        request = _request(_skill(str(real_home.resolve() / ".claude/skills/x"), "SKILL.md"))
+
+        plan = plan_upload(request, [linked_home])
+
+        assert plan.refs[(0, 0)].root == ".claude/skills/x"
+
+    def test_home_matching_ignores_case_where_the_os_does(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(os.path, "normcase", str.lower)
+        request = _request(_skill(str(tmp_path / "home/.claude/skills/X"), "SKILL.md"))
+
+        plan = plan_upload(request, [tmp_path / "HOME"])
+
+        assert plan.refs[(0, 0)].root == ".claude/skills/X"
 
     @pytest.mark.parametrize(
         "relative, files, reason",

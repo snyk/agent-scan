@@ -95,20 +95,24 @@ class _Plan:
 
 
 def _home_relative(path: str, homes: Sequence[PurePath]) -> str | None:
-    """``path`` relative to the deepest home containing it, as POSIX; None when outside every home."""
-    target = PurePath(os.path.abspath(os.path.expanduser(path)))
-    best: PurePath | None = None
+    """``path`` relative to the deepest home containing it, as POSIX; None when outside every home.
+
+    Homes must already be resolved. Matching ignores case where the OS does (Windows);
+    the returned path keeps the skill path's casing.
+    """
+    target = os.path.realpath(os.path.expanduser(path))
+    parts = PurePath(target).parts
+    folded = PurePath(os.path.normcase(target)).parts
+    best: tuple[str, ...] = ()
     best_depth = -1
     for home in homes:
-        try:
-            rel = target.relative_to(home)
-        except ValueError:
-            continue
-        if len(home.parts) > best_depth:
-            best, best_depth = rel, len(home.parts)
-    if best is None or not best.parts:
+        home_folded = PurePath(os.path.normcase(str(home))).parts
+        depth = len(home_folded)
+        if depth > best_depth and folded[:depth] == home_folded:
+            best, best_depth = parts[depth:], depth
+    if not best:
         return None
-    return best.as_posix()
+    return PurePath(*best).as_posix()
 
 
 def _skill_ref(skill: v20260710.SkillRequest, homes: Sequence[PurePath]) -> SkillWorkspaceRef | UploadFailureReason:
@@ -128,6 +132,8 @@ def _skill_ref(skill: v20260710.SkillRequest, homes: Sequence[PurePath]) -> Skil
 
 def plan_upload(request: v20260710.ScanRequest, homes: Sequence[PurePath]) -> _Plan:
     """Which files go to the revision, and the ref or inline reason of each skill with files."""
+    # Skill paths come from Path.resolve(); resolve the homes the same way.
+    homes = [PurePath(os.path.realpath(str(home))) for home in homes]
     plan = _Plan()
     for i, path in enumerate(request.scan_path_requests):
         for j, skill in enumerate(path.skills):
