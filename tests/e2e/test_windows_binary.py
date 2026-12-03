@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_scan import windows_binary
 from agent_scan.models import StdioServer
 from agent_scan.signed_binary import check_server_signature
 
@@ -147,23 +148,23 @@ def test_catalog_only_windows_binary_is_rejected(caplog):
     assert "no_embedded_signature" in caplog.text
 
 
-def test_command_shim_is_rejected_without_starting_powershell(tmp_path, monkeypatch):
+def test_command_shim_is_rejected_without_verification(tmp_path, monkeypatch):
     def unexpected_verifier(*args, **kwargs):
-        pytest.fail("a command shim should not start PowerShell")
+        pytest.fail("a command shim should not reach WinVerifyTrust")
 
     binary = tmp_path / "custom-server.cmd"
     binary.write_text("@echo off\r\nnode server.js\r\n")
-    monkeypatch.setattr("agent_scan.windows_binary.subprocess.run", unexpected_verifier)
+    monkeypatch.setattr("agent_scan.windows_binary._verify_with_windows", unexpected_verifier)
     assert check_server_signature(StdioServer(command=str(binary))).binary_identifier is None
 
 
-def test_node_is_rejected_without_starting_powershell(monkeypatch):
+def test_node_is_rejected_without_verification(monkeypatch):
     def unexpected_verifier(*args, **kwargs):
-        pytest.fail("a code launcher should not start PowerShell")
+        pytest.fail("a code launcher should not reach WinVerifyTrust")
 
     node = shutil.which("node.exe")
     assert node, "Windows CI must supply Node for the launcher regression"
-    monkeypatch.setattr("agent_scan.windows_binary.subprocess.run", unexpected_verifier)
+    monkeypatch.setattr("agent_scan.windows_binary._verify_with_windows", unexpected_verifier)
     assert check_server_signature(StdioServer(command=node)).binary_identifier is None
 
 
@@ -218,10 +219,37 @@ def test_renamed_node_is_rejected_by_verified_original_filename(tmp_path, caplog
 
 def test_parent_environment_cannot_redirect_verifier(tmp_path, signed_release, monkeypatch, caplog):
     fake_root = tmp_path / "untrusted-windows"
-    fake_verifier = fake_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    fake_verifier.parent.mkdir(parents=True)
-    fake_verifier.write_bytes(b"not the system verifier")
+    (fake_root / "System32").mkdir(parents=True)
+    for name in ("wintrust.dll", "version.dll", "kernel32.dll"):
+        (fake_root / "System32" / name).write_bytes(b"not a Windows library")
     monkeypatch.setenv("SYSTEMROOT", str(fake_root))
     monkeypatch.setenv("WINDIR", str(fake_root))
+    windows_binary._native.cache_clear()
     server, evidence = _check_with_diagnostics(StdioServer(command=str(signed_release)), caplog)
     assert server.binary_identifier == _IDENTITY, evidence
+
+
+def test_planted_libraries_are_not_loaded(tmp_path, signed_release):
+    # A fresh process, so wintrust.dll and version.dll are not already loaded from System32.
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    for name in ("wintrust.dll", "version.dll"):
+        (planted / name).write_bytes(b"not a Windows library")
+    script = """
+import json, sys
+from agent_scan.models import StdioServer
+from agent_scan.signed_binary import check_server_signature
+print(json.dumps(check_server_signature(StdioServer(command=sys.argv[1])).binary_identifier))
+"""
+    env = {**os.environ, "PATH": f"{planted}{os.pathsep}{os.environ.get('PATH', '')}"}
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(signed_release)],
+        cwd=planted,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == _IDENTITY, result.stderr

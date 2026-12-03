@@ -1,87 +1,62 @@
-"""Identify a PE executable by its verified publisher and signed program name."""
+"""Identify a PE executable by its verified publisher and signed program name.
 
-import base64
+Windows verifies the embedded Authenticode signature with ``WinVerifyTrust``, the API
+behind ``Get-AuthenticodeSignature`` and ``signtool verify``. The publisher certificate
+and signed attributes are then read from the signer that Windows verified, so this
+module never parses the PE file or the signature bytes itself.
+"""
+
 import ctypes
+import functools
 import hashlib
-import json
 import logging
-import os
-import subprocess
+import threading
 import unicodedata
 from collections.abc import Callable
 from ctypes import wintypes
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 from urllib.parse import quote
 
-from asn1crypto import cms, core, x509
+from asn1crypto import core, x509
 
 _MAX_SIGNATURE_BYTES = 256 * 1024
+_MAX_VERSION_INFO_BYTES = 1024 * 1024
+_MAX_ATTRIBUTES = 64
+_MAX_ATTRIBUTE_VALUES = 16
+_MAX_TRANSLATIONS = 32
 _VERIFY_TIMEOUT_SECONDS = 15
 _MAX_PROGRAM_NAME_LENGTH = 256
-_WINDOWS_DIRECTORY_BUFFER_SIZE = 32768
-_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 _OPUS_INFO_OID = "1.3.6.1.4.1.311.2.1.12"
 _NESTED_SIGNATURE_OID = "1.3.6.1.4.1.311.2.4.1"
-_PATH_VARIABLE = "AGENT_SCAN_VERIFY_BINARY"
 logger = logging.getLogger(__name__)
 
-# The executable is opened read-only without write/delete sharing. Keep that handle
-# open while Windows verifies it and we read its embedded signature. The path is
-# data passed through the environment, never interpolated into PowerShell source.
-_VERIFY_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$PSModuleAutoLoadingPreference = 'None'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$stream = $null
-try {
-    $path = $env:AGENT_SCAN_VERIFY_BINARY
-    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    $reader = [IO.BinaryReader]::new($stream)
-    if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) { exit 1 }
-    $stream.Position = 60
-    $pe = $reader.ReadUInt32()
-    if ($pe -gt $stream.Length - 24) { exit 1 }
-    $stream.Position = $pe
-    if ($reader.ReadUInt32() -ne 0x4550) { exit 1 }
-    $stream.Position = $pe + 20
-    $optionalSize = $reader.ReadUInt16()
-    $stream.Position = $pe + 24
-    $magic = $reader.ReadUInt16()
-    if ($magic -eq 0x20b) { $directoryOffset = 112 }
-    elseif ($magic -eq 0x10b) { $directoryOffset = 96 }
-    else { exit 1 }
-    if ($optionalSize -lt $directoryOffset + 40) { exit 1 }
-    if ($pe + 24 + $optionalSize -gt $stream.Length) { exit 1 }
-    $stream.Position = $pe + 24 + $directoryOffset - 4
-    if ($reader.ReadUInt32() -lt 5) { exit 1 }
-    $stream.Position = $pe + 24 + $directoryOffset + 32
-    $offset = $reader.ReadUInt32()
-    $size = $reader.ReadUInt32()
-    if ($size -eq 0 -and $offset -eq 0) { exit 10 }
-    if ($size -lt 8 -or $size -gt 262144 -or $offset -lt $pe + 24 + $optionalSize) { exit 1 }
-    if ([long]$offset + $size -gt $stream.Length) { exit 1 }
-    $stream.Position = $offset
-    $length = $reader.ReadUInt32()
-    # Only one embedded WIN_CERTIFICATE: don't attribute metadata from a different signature.
-    if ($length -lt 8 -or $length -gt $size -or (($length + 7) -band (-bnot 7)) -ne $size) { exit 1 }
-    if ($reader.ReadUInt16() -ne 0x200 -or $reader.ReadUInt16() -ne 2) { exit 1 }
-    $signature = $reader.ReadBytes($length - 8)
-    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"
-    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
-    $verified = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $path
-    if ($verified.Status -ne 'Valid') { exit 11 }
-    if ($verified.SignatureType -ne 'Authenticode') { exit 12 }
-    if (-not $verified.SignerCertificate) { exit 1 }
-    [Console]::Out.Write((@{
-        certificate = [Convert]::ToBase64String($verified.SignerCertificate.RawData)
-        signature = [Convert]::ToBase64String($signature)
-        original_filename = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).OriginalFilename
-    } | Microsoft.PowerShell.Utility\ConvertTo-Json -Compress))
-} catch { exit 20 }
-finally { if ($null -ne $stream) { $stream.Dispose() } }
-"""
+# Load system DLLs only from System32, never from the application or current directory.
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+_GENERIC_READ = 0x80000000
+# Read sharing only: nobody can write, rename or delete the file while we hold it.
+_FILE_SHARE_READ = 0x00000001
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_FILE_BEGIN = 0
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+# WINTRUST_DATA values. UI, revocation and provider flags match Get-AuthenticodeSignature.
+_WTD_UI_NONE = 2
+_WTD_REVOKE_NONE = 0
+_WTD_CHOICE_FILE = 1
+_WTD_STATEACTION_VERIFY = 1
+_WTD_STATEACTION_CLOSE = 2
+_TRUST_E_NOSIGNATURE = 0x800B0100
+_TRUST_E_SUBJECT_FORM_UNKNOWN = 0x800B0003
+
+# Read the version resource from the signed file itself, never from a separate .mui file.
+_FILE_VER_GET_NEUTRAL = 0x002
+_NO_VERSION_RESOURCE_ERRORS = frozenset({1812, 1813, 1814, 1815})  # ERROR_RESOURCE_*_NOT_FOUND
+# FileVersionInfo's fallbacks when the translation table is missing or incomplete.
+_FALLBACK_TRANSLATIONS = ((0x0409, 0x04B0), (0x0409, 0x04E4), (0x0409, 0x0000))
 
 
 class _SpcString(core.Choice):
@@ -98,36 +73,394 @@ class _SpcSpOpusInfo(core.Sequence):
     ]
 
 
-def _identifier_from_verified_signature(certificate_der: bytes, signature_der: bytes) -> str | None:
-    """Parse only the signer Windows verified; this function does not establish trust."""
-    certificate = x509.Certificate.load(certificate_der, strict=True)
-    content = cms.ContentInfo.load(signature_der)
-    # WIN_CERTIFICATE may include up to seven zero alignment bytes in dwLength.
-    padding = signature_der[len(content.dump()) :]
-    if len(padding) > 7 or any(padding):
+class _GUID(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+# WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}: the Authenticode policy.
+_GENERIC_VERIFY_V2 = (0x00AAC56B, 0xCD44, 0x11D0, (0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE))
+
+
+class _WINTRUST_FILE_INFO(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("cbStruct", wintypes.DWORD),
+        ("pcwszFilePath", wintypes.LPCWSTR),
+        ("hFile", wintypes.HANDLE),
+        ("pgKnownSubject", ctypes.POINTER(_GUID)),
+    ]
+
+
+class _WINTRUST_DATA(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("cbStruct", wintypes.DWORD),
+        ("pPolicyCallbackData", ctypes.c_void_p),
+        ("pSIPClientData", ctypes.c_void_p),
+        ("dwUIChoice", wintypes.DWORD),
+        ("fdwRevocationChecks", wintypes.DWORD),
+        ("dwUnionChoice", wintypes.DWORD),
+        ("pFile", ctypes.POINTER(_WINTRUST_FILE_INFO)),
+        ("dwStateAction", wintypes.DWORD),
+        ("hWVTStateData", wintypes.HANDLE),
+        ("pwszURLReference", wintypes.LPWSTR),
+        ("dwProvFlags", wintypes.DWORD),
+        ("dwUIContext", wintypes.DWORD),
+    ]
+
+
+class _BLOB(ctypes.Structure):
+    _fields_: ClassVar = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+class _CRYPT_ALGORITHM_IDENTIFIER(ctypes.Structure):
+    _fields_: ClassVar = [("pszObjId", ctypes.c_char_p), ("Parameters", _BLOB)]
+
+
+class _CRYPT_ATTRIBUTE(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("pszObjId", ctypes.c_char_p),
+        ("cValue", wintypes.DWORD),
+        ("rgValue", ctypes.POINTER(_BLOB)),
+    ]
+
+
+class _CRYPT_ATTRIBUTES(ctypes.Structure):
+    _fields_: ClassVar = [("cAttr", wintypes.DWORD), ("rgAttr", ctypes.POINTER(_CRYPT_ATTRIBUTE))]
+
+
+class _CMSG_SIGNER_INFO(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("dwVersion", wintypes.DWORD),
+        ("Issuer", _BLOB),
+        ("SerialNumber", _BLOB),
+        ("HashAlgorithm", _CRYPT_ALGORITHM_IDENTIFIER),
+        ("HashEncryptionAlgorithm", _CRYPT_ALGORITHM_IDENTIFIER),
+        ("EncryptedHash", _BLOB),
+        ("AuthAttrs", _CRYPT_ATTRIBUTES),
+        ("UnauthAttrs", _CRYPT_ATTRIBUTES),
+    ]
+
+
+class _CERT_CONTEXT(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("dwCertEncodingType", wintypes.DWORD),
+        ("pbCertEncoded", ctypes.POINTER(ctypes.c_ubyte)),
+        ("cbCertEncoded", wintypes.DWORD),
+        ("pCertInfo", ctypes.c_void_p),
+        ("hCertStore", ctypes.c_void_p),
+    ]
+
+
+class _CRYPT_PROVIDER_CERT(ctypes.Structure):
+    # Leading fields only: instances are read through pointers Windows returns, never allocated here.
+    _fields_: ClassVar = [("cbStruct", wintypes.DWORD), ("pCert", ctypes.POINTER(_CERT_CONTEXT))]
+
+
+class _CRYPT_PROVIDER_SGNR(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("cbStruct", wintypes.DWORD),
+        ("sftVerifyAsOf", wintypes.FILETIME),
+        ("csCertChain", wintypes.DWORD),
+        ("pasCertChain", ctypes.POINTER(_CRYPT_PROVIDER_CERT)),
+        ("dwSignerType", wintypes.DWORD),
+        ("psSigner", ctypes.POINTER(_CMSG_SIGNER_INFO)),
+        ("dwError", wintypes.DWORD),
+        ("csCounterSigners", wintypes.DWORD),
+        ("pasCounterSigners", ctypes.c_void_p),
+        ("pChainContext", ctypes.c_void_p),
+    ]
+
+
+class _Rejected(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class _VerifiedSigner:
+    """What Windows verified: the signer certificate and that signer's attributes."""
+
+    certificate: bytes
+    signed_attributes: tuple[tuple[str, tuple[bytes, ...]], ...]
+    unsigned_attribute_oids: tuple[str, ...]
+    original_filenames: tuple[str, ...] = ()
+
+
+@functools.cache
+def _native() -> SimpleNamespace:
+    win_dll = getattr(ctypes, "WinDLL", None)
+    get_last_error = getattr(ctypes, "get_last_error", None)
+    if win_dll is None or get_last_error is None:
+        raise OSError("Windows APIs are unavailable")
+
+    def load(name: str):
+        return win_dll(name, use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+
+    def bind(library, name, restype, *argtypes):
+        function = getattr(library, name)
+        function.restype = restype
+        function.argtypes = argtypes
+        return function
+
+    kernel32, wintrust, version = load("kernel32.dll"), load("wintrust.dll"), load("version.dll")
+    dword_p = ctypes.POINTER(wintypes.DWORD)
+    sgnr_p = ctypes.POINTER(_CRYPT_PROVIDER_SGNR)
+    return SimpleNamespace(
+        get_last_error=get_last_error,
+        CreateFileW=bind(
+            kernel32,
+            "CreateFileW",
+            wintypes.HANDLE,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ),
+        ReadFile=bind(
+            kernel32,
+            "ReadFile",
+            wintypes.BOOL,
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            dword_p,
+            wintypes.LPVOID,
+        ),
+        SetFilePointerEx=bind(
+            kernel32,
+            "SetFilePointerEx",
+            wintypes.BOOL,
+            wintypes.HANDLE,
+            ctypes.c_longlong,
+            ctypes.POINTER(ctypes.c_longlong),
+            wintypes.DWORD,
+        ),
+        CloseHandle=bind(kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE),
+        WinVerifyTrust=bind(
+            wintrust,
+            "WinVerifyTrust",
+            wintypes.LONG,
+            wintypes.HWND,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(_WINTRUST_DATA),
+        ),
+        WTHelperProvDataFromStateData=bind(wintrust, "WTHelperProvDataFromStateData", ctypes.c_void_p, wintypes.HANDLE),
+        WTHelperGetProvSignerFromChain=bind(
+            wintrust,
+            "WTHelperGetProvSignerFromChain",
+            sgnr_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ),
+        WTHelperGetProvCertFromChain=bind(
+            wintrust, "WTHelperGetProvCertFromChain", ctypes.POINTER(_CRYPT_PROVIDER_CERT), sgnr_p, wintypes.DWORD
+        ),
+        GetFileVersionInfoSizeExW=bind(
+            version, "GetFileVersionInfoSizeExW", wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR, dword_p
+        ),
+        GetFileVersionInfoExW=bind(
+            version,
+            "GetFileVersionInfoExW",
+            wintypes.BOOL,
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+        ),
+        VerQueryValueW=bind(
+            version,
+            "VerQueryValueW",
+            wintypes.BOOL,
+            wintypes.LPCVOID,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(wintypes.LPVOID),
+            ctypes.POINTER(wintypes.UINT),
+        ),
+    )
+
+
+def _copy(pointer, size: int, limit: int = _MAX_SIGNATURE_BYTES) -> bytes:
+    if size > limit:
+        raise _Rejected("signature_too_large")
+    if size and not pointer:
+        raise _Rejected("signer_unavailable")
+    return ctypes.string_at(pointer, size) if size else b""
+
+
+def _attributes(attributes: _CRYPT_ATTRIBUTES, *, values: bool = True) -> tuple[tuple[str, tuple[bytes, ...]], ...]:
+    if attributes.cAttr > _MAX_ATTRIBUTES:
+        raise _Rejected("signature_too_large")
+    if attributes.cAttr and not attributes.rgAttr:
+        raise _Rejected("signer_unavailable")
+    result = []
+    for index in range(attributes.cAttr):
+        attribute = attributes.rgAttr[index]
+        if not attribute.pszObjId or attribute.cValue > _MAX_ATTRIBUTE_VALUES:
+            raise _Rejected("signer_unavailable")
+        if attribute.cValue and not attribute.rgValue:
+            raise _Rejected("signer_unavailable")
+        copied = tuple(
+            _copy(attribute.rgValue[position].pbData, attribute.rgValue[position].cbData)
+            for position in range(attribute.cValue if values else 0)
+        )
+        result.append((attribute.pszObjId.decode("ascii"), copied))
+    return tuple(result)
+
+
+def _read_verified_signer(native: SimpleNamespace, state) -> _VerifiedSigner:
+    """Read the primary signer and its certificate from WinVerifyTrust's own state."""
+    provider = native.WTHelperProvDataFromStateData(state)
+    if not provider:
+        raise _Rejected("signer_unavailable")
+    signer = native.WTHelperGetProvSignerFromChain(provider, 0, False, 0)
+    if not signer:
+        raise _Rejected("signer_unavailable")
+    if native.WTHelperGetProvSignerFromChain(provider, 1, False, 0):
+        raise _Rejected("multiple_signers")
+    certificate = native.WTHelperGetProvCertFromChain(signer, 0)
+    if not certificate or not certificate.contents.pCert or not signer.contents.psSigner:
+        raise _Rejected("signer_unavailable")
+    context = certificate.contents.pCert.contents
+    info = signer.contents.psSigner.contents
+    return _VerifiedSigner(
+        certificate=_copy(context.pbCertEncoded, context.cbCertEncoded),
+        signed_attributes=_attributes(info.AuthAttrs),
+        # Only the types: the timestamp and any nested signature stay inside Windows.
+        unsigned_attribute_oids=tuple(oid for oid, _ in _attributes(info.UnauthAttrs, values=False)),
+    )
+
+
+def _query_version(native: SimpleNamespace, block, sub_block: str) -> tuple[int, int] | None:
+    pointer, length = wintypes.LPVOID(), wintypes.UINT()
+    if not native.VerQueryValueW(block, sub_block, ctypes.byref(pointer), ctypes.byref(length)):
         return None
-    if content["content_type"].native != "signed_data":
+    if not pointer.value or not length.value:
         return None
-    signed_data = content["content"]
-    signers = signed_data["signer_infos"]
-    if len(signers) != 1:
+    return pointer.value, length.value
+
+
+def _original_filenames(native: SimpleNamespace, path: str) -> tuple[str, ...]:
+    """Every OriginalFilename in the file's own version resource, in any language."""
+    ignored = wintypes.DWORD()
+    size = native.GetFileVersionInfoSizeExW(_FILE_VER_GET_NEUTRAL, path, ctypes.byref(ignored))
+    if not size:
+        if native.get_last_error() in _NO_VERSION_RESOURCE_ERRORS:
+            return ()
+        # An unreadable resource must not hide a renamed interpreter.
+        raise _Rejected("version_info_unreadable")
+    if size > _MAX_VERSION_INFO_BYTES:
+        raise _Rejected("version_info_too_large")
+    block = ctypes.create_string_buffer(size)
+    if not native.GetFileVersionInfoExW(_FILE_VER_GET_NEUTRAL, path, 0, size, block):
+        raise _Rejected("version_info_unreadable")
+    translations = []
+    if table := _query_version(native, block, "\\VarFileInfo\\Translation"):
+        pointer, length = table
+        words = ctypes.cast(pointer, ctypes.POINTER(wintypes.WORD))
+        count = min(length // 4, _MAX_TRANSLATIONS)
+        translations = [(words[2 * index], words[2 * index + 1]) for index in range(count)]
+    names = []
+    for language, code_page in dict.fromkeys([*translations, *_FALLBACK_TRANSLATIONS]):
+        value = _query_version(native, block, f"\\StringFileInfo\\{language:04x}{code_page:04x}\\OriginalFilename")
+        if value is None:
+            continue
+        pointer, length = value
+        if length > size:
+            raise _Rejected("version_info_unreadable")
+        if name := ctypes.wstring_at(pointer, length).split("\0", 1)[0]:
+            names.append(name)
+    return tuple(dict.fromkeys(names))
+
+
+def _require_pe(native: SimpleNamespace, handle) -> None:
+    header, read = (ctypes.c_ubyte * 2)(), wintypes.DWORD()
+    if not native.ReadFile(handle, header, 2, ctypes.byref(read), None) or read.value != 2 or bytes(header) != b"MZ":
+        raise _Rejected("not_pe")
+    if not native.SetFilePointerEx(handle, 0, None, _FILE_BEGIN):
+        raise _Rejected("file_unreadable")
+
+
+def _verify_with_windows(binary_path: str) -> _VerifiedSigner:
+    """Verify the open, locked file with WinVerifyTrust and read the signer it verified."""
+    native = _native()
+    handle = native.CreateFileW(
+        binary_path, _GENERIC_READ, _FILE_SHARE_READ, None, _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None
+    )
+    if handle in (None, _INVALID_HANDLE_VALUE):
+        raise _Rejected("file_unreadable")
+    try:
+        # Signed scripts and catalogs are not PE images; their signer says nothing about this program.
+        _require_pe(native, handle)
+        file_info = _WINTRUST_FILE_INFO(ctypes.sizeof(_WINTRUST_FILE_INFO), binary_path, handle, None)
+        data = _WINTRUST_DATA(
+            cbStruct=ctypes.sizeof(_WINTRUST_DATA),
+            dwUIChoice=_WTD_UI_NONE,
+            fdwRevocationChecks=_WTD_REVOKE_NONE,
+            dwUnionChoice=_WTD_CHOICE_FILE,
+            pFile=ctypes.pointer(file_info),
+            dwStateAction=_WTD_STATEACTION_VERIFY,
+        )
+        action = _GUID(*_GENERIC_VERIFY_V2[:3], (ctypes.c_ubyte * 8)(*_GENERIC_VERIFY_V2[3]))
+        status = native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data)) & 0xFFFFFFFF
+        try:
+            if status == _TRUST_E_NOSIGNATURE:
+                raise _Rejected("no_embedded_signature")
+            if status == _TRUST_E_SUBJECT_FORM_UNKNOWN:
+                raise _Rejected("unsupported_file_type")
+            if status:
+                raise _Rejected(f"signature_not_valid (0x{status:08x})")
+            signer = _read_verified_signer(native, data.hWVTStateData)
+            # Version info is covered by the verified hash, and the file cannot change while locked.
+            return replace(signer, original_filenames=_original_filenames(native, binary_path))
+        finally:
+            data.dwStateAction = _WTD_STATEACTION_CLOSE
+            native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data))
+    finally:
+        native.CloseHandle(handle)
+
+
+def _run_bounded(function: Callable[[str], _VerifiedSigner], binary_path: str) -> _VerifiedSigner:
+    """Revocation and chain building can wait on the network; don't let discovery hang."""
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["signer"] = function(binary_path)
+        except BaseException as error:
+            outcome["error"] = error
+
+    worker = threading.Thread(target=run, name="agent-scan-authenticode", daemon=True)
+    worker.start()
+    worker.join(_VERIFY_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        # The worker keeps its own handle and closes it when Windows returns.
+        raise _Rejected("verifier_timeout")
+    if "error" in outcome:
+        raise outcome["error"]  # type: ignore[misc]
+    return outcome["signer"]  # type: ignore[return-value]
+
+
+def _identifier_from_verified_signer(signer: _VerifiedSigner) -> str | None:
+    """Build the identity from the signer Windows verified; this function does not establish trust."""
+    certificate = x509.Certificate.load(signer.certificate, strict=True)
+    # Keep dual-signed files unidentified until we decide which signature should name them.
+    if _NESTED_SIGNATURE_OID in signer.unsigned_attribute_oids:
         return None
-    signer = signers[0]
-    sid = signer["sid"]
-    if sid.name != "issuer_and_serial_number":
+    descriptions = [values for oid, values in signer.signed_attributes if oid == _OPUS_INFO_OID]
+    if len(descriptions) != 1 or len(descriptions[0]) != 1:
         return None
-    if sid.chosen["serial_number"].native != certificate.serial_number:
-        return None
-    if sid.chosen["issuer"].dump() != certificate.issuer.dump():
-        return None
-    # Windows may select a nested signature. Until we can bind that exact signer,
-    # leave these files unidentified instead of trusting the outer description.
-    if any(attr["type"].dotted == _NESTED_SIGNATURE_OID for attr in signer["unsigned_attrs"]):
-        return None
-    descriptions = [attr for attr in signer["signed_attrs"] if attr["type"].dotted == _OPUS_INFO_OID]
-    if len(descriptions) != 1 or len(descriptions[0]["values"]) != 1:
-        return None
-    opus = _SpcSpOpusInfo.load(descriptions[0]["values"][0].dump(), strict=True)
+    opus = _SpcSpOpusInfo.load(descriptions[0][0], strict=True)
     name = opus["program_name"].native
     if not isinstance(name, str) or len(name) > _MAX_PROGRAM_NAME_LENGTH:
         return None
@@ -145,40 +478,10 @@ def _reject(reason: str) -> None:
     logger.debug("Windows binary identification rejected: %s", reason)
 
 
-def _system_directories() -> tuple[Path, Path] | None:
-    """Ask Windows for trusted paths; never derive verifier paths from the environment."""
-    try:
-        win_dll = getattr(ctypes, "WinDLL", None)
-        if win_dll is None:
-            return None
-        kernel32 = win_dll("kernel32.dll", winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
-        paths = []
-        for name in ("GetSystemDirectoryW", "GetSystemWindowsDirectoryW"):
-            get_directory = getattr(kernel32, name)
-            get_directory.argtypes = [wintypes.LPWSTR, wintypes.UINT]
-            get_directory.restype = wintypes.UINT
-            buffer = ctypes.create_unicode_buffer(_WINDOWS_DIRECTORY_BUFFER_SIZE)
-            length = get_directory(buffer, len(buffer))
-            if not 0 < length < len(buffer):
-                return None
-            path = Path(buffer.value)
-            if not path.is_absolute():
-                return None
-            paths.append(path)
-        return paths[0], paths[1]
-    except (AttributeError, OSError):
-        return None
-
-
 def identify_windows_binary(binary_path: str, *, is_code_launcher: Callable[[str], bool]) -> str | None:
     """Return a catalog key only after Windows accepts the embedded signature."""
-    directories = _system_directories()
-    if directories is None:
-        _reject("system_directory_unavailable")
-        return None
-    system_directory, windows_directory = directories
-    # Reject scripts, shims, directories and missing files before starting PowerShell.
-    # This is only an optimization; PowerShell checks the opened file again.
+    # Reject scripts, shims, directories and missing files before calling Windows.
+    # This is only an optimization; the verifier checks the locked file again.
     try:
         target = Path(binary_path)
         if not target.is_file():
@@ -191,62 +494,15 @@ def identify_windows_binary(binary_path: str, *, is_code_launcher: Callable[[str
     except OSError:
         _reject("file_unreadable")
         return None
-    powershell_home = system_directory / "WindowsPowerShell" / "v1.0"
-    # No PATH fallback: an untrusted powershell.exe must not supply the verdict.
-    powershell = powershell_home / "powershell.exe"
-    if not powershell.is_file():
-        _reject("verifier_missing")
-        return None
-    env = {key: value for key, value in os.environ.items() if key.lower() in {"temp", "tmp"}}
-    env["SYSTEMROOT"] = str(windows_directory)
-    env["WINDIR"] = str(windows_directory)
-    env["PSModulePath"] = str(powershell_home / "Modules")
-    env[_PATH_VARIABLE] = binary_path
     try:
-        result = subprocess.run(
-            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _VERIFY_SCRIPT],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            capture_output=True,
-            timeout=_VERIFY_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        _reject("verifier_timeout")
+        signer = _run_bounded(_verify_with_windows, binary_path)
+    except _Rejected as rejection:
+        _reject(rejection.reason)
         return None
-    except OSError:
-        _reject("verifier_unavailable")
-        return None
-    if result.returncode != 0:
-        _reject(
-            {
-                1: "invalid_pe_or_signature",
-                10: "no_embedded_signature",
-                11: "signature_not_valid",
-                12: "catalog_signature",
-                20: "verifier_error",
-            }.get(result.returncode, "verifier_failed")
-        )
-        return None
-    if len(result.stdout) > 2 * _MAX_SIGNATURE_BYTES:
-        _reject("output_too_large")
-        return None
-    data = json.loads(result.stdout)
-    original_filename = data.get("original_filename")
-    if original_filename is not None and not isinstance(original_filename, str):
-        _reject("invalid_original_filename")
-        return None
-    if original_filename and is_code_launcher(original_filename):
+    if any(is_code_launcher(name) for name in signer.original_filenames):
         _reject("code_launcher")
         return None
-    certificate = base64.b64decode(data["certificate"], validate=True)
-    signature = base64.b64decode(data["signature"], validate=True)
-    if len(certificate) > _MAX_SIGNATURE_BYTES or len(signature) > _MAX_SIGNATURE_BYTES:
-        _reject("signature_too_large")
-        return None
-    identifier = _identifier_from_verified_signature(certificate, signature)
+    identifier = _identifier_from_verified_signer(signer)
     if identifier is None:
         _reject("ambiguous_signature_metadata")
-        return None
     return identifier
