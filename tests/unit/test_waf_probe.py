@@ -22,7 +22,7 @@ def _skill(name: str, *contents: str) -> SkillRequest:
 
 
 @pytest.mark.asyncio
-async def test_probe_names_blocked_skill_and_file(monkeypatch, capsys):
+async def test_probe_names_blocked_skill(monkeypatch, capsys):
     monkeypatch.setenv("AGENT_SCAN_WAF_PROBE_GAP", "0")
     app = web.Application()
     app.router.add_post("/hidden/agent-scan/async/analysis", _fake_edge)
@@ -42,7 +42,7 @@ async def test_probe_names_blocked_skill_and_file(monkeypatch, capsys):
     err = capsys.readouterr().err
     summary = err.split("WAF probe summary", 1)[1]
     assert "skill 'bad'" in summary
-    assert "file: f1.md" in summary
+    assert "f1.md" not in err
     assert "skill 'good'" not in summary
     assert "18.abc" in err
 

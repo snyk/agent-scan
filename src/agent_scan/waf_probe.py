@@ -1,4 +1,4 @@
-"""Find which MCP servers, skills or skill files trip the edge WAF.
+"""Find which MCP servers or skills trip the edge WAF.
 
 Each piece is sent alone to the async analysis URL with a dummy push key.
 The WAF checks the body before the backend sees it, so a blocked piece gets
@@ -16,7 +16,7 @@ import aiohttp
 import rich
 from rich.markup import escape
 
-from agent_scan.models.api.v20260710 import ScanPathRequest, ScanRequest, SkillRequest
+from agent_scan.models.api.v20260710 import ScanPathRequest, ScanRequest
 from agent_scan.verify_api import backend_client_session
 
 DUMMY_PUSH_KEY = "00000000-0000-0000-0000-000000000000"
@@ -83,7 +83,7 @@ async def run_waf_probe(
 ) -> None:
     gap = _gap_seconds()
     blocked_servers: list[str] = []
-    blocked_skills: list[tuple[str, list[str]]] = []
+    blocked_skills: list[str] = []
 
     async with backend_client_session(trace_configs, skip_ssl_verify) as session:
 
@@ -119,17 +119,8 @@ async def run_waf_probe(
                     blocked_servers.append(label)
             for skill in path.skills:
                 label = f"skill '{skill.name}' ({skill.installation_path})"
-                if not (await probe(label, _only(payload, path, skills=[skill]))).blocked:
-                    continue
-                files: list[str] = []
-                if len(skill.files) > 1:
-                    for file in skill.files:
-                        one_file = SkillRequest(
-                            name=skill.name, installation_path=skill.installation_path, files=[file]
-                        )
-                        if (await probe(f"    file {file.path}", _only(payload, path, skills=[one_file]))).blocked:
-                            files.append(file.path)
-                blocked_skills.append((label, files))
+                if (await probe(label, _only(payload, path, skills=[skill]))).blocked:
+                    blocked_skills.append(label)
 
         trustworthy = not (await probe("baseline re-check", empty)).blocked
 
@@ -142,7 +133,5 @@ async def run_waf_probe(
         _say("No single server or skill is blocked on its own; the block may need a combination of them.")
     for label in blocked_servers:
         _say(f"  [red]blocked[/red] {escape(label)}")
-    for label, files in blocked_skills:
+    for label in blocked_skills:
         _say(f"  [red]blocked[/red] {escape(label)}")
-        for file_path in files:
-            _say(f"      file: {escape(file_path)}")
