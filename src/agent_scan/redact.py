@@ -732,17 +732,51 @@ def redact_text(text: str | None) -> str | None:
     return "\n".join(_redact_secrets_in_line(line, entropy_plugins) for line in text.split("\n"))
 
 
+_TEXT_URL_RE = re.compile(r"https?://(?:\[[0-9a-fA-F:%._-]+\]|[^\s\"'<>)\]}\\[])+", re.IGNORECASE)
+_TEXT_HEADER_NAMES = "|".join(re.escape(h) for h in (*sorted(_SENSITIVE_HEADER_NAMES), "proxy-authorization"))
+_QUOTED_AUTH_HEADER_RE = re.compile(rf"(?i)\b((?:{_TEXT_HEADER_NAMES})['\"]?\s*:\s*)(['\"])(?:\\.|(?!\2).)+\2")
+_UNQUOTED_AUTH_HEADER_RE = re.compile(
+    rf"(?i)\b((?:{_TEXT_HEADER_NAMES})\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?)(['\"]?)(?!['\"\s])[^\s\"',;}}\])\\]+\2"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)(['\"]?)(?!['\"\s])[^\s\"',;}\])\\]+\2")
+
+
+def _redact_url_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    url = raw.rstrip(".,;:!?")
+    destination, frag_sep, fragment = url.partition("#")
+    base, query_sep, query = destination.partition("?")
+    if not query_sep:
+        return raw
+    redacted_query = "&".join(
+        f"{part.partition('=')[0]}={REDACTED}" if "=" in part else (REDACTED if part else "")
+        for part in query.split("&")
+    )
+    return f"{base}{query_sep}{redacted_query}{frag_sep}{fragment}{raw[len(url) :]}"
+
+
+def redact_urls_and_headers_in_text(text: str | None) -> str | None:
+    """Redact URL query parameter values, Authorization/Proxy-Authorization headers, and Bearer tokens in text."""
+    if not text:
+        return text
+    result = _TEXT_URL_RE.sub(_redact_url_match, text)
+    result = _QUOTED_AUTH_HEADER_RE.sub(rf"\1\2{REDACTED}\2", result)
+    result = _UNQUOTED_AUTH_HEADER_RE.sub(rf"\1\2{REDACTED}\2", result)
+    return _BEARER_TOKEN_RE.sub(rf"\1\2{REDACTED}\2", result)
+
+
 def redact_error_text(text: str | None) -> str | None:
     """Redact a traceback or captured server output string.
 
-    These fields are diagnostic noise, not user content, so both absolute
-    paths and secret-shaped values are stripped: a traceback can embed a
-    local filesystem layout, and captured protocol traffic / stderr
-    (``server_output``) can echo back a header, token, or other secret a
-    misbehaving server included in its response. Paths are stripped first
-    so the subsequent detect-secrets pass runs over already-shortened text.
+    These fields are diagnostic noise, not user content, so URL query
+    parameters, auth headers, absolute paths, and secret-shaped values are
+    all stripped: a traceback can embed a local filesystem layout or request
+    URL, and captured protocol traffic / stderr (``server_output``) can echo
+    back a header, token, or other secret a misbehaving server included in
+    its response. URLs and headers are redacted before path stripping so
+    scheme prefixes (``http://``) remain intact for URL matching.
     """
-    return redact_text(redact_absolute_paths(text))
+    return redact_text(redact_absolute_paths(redact_urls_and_headers_in_text(text)))
 
 
 def redact_server_config(server: StdioServer | RemoteServer) -> StdioServer | RemoteServer:
@@ -814,16 +848,19 @@ def redact_data(data: dict, redact_patterns: list[re.Pattern[str]]) -> dict:
 
 
 def _redact_scan_error_in_place(error: ScanError | None) -> None:
-    """Redact the traceback and server output of a ``ScanError`` in place.
+    """Redact sensitive values in a ``ScanError`` in place.
 
-    Only these two fields are touched: they are diagnostic noise (a local
-    filesystem layout, captured stderr/protocol traffic), not user content,
-    so they are safe to sanitize with :func:`redact_error_text`. ``message``
-    and ``exception`` are left as-is here, matching the analyze/push API
-    boundary's own error sanitization in ``models/api/v20260710.py``.
+    ``traceback`` and ``server_output`` are diagnostic noise and are scrubbed
+    with :func:`redact_error_text` (URLs/headers, absolute paths, and secrets).
+    ``message`` and ``exception`` are scrubbed for URLs, auth headers, and
+    secrets while keeping local config paths readable for CLI inspection.
     """
     if error is None:
         return
+    if error.message is not None:
+        error.message = redact_text(redact_urls_and_headers_in_text(error.message))
+    if error.exception is not None:
+        error.exception = redact_text(redact_urls_and_headers_in_text(str(error.exception)))
     error.traceback = redact_error_text(error.traceback)
     error.server_output = redact_error_text(error.server_output)
 
@@ -832,8 +869,7 @@ def redact_inspected_server(inspected: InspectedServer) -> InspectedServer:
     """Redact sensitive values from one ``InspectedServer`` in place.
 
     Redacts the server config (env/args/headers/URL query params, via
-    :func:`redact_server_config`) and the server-level error's traceback and
-    server output.
+    :func:`redact_server_config`) and the server-level error.
     """
     redact_server_config(inspected.server)
     _redact_scan_error_in_place(inspected.error)
@@ -853,4 +889,6 @@ def redact_inspected_path(path: InspectedPath) -> InspectedPath:
     _redact_scan_error_in_place(path.error)
     for server in path.servers:
         redact_inspected_server(server)
+    for skill in path.skills:
+        _redact_scan_error_in_place(skill.error)
     return path

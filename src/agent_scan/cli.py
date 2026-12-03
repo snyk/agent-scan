@@ -50,6 +50,7 @@ from agent_scan.pipelines import (
     inspect_pipeline,
 )
 from agent_scan.printer import print_inspected_machine, print_scan_response
+from agent_scan.redact import redact_text, redact_urls_and_headers_in_text
 from agent_scan.utils import ensure_unicode_console, get_hostname, get_push_key, parse_headers, suppress_stdout
 from agent_scan.verify_api import AgentScanConfig, discovery_base_url, fetch_agent_scan_config
 from agent_scan.version import version_info
@@ -68,6 +69,46 @@ class MissingIdentifierError(Exception):
     pass
 
 
+class _RedactingLogFilter(logging.Filter):
+    """Sanitize formatted log messages and tracebacks before any handler emits them."""
+
+    _formatter = logging.Formatter()
+
+    @staticmethod
+    def _redact(text: str) -> str:
+        return redact_text(redact_urls_and_headers_in_text(text)) or ""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        record.msg = self._redact(message)
+        record.args = None
+
+        exc_info = record.exc_info
+        if exc_info:
+            if isinstance(exc_info, BaseException):
+                exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+            if isinstance(exc_info, tuple) and exc_info != (None, None, None):
+                try:
+                    exc_text = self._formatter.formatException(exc_info)
+                except Exception:
+                    try:
+                        exc_text = repr(exc_info)
+                    except Exception:
+                        exc_text = "<unprintable exception>"
+                record.exc_text = self._redact(exc_text)
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = self._redact(record.exc_text)
+
+        if record.stack_info:
+            record.stack_info = self._redact(str(record.stack_info))
+
+        return True
+
+
 def setup_logging(verbose=False, log_to_stderr=False):
     """Configure logging based on the verbose flag."""
     if verbose:
@@ -83,23 +124,29 @@ def setup_logging(verbose=False, log_to_stderr=False):
         if log_to_stderr:
             # stderr logging
             stderr_console = rich.console.Console(stderr=True)
+            handler = RichHandler(markup=False, rich_tracebacks=False, console=stderr_console)
+            handler.addFilter(_RedactingLogFilter())
             logging.basicConfig(
                 format="%(message)s",
                 datefmt="[%X]",
                 force=True,
                 level=logging.DEBUG,
-                handlers=[RichHandler(markup=False, rich_tracebacks=True, console=stderr_console)],
+                handlers=[handler],
             )
             root_logger.debug("Verbose mode enabled, logging initialized to stderr")
         else:  # stdout logging
+            handler = RichHandler(markup=False, rich_tracebacks=False)
+            handler.addFilter(_RedactingLogFilter())
             logging.basicConfig(
                 format="%(message)s",
                 datefmt="[%X]",
                 force=True,
                 level=logging.DEBUG,
-                handlers=[RichHandler(markup=False, rich_tracebacks=True)],
+                handlers=[handler],
             )
             root_logger.debug("Logging initialized to stdout")
+        for logger_name in ("httpx", "httpcore", "mcp"):
+            logging.getLogger(logger_name).setLevel(logging.WARNING)
         root_logger.debug("Logging initialized")
 
 
