@@ -4,9 +4,10 @@ Agent Scan can identify a directly launched Windows PE executable from its
 Authenticode signature without executing the server. It verifies the signature
 with [`WinVerifyTrust`](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/nf-wintrust-winverifytrust),
 the API behind `Get-AuthenticodeSignature`, then reads the publisher and the signed
-program description (`SpcSpOpusInfo`) from the signer Windows verified. Agent Scan
-does not parse the PE file or the signature bytes itself. The executable's filename
-is not proof of identity.
+program description (`SpcSpOpusInfo`) from the signer Windows verified. Windows
+locates the certificate table; Agent Scan does not walk PE headers. It decodes only
+the signer certificate, the signed description and the outer length of the single
+signature entry. The executable's filename is not proof of identity.
 
 This covers Snyk CLI releases whose top-level PE file has no version resource:
 their signed description is `Snyk CLI`. Reading `FileVersionInfo.ProductName`
@@ -62,21 +63,34 @@ on a particular machine still depends on Windows successfully validating it.
   signer certificate and its signed attributes from the verification state with
   `WTHelperProvDataFromStateData`, `WTHelperGetProvSignerFromChain` and
   `WTHelperGetProvCertFromChain`, so the metadata always belongs to the signature
-  Windows accepted. Always release that state with `WTD_STATEACTION_CLOSE`.
-- Require exactly one signer and exactly one signed description. Files whose
-  verified signer carries a nested signature remain unidentified until we decide
-  which signature should name them. Bound signer data to 256 KiB, 64 attributes
-  and the version resource to 1 MiB.
-- Run verification on a worker thread bounded to 15 seconds, because chain
-  building and revocation can wait on the network. Trust failures, malformed
-  metadata, unavailable APIs and timeouts leave the binary unidentified without
-  aborting discovery.
+  Windows accepted. Release that state with `WTD_STATEACTION_CLOSE` on every
+  path, including an exception from the verification call itself.
+- Require exactly one signer, counted from the provider data's `csSigners`, and
+  exactly one signed description. Files whose verified signer carries a nested
+  signature remain unidentified until we decide which signature should name them.
+  Copy at most 256 KiB of signer data in total (certificate plus attribute values)
+  and at most 64 attributes; bound the version resource to 1 MiB.
+- Require exactly one `WIN_CERTIFICATE` entry, of type PKCS#7, read through the
+  locked handle with `ImageEnumerateCertificates` and `ImageGetCertificateData`.
+  At most seven zero bytes may follow the signature inside it. Windows enforces
+  this (CVE-2013-3900) only when `EnableCertPaddingCheck` is set on the machine;
+  Agent Scan enforces it everywhere.
+- Wait at most 15 seconds for verification, because chain building and revocation
+  can wait on the network. Windows calls cannot be cancelled: after a timeout the
+  worker thread keeps running, and keeps the file locked, until Windows returns,
+  then releases its state and handle. At most four such workers can be pending;
+  further verifications are rejected with `verifier_busy` until one finishes.
+  Trust failures, malformed metadata, unavailable APIs and timeouts leave the
+  binary unidentified without aborting discovery.
 - Exclude known code launchers such as Node, Python and PowerShell, including
   Windows executable suffixes. Also check the verified original filename when
-  present, so renaming `node.exe` does not identify the script it launches. The
-  version resource is read from the locked file itself (`FILE_VER_GET_NEUTRAL`),
-  in every listed language plus the usual US-English fallbacks; any launcher name
-  rejects the file. A missing resource is allowed, an unreadable one is not.
+  present, so renaming `node.exe` does not identify the script it launches. Every
+  listed language is checked, plus the usual US-English fallbacks; any launcher
+  name rejects the file, and more than 32 languages rejects it rather than skipping
+  some. Version strings of MUI-enabled files can come from a separate `.mui` file
+  that the signature does not cover, so files with MUI resource configuration
+  (`RT_MUI`) are not identified at all. A missing version resource is allowed; an
+  unreadable one is not.
   Windows also excludes `py`, `pyw`, `pythonw` and `wsl`, including renamed copies
   whose verified original filename names one of these hosts. These additional
   exclusions do not change macOS behavior.
@@ -115,8 +129,9 @@ on a particular machine still depends on Windows successfully validating it.
 point with synthetic ASN.1 data and a mocked native verifier. An in-memory
 stand-in for the Windows DLLs exercises how the ctypes structures are filled and
 read: the `WinVerifyTrust` options, the locked handle, state release on every
-path, signer counts, nested signatures, version-resource languages and limits.
-Only the native Windows tests prove the structures match Windows. It also exercises
+path, signer counts, nested signatures, certificate-entry padding, the shared size
+budget, MUI detection, version-resource languages and limits, and the cap on pending
+workers. Only the native Windows tests prove the structures match Windows. It also exercises
 configuration discovery and serialization. Pipeline tests cover one verification
 per path per run, separate paths, failure/recovery across runs, and cleanup after
 a discovery exception. Mocked tests cover environment exclusions and Unicode
@@ -135,7 +150,9 @@ a renamed Node, a catalog-only Notepad when present, and verification with an op
 parent stdin pipe. Native regressions plant fake `wintrust.dll` and `version.dll`
 in a child process's current directory and `PATH`, where identification must still
 succeed, and poison `SYSTEMROOT` and `WINDIR`, where it must fail closed without an
-exception and recover once they are restored. Tests copy the
+exception and recover once they are restored. Others append non-zero bytes after
+the release's signature, which must be rejected, and check that a copied, MUI-enabled
+`cmd.exe` is detected while the Snyk CLI is not. Tests copy the
 cached release before changing it. They run in the existing
 Windows CI job and skip on other platforms. Assertions on the native verified
 path include DEBUG rejection reasons and verification duration, including logs

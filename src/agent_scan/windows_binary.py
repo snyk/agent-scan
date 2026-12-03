@@ -2,8 +2,9 @@
 
 Windows verifies the embedded Authenticode signature with ``WinVerifyTrust``, the API
 behind ``Get-AuthenticodeSignature`` and ``signtool verify``. The publisher certificate
-and signed attributes are then read from the signer that Windows verified, so this
-module never parses the PE file or the signature bytes itself.
+and signed attributes are then read from the signer that Windows verified. Windows
+locates the certificate table; this module only decodes the signer certificate, the
+signed program description and the outer length of the one signature entry.
 """
 
 import ctypes
@@ -20,7 +21,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 from urllib.parse import quote
 
-from asn1crypto import core, x509
+from asn1crypto import core, parser, x509
 
 _MAX_SIGNATURE_BYTES = 256 * 1024
 _MAX_VERSION_INFO_BYTES = 1024 * 1024
@@ -28,6 +29,8 @@ _MAX_ATTRIBUTES = 64
 _MAX_ATTRIBUTE_VALUES = 16
 _MAX_TRANSLATIONS = 32
 _VERIFY_TIMEOUT_SECONDS = 15
+# Workers that outlive their timeout keep running inside Windows; cap how many can pile up.
+_MAX_PENDING_VERIFICATIONS = 4
 _MAX_PROGRAM_NAME_LENGTH = 256
 _OPUS_INFO_OID = "1.3.6.1.4.1.311.2.1.12"
 _NESTED_SIGNATURE_OID = "1.3.6.1.4.1.311.2.4.1"
@@ -52,8 +55,17 @@ _WTD_STATEACTION_CLOSE = 2
 _TRUST_E_NOSIGNATURE = 0x800B0100
 _TRUST_E_SUBJECT_FORM_UNKNOWN = 0x800B0003
 
-# Read the version resource from the signed file itself, never from a separate .mui file.
+# WIN_CERTIFICATE: one PKCS#7 entry, and at most alignment padding after the signature.
+_CERT_SECTION_TYPE_ANY = 0x00FF
+_WIN_CERT_REVISION_2_0 = 0x0200
+_WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002
+_MAX_CERTIFICATE_PADDING = 7
+
+# Version strings can come from a separate .mui file, which the signature does not cover.
+# Files with MUI resource configuration are therefore not identified at all.
 _FILE_VER_GET_NEUTRAL = 0x002
+_LOAD_LIBRARY_AS_DATAFILE = 0x00000002
+_RT_MUI = 222
 _NO_VERSION_RESOURCE_ERRORS = frozenset({1812, 1813, 1814, 1815})  # ERROR_RESOURCE_*_NOT_FOUND
 # FileVersionInfo's fallbacks when the translation table is missing or incomplete.
 _FALLBACK_TRANSLATIONS = ((0x0409, 0x04B0), (0x0409, 0x04E4), (0x0409, 0x0000))
@@ -155,6 +167,39 @@ class _CERT_CONTEXT(ctypes.Structure):
     ]
 
 
+class _WIN_CERTIFICATE(ctypes.Structure):
+    # Decoded from bytes Windows returns, so use the on-disk widths on every platform.
+    _fields_: ClassVar = [
+        ("dwLength", ctypes.c_uint32),
+        ("wRevision", ctypes.c_uint16),
+        ("wCertificateType", ctypes.c_uint16),
+    ]
+
+
+class _CRYPT_PROVIDER_DATA(ctypes.Structure):
+    # Leading fields only, up to the signer array: read through Windows' pointer, never allocated here.
+    _fields_: ClassVar = [
+        ("cbStruct", wintypes.DWORD),
+        ("pWintrustData", ctypes.c_void_p),
+        ("fOpenedFile", wintypes.BOOL),
+        ("hWndParent", wintypes.HWND),
+        ("pgActionID", ctypes.c_void_p),
+        ("hProv", ctypes.c_size_t),
+        ("dwError", wintypes.DWORD),
+        ("dwRegSecuritySettings", wintypes.DWORD),
+        ("dwRegPolicySettings", wintypes.DWORD),
+        ("psPfns", ctypes.c_void_p),
+        ("cdwTrustStepErrors", wintypes.DWORD),
+        ("padwTrustStepErrors", ctypes.c_void_p),
+        ("chStores", wintypes.DWORD),
+        ("pahStores", ctypes.c_void_p),
+        ("dwEncoding", wintypes.DWORD),
+        ("hMsg", ctypes.c_void_p),
+        ("csSigners", wintypes.DWORD),
+        ("pasSigners", ctypes.c_void_p),
+    ]
+
+
 class _CRYPT_PROVIDER_CERT(ctypes.Structure):
     # Leading fields only: instances are read through pointers Windows returns, never allocated here.
     _fields_: ClassVar = [("cbStruct", wintypes.DWORD), ("pCert", ctypes.POINTER(_CERT_CONTEXT))]
@@ -208,8 +253,10 @@ def _native() -> SimpleNamespace:
         return function
 
     kernel32, wintrust, version = load("kernel32.dll"), load("wintrust.dll"), load("version.dll")
+    imagehlp = load("imagehlp.dll")
     dword_p = ctypes.POINTER(wintypes.DWORD)
     sgnr_p = ctypes.POINTER(_CRYPT_PROVIDER_SGNR)
+    provider_p = ctypes.POINTER(_CRYPT_PROVIDER_DATA)
     return SimpleNamespace(
         get_last_error=get_last_error,
         CreateFileW=bind(
@@ -244,6 +291,32 @@ def _native() -> SimpleNamespace:
             wintypes.DWORD,
         ),
         CloseHandle=bind(kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE),
+        LoadLibraryExW=bind(
+            kernel32, "LoadLibraryExW", wintypes.HMODULE, wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD
+        ),
+        FindResourceW=bind(
+            kernel32, "FindResourceW", ctypes.c_void_p, wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p
+        ),
+        FreeLibrary=bind(kernel32, "FreeLibrary", wintypes.BOOL, wintypes.HMODULE),
+        ImageEnumerateCertificates=bind(
+            imagehlp,
+            "ImageEnumerateCertificates",
+            wintypes.BOOL,
+            wintypes.HANDLE,
+            wintypes.WORD,
+            dword_p,
+            dword_p,
+            wintypes.DWORD,
+        ),
+        ImageGetCertificateData=bind(
+            imagehlp,
+            "ImageGetCertificateData",
+            wintypes.BOOL,
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            dword_p,
+        ),
         WinVerifyTrust=bind(
             wintrust,
             "WinVerifyTrust",
@@ -252,12 +325,12 @@ def _native() -> SimpleNamespace:
             ctypes.POINTER(_GUID),
             ctypes.POINTER(_WINTRUST_DATA),
         ),
-        WTHelperProvDataFromStateData=bind(wintrust, "WTHelperProvDataFromStateData", ctypes.c_void_p, wintypes.HANDLE),
+        WTHelperProvDataFromStateData=bind(wintrust, "WTHelperProvDataFromStateData", provider_p, wintypes.HANDLE),
         WTHelperGetProvSignerFromChain=bind(
             wintrust,
             "WTHelperGetProvSignerFromChain",
             sgnr_p,
-            ctypes.c_void_p,
+            provider_p,
             wintypes.DWORD,
             wintypes.BOOL,
             wintypes.DWORD,
@@ -290,15 +363,28 @@ def _native() -> SimpleNamespace:
     )
 
 
-def _copy(pointer, size: int, limit: int = _MAX_SIGNATURE_BYTES) -> bytes:
-    if size > limit:
-        raise _Rejected("signature_too_large")
+class _Budget:
+    """One allowance for everything copied out of a signer, not one per value."""
+
+    def __init__(self, limit: int = _MAX_SIGNATURE_BYTES):
+        self.remaining = limit
+
+    def take(self, size: int) -> None:
+        if size > self.remaining:
+            raise _Rejected("signature_too_large")
+        self.remaining -= size
+
+
+def _copy(pointer, size: int, budget: _Budget) -> bytes:
+    budget.take(size)
     if size and not pointer:
         raise _Rejected("signer_unavailable")
     return ctypes.string_at(pointer, size) if size else b""
 
 
-def _attributes(attributes: _CRYPT_ATTRIBUTES, *, values: bool = True) -> tuple[tuple[str, tuple[bytes, ...]], ...]:
+def _attributes(
+    attributes: _CRYPT_ATTRIBUTES, budget: _Budget, *, values: bool = True
+) -> tuple[tuple[str, tuple[bytes, ...]], ...]:
     if attributes.cAttr > _MAX_ATTRIBUTES:
         raise _Rejected("signature_too_large")
     if attributes.cAttr and not attributes.rgAttr:
@@ -311,7 +397,7 @@ def _attributes(attributes: _CRYPT_ATTRIBUTES, *, values: bool = True) -> tuple[
         if attribute.cValue and not attribute.rgValue:
             raise _Rejected("signer_unavailable")
         copied = tuple(
-            _copy(attribute.rgValue[position].pbData, attribute.rgValue[position].cbData)
+            _copy(attribute.rgValue[position].pbData, attribute.rgValue[position].cbData, budget)
             for position in range(attribute.cValue if values else 0)
         )
         result.append((attribute.pszObjId.decode("ascii"), copied))
@@ -321,24 +407,71 @@ def _attributes(attributes: _CRYPT_ATTRIBUTES, *, values: bool = True) -> tuple[
 def _read_verified_signer(native: SimpleNamespace, state) -> _VerifiedSigner:
     """Read the primary signer and its certificate from WinVerifyTrust's own state."""
     provider = native.WTHelperProvDataFromStateData(state)
-    if not provider:
+    if not provider or provider.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_DATA):
         raise _Rejected("signer_unavailable")
+    # Count the signers directly: a NULL from the helper cannot tell absence from failure.
+    if provider.contents.csSigners != 1:
+        raise _Rejected("multiple_signers" if provider.contents.csSigners else "signer_unavailable")
     signer = native.WTHelperGetProvSignerFromChain(provider, 0, False, 0)
     if not signer:
         raise _Rejected("signer_unavailable")
-    if native.WTHelperGetProvSignerFromChain(provider, 1, False, 0):
-        raise _Rejected("multiple_signers")
     certificate = native.WTHelperGetProvCertFromChain(signer, 0)
     if not certificate or not certificate.contents.pCert or not signer.contents.psSigner:
         raise _Rejected("signer_unavailable")
     context = certificate.contents.pCert.contents
     info = signer.contents.psSigner.contents
+    budget = _Budget()
     return _VerifiedSigner(
-        certificate=_copy(context.pbCertEncoded, context.cbCertEncoded),
-        signed_attributes=_attributes(info.AuthAttrs),
+        certificate=_copy(context.pbCertEncoded, context.cbCertEncoded, budget),
+        signed_attributes=_attributes(info.AuthAttrs, budget),
         # Only the types: the timestamp and any nested signature stay inside Windows.
-        unsigned_attribute_oids=tuple(oid for oid, _ in _attributes(info.UnauthAttrs, values=False)),
+        unsigned_attribute_oids=tuple(oid for oid, _ in _attributes(info.UnauthAttrs, budget, values=False)),
     )
+
+
+def _require_single_unpadded_signature(native: SimpleNamespace, handle) -> None:
+    """Windows ignores bytes after the signature unless EnableCertPaddingCheck is set (CVE-2013-3900)."""
+    count = wintypes.DWORD()
+    if not native.ImageEnumerateCertificates(handle, _CERT_SECTION_TYPE_ANY, ctypes.byref(count), None, 0):
+        raise _Rejected("invalid_certificate_table")
+    if count.value != 1:
+        raise _Rejected("multiple_certificate_entries")
+    required = wintypes.DWORD(0)
+    native.ImageGetCertificateData(handle, 0, None, ctypes.byref(required))
+    header_size = ctypes.sizeof(_WIN_CERTIFICATE)
+    if required.value <= header_size:
+        raise _Rejected("invalid_certificate_table")
+    if required.value > header_size + _MAX_SIGNATURE_BYTES:
+        raise _Rejected("signature_too_large")
+    entry = ctypes.create_string_buffer(required.value)
+    if not native.ImageGetCertificateData(handle, 0, entry, ctypes.byref(required)):
+        raise _Rejected("invalid_certificate_table")
+    raw = entry.raw[: required.value]
+    header = _WIN_CERTIFICATE.from_buffer_copy(raw[:header_size])
+    if (
+        header.wRevision != _WIN_CERT_REVISION_2_0
+        or header.wCertificateType != _WIN_CERT_TYPE_PKCS_SIGNED_DATA
+        or not header_size < header.dwLength <= len(raw)
+    ):
+        raise _Rejected("invalid_certificate_table")
+    signature = raw[header_size : header.dwLength]
+    try:
+        _, _, _, prefix, contents, trailer = parser.parse(signature)
+    except ValueError:
+        raise _Rejected("invalid_certificate_table") from None
+    padding = signature[len(prefix) + len(contents) + len(trailer) :]
+    if len(padding) > _MAX_CERTIFICATE_PADDING or any(padding):
+        raise _Rejected("certificate_padding")
+
+
+def _has_mui_configuration(native: SimpleNamespace, path: str) -> bool:
+    module = native.LoadLibraryExW(path, None, _LOAD_LIBRARY_AS_DATAFILE)
+    if not module:
+        raise _Rejected("version_info_unreadable")
+    try:
+        return bool(native.FindResourceW(module, 1, _RT_MUI))
+    finally:
+        native.FreeLibrary(module)
 
 
 def _query_version(native: SimpleNamespace, block, sub_block: str) -> tuple[int, int] | None:
@@ -351,7 +484,10 @@ def _query_version(native: SimpleNamespace, block, sub_block: str) -> tuple[int,
 
 
 def _original_filenames(native: SimpleNamespace, path: str) -> tuple[str, ...]:
-    """Every OriginalFilename in the file's own version resource, in any language."""
+    """Every OriginalFilename in the file's version resource, in every listed language."""
+    if _has_mui_configuration(native, path):
+        # Its strings may come from an unsigned .mui file, so they cannot clear a launcher.
+        raise _Rejected("localized_version_info")
     ignored = wintypes.DWORD()
     size = native.GetFileVersionInfoSizeExW(_FILE_VER_GET_NEUTRAL, path, ctypes.byref(ignored))
     if not size:
@@ -368,7 +504,10 @@ def _original_filenames(native: SimpleNamespace, path: str) -> tuple[str, ...]:
     if table := _query_version(native, block, "\\VarFileInfo\\Translation"):
         pointer, length = table
         words = ctypes.cast(pointer, ctypes.POINTER(wintypes.WORD))
-        count = min(length // 4, _MAX_TRANSLATIONS)
+        count = length // 4
+        if count > _MAX_TRANSLATIONS:
+            # Truncating could skip the one language that names a launcher.
+            raise _Rejected("version_info_too_large")
         translations = [(words[2 * index], words[2 * index + 1]) for index in range(count)]
     names = []
     for language, code_page in dict.fromkeys([*translations, *_FALLBACK_TRANSLATIONS]):
@@ -412,8 +551,8 @@ def _verify_with_windows(binary_path: str) -> _VerifiedSigner:
             dwStateAction=_WTD_STATEACTION_VERIFY,
         )
         action = _GUID(*_GENERIC_VERIFY_V2[:3], (ctypes.c_ubyte * 8)(*_GENERIC_VERIFY_V2[3]))
-        status = native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data)) & 0xFFFFFFFF
         try:
+            status = native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data)) & 0xFFFFFFFF
             if status == _TRUST_E_NOSIGNATURE:
                 raise _Rejected("no_embedded_signature")
             if status == _TRUST_E_SUBJECT_FORM_UNKNOWN:
@@ -421,17 +560,29 @@ def _verify_with_windows(binary_path: str) -> _VerifiedSigner:
             if status:
                 raise _Rejected(f"signature_not_valid (0x{status:08x})")
             signer = _read_verified_signer(native, data.hWVTStateData)
-            # Version info is covered by the verified hash, and the file cannot change while locked.
+            _require_single_unpadded_signature(native, handle)
+            # The file's own version info is covered by the verified hash and cannot change while locked.
             return replace(signer, original_filenames=_original_filenames(native, binary_path))
         finally:
+            # Also after an exception from VERIFY itself: CLOSE releases whatever state it allocated.
             data.dwStateAction = _WTD_STATEACTION_CLOSE
             native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data))
     finally:
         native.CloseHandle(handle)
 
 
+_PENDING_VERIFICATIONS = threading.BoundedSemaphore(_MAX_PENDING_VERIFICATIONS)
+
+
 def _run_bounded(function: Callable[[str], _VerifiedSigner], binary_path: str) -> _VerifiedSigner:
-    """Revocation and chain building can wait on the network; don't let discovery hang."""
+    """Bound how long discovery waits; Windows calls themselves cannot be cancelled.
+
+    Chain building and revocation can wait on the network. After a timeout the worker
+    keeps running, and keeps the file locked, until Windows returns; then it releases
+    its state, handle and slot. At most _MAX_PENDING_VERIFICATIONS workers can exist.
+    """
+    if not _PENDING_VERIFICATIONS.acquire(blocking=False):
+        raise _Rejected("verifier_busy")
     outcome: dict[str, object] = {}
 
     def run() -> None:
@@ -439,12 +590,17 @@ def _run_bounded(function: Callable[[str], _VerifiedSigner], binary_path: str) -
             outcome["signer"] = function(binary_path)
         except BaseException as error:
             outcome["error"] = error
+        finally:
+            _PENDING_VERIFICATIONS.release()
 
     worker = threading.Thread(target=run, name="agent-scan-authenticode", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        _PENDING_VERIFICATIONS.release()
+        raise
     worker.join(_VERIFY_TIMEOUT_SECONDS)
     if worker.is_alive():
-        # The worker keeps its own handle and closes it when Windows returns.
         raise _Rejected("verifier_timeout")
     if "error" in outcome:
         raise outcome["error"]  # type: ignore[misc]

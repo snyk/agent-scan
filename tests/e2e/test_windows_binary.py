@@ -262,3 +262,33 @@ print(json.dumps(check_server_signature(StdioServer(command=sys.argv[1])).binary
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == _IDENTITY, result.stderr
+
+
+def test_nonzero_bytes_after_the_signature_are_rejected(tmp_path, signed_release, caplog):
+    # CVE-2013-3900: Windows ignores these bytes unless EnableCertPaddingCheck is set.
+    binary = tmp_path / "padded.exe"
+    shutil.copyfile(signed_release, binary)
+    directory, offset, size = _certificate_directory(binary)
+    assert offset + size == binary.stat().st_size, "fixture must end with its certificate table"
+    with binary.open("r+b") as target:
+        target.seek(directory)
+        target.write(struct.pack("<II", offset, size + 8))
+        target.seek(offset)
+        target.write(struct.pack("<I", size + 8))
+        target.seek(0, os.SEEK_END)
+        target.write(b"\x01" * 8)
+    server, evidence = _check_with_diagnostics(StdioServer(command=str(binary)), caplog)
+    assert server.binary_identifier is None, evidence
+    # Without the machine policy Windows accepts the file and our check must reject it.
+    assert "certificate_padding" in caplog.text or "signature_not_valid" in caplog.text, evidence
+
+
+def test_mui_enabled_system_binaries_are_detected(tmp_path, signed_release):
+    system = Path(os.environ["SYSTEMROOT"]) / "System32"
+    if not (system / "en-US" / "cmd.exe.mui").exists():
+        pytest.skip("this Windows image has no en-US cmd.exe.mui")
+    copied = tmp_path / "custom-server.exe"
+    shutil.copyfile(system / "cmd.exe", copied)
+    native = windows_binary._native()
+    assert windows_binary._has_mui_configuration(native, str(copied))
+    assert not windows_binary._has_mui_configuration(native, str(signed_release))
