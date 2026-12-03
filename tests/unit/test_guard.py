@@ -6118,7 +6118,8 @@ class TestInstallHooksOrchestration:
             "snyk-tok",
             "machine-1",
             machine_serial="",
-            env_placeholders={"PUSH_KEY": "SNYK_PUSH_KEY"},
+            # NAME=NAME for every value: the only form Windows accepts.
+            env_placeholders={name: name for name in guard_module._ENV_MODE_KEYS},
         )
         messages = self._print_messages(ctx)
         assert any(m.startswith("   Values:") for m in messages)
