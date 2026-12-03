@@ -128,30 +128,51 @@ def next_retry_delay(policy: RetryPolicy, attempt: int, started: float, now: flo
     return delay
 
 
-# Header naming the agent that fired the hook.
-AGENT_SURFACE_HEADER = "X-Agent-Surface"
+SURFACE_MARKERS = {
+    "claude-code": ("CLAUDE_CODE_ENTRYPOINT",),
+    "codex": ("CODEX_INTERNAL_ORIGINATOR_OVERRIDE",),
+    "cursor": ("CURSOR_INVOKED_AS", "CURSOR_CLI_MODE", "CURSOR_CLI", "CURSOR_AGENT_SOCKET"),
+    "github-copilot": ("AI_AGENT", "COPILOT_CLI"),
+}
 
 
 def agent_surface(hook_client: str) -> str | None:
-    """Identify the agent surface from the environment, or None if it isn't Copilot.
+    """Classify the invoking client's surface without sending environment values."""
+    env = os.environ
+    if hook_client == "claude-code":
+        surfaces = {"cli": "cli", "sdk-cli": "cli", "claude-desktop": "desktop", "claude-vscode": "vscode"}
+        if surface := surfaces.get(env.get("CLAUDE_CODE_ENTRYPOINT", "")):
+            return surface
+    elif hook_client == "codex":
+        surfaces = {"Codex Desktop": "desktop", "codex_vscode": "vscode"}
+        if surface := surfaces.get(env.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "")):
+            return surface
+    elif hook_client == "cursor":
+        if env.get("CURSOR_AGENT_SOCKET"):
+            return "cloud"
+        invocation = env.get("CURSOR_INVOKED_AS")
+        if invocation in ("agent", "cursor-agent"):
+            return "cli"
+        if invocation is None and env.get("CURSOR_CLI_MODE") == "local":
+            return "desktop"
+    elif hook_client == "github-copilot":
+        agent = env.get("AI_AGENT")
+        cli = env.get("COPILOT_CLI")
+        if agent == "github_copilot_vscode_agent":
+            return "vscode"
+        if agent == "github_copilot_app_agent":
+            return "desktop"
+        if agent is None and cli == "1":
+            return "cli"
+        if (agent or "").startswith("github_copilot_") or cli:
+            return "copilot"
 
-    Reported only for the Copilot client. These variables describe the environment, not
-    the caller, and they are inherited: another agent running inside a Copilot session
-    sees them too, while the hook that fired belongs to whichever config invoked us.
-
-    Copilot's hosts each set AI_AGENT (github_copilot_vscode_agent inside VS Code,
-    github_copilot_app_agent for the desktop app) and all of them set COPILOT_CLI. The
-    desktop app and the CLI share a surface, since neither users nor enforcement
-    distinguish them; a future github_copilot_* host falls in with them rather than
-    going unrecognized.
-    """
-    if hook_client != "github-copilot":
-        return None
-    ai_agent = os.environ.get("AI_AGENT", "")
-    if ai_agent == "github_copilot_vscode_agent":
-        return "copilot-vscode"
-    if ai_agent.startswith("github_copilot_") or os.environ.get("COPILOT_CLI"):
-        return "copilot"
+    # A blank socket is equivalent to an absent marker.
+    if any(
+        marker in env and (marker != "CURSOR_AGENT_SOCKET" or bool(env.get(marker)))
+        for marker in SURFACE_MARKERS.get(hook_client, ())
+    ):
+        return "unrecognized"
     return None
 
 
@@ -209,8 +230,11 @@ def send_hook_event(
     retry_policy: RetryPolicy | None = None,
     machine_serial: str,
     machine_auth: MachineAuth | None = None,
+    surface: str | None = None,
 ) -> tuple[bool, str]:
     """POST a hook event using the same wire contract as the hook scripts.
+
+    Runtime callers can supply a locally classified ``surface`` for the header.
 
     With ``machine_auth`` (machine identity) the event goes to the tenant route on its base URL
     with its bearer token and no push key, as the hook scripts do; ``base_url`` and ``push_key``
@@ -256,9 +280,8 @@ def send_hook_event(
             base_url = f"http://{base_url}"
         url = f"{base_url.rstrip('/')}{client.endpoint}?version={HOOK_VERSION}"
         headers["X-Client-Id"] = push_key
-    surface = agent_surface(hook_client)
-    if surface:
-        headers[AGENT_SURFACE_HEADER] = surface
+    if surface is not None:
+        headers["X-Agent-Surface"] = surface
 
     try:
         return asyncio.run(_post_hook_event(url, body, headers, max_retries, retry_policy))

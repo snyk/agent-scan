@@ -138,30 +138,48 @@ get_username() {
   printf '%s' "unknown"
 }
 
-# Identify the agent surface that invoked this hook, for the X-Agent-Surface header.
-#
-# The --client argument can't answer this: GitHub Copilot's user-level hook config
-# (~/.copilot/hooks) is read by every Copilot surface, so one installed config fires
-# from the CLI, from Copilot inside VS Code, and from the Copilot desktop app alike —
-# and by any other chat participant hosted in VS Code. All Copilot surfaces run the
-# same engine and send byte-identical payloads, so the environment the hook process
-# inherits is the only thing that tells them apart:
-#
-#   AI_AGENT=github_copilot_vscode_agent  -> Copilot inside VS Code ("copilot-vscode")
-#   AI_AGENT=github_copilot_app_agent     -> Copilot desktop app    ("copilot")
-#   COPILOT_CLI set, no AI_AGENT          -> Copilot CLI            ("copilot")
-#
-# Only reported for the Copilot client: these variables describe the environment rather
-# than the caller and are inherited, so another agent running inside a Copilot session
-# would otherwise claim a Copilot surface.
+# Classify only the invoking client's environment. Print a fixed label or nothing.
 get_agent_surface() {
-  local client=${1:-}
-  [[ "$client" == "github-copilot" ]] || return 0
-  if [[ "${AI_AGENT:-}" == "github_copilot_vscode_agent" ]]; then
-    printf '%s' "copilot-vscode"
-  elif [[ "${AI_AGENT:-}" == github_copilot_* || -n "${COPILOT_CLI:-}" ]]; then
-    printf '%s' "copilot"
-  fi
+  local surface=""
+  case "$1" in
+    claude-code)
+      [[ -n "${CLAUDE_CODE_ENTRYPOINT+x}" ]] || return 0
+      case "$CLAUDE_CODE_ENTRYPOINT" in
+        cli|sdk-cli) surface=cli ;;
+        claude-desktop) surface=desktop ;;
+        claude-vscode) surface=vscode ;;
+      esac ;;
+    codex)
+      [[ -n "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE+x}" ]] || return 0
+      case "$CODEX_INTERNAL_ORIGINATOR_OVERRIDE" in
+        'Codex Desktop') surface=desktop ;;
+        codex_vscode) surface=vscode ;;
+      esac ;;
+    cursor)
+      if [[ -n "${CURSOR_AGENT_SOCKET:-}" ]]; then
+        surface=cloud
+      elif [[ "${CURSOR_INVOKED_AS-}" == agent || "${CURSOR_INVOKED_AS-}" == cursor-agent ]]; then
+        surface=cli
+      elif [[ -z "${CURSOR_INVOKED_AS+x}" && "${CURSOR_CLI_MODE-}" == local ]]; then
+        surface=desktop
+      elif [[ -z "${CURSOR_INVOKED_AS+x}${CURSOR_CLI_MODE+x}${CURSOR_CLI+x}" ]]; then
+        return 0
+      fi ;;
+    github-copilot)
+      if [[ "${AI_AGENT-}" == github_copilot_vscode_agent ]]; then
+        surface=vscode
+      elif [[ "${AI_AGENT-}" == github_copilot_app_agent ]]; then
+        surface=desktop
+      elif [[ -z "${AI_AGENT+x}" && "${COPILOT_CLI-}" == 1 ]]; then
+        surface=cli
+      elif [[ "${AI_AGENT-}" == github_copilot_* || -n "${COPILOT_CLI:-}" ]]; then
+        surface=copilot
+      elif [[ -z "${AI_AGENT+x}${COPILOT_CLI+x}" ]]; then
+        return 0
+      fi ;;
+    *) return 0 ;;
+  esac
+  printf '%s' "${surface:-unrecognized}"
 }
 
 # Usage: fetch_access_token <deadline>
@@ -315,9 +333,6 @@ hook_main() {
   local resp body http_code marker
   marker="__SNYK_AGENT_SCAN_HOOK_HTTP_CODE__="
 
-  local agent_surface
-  agent_surface="$(get_agent_surface "$client")"
-
   # With machine identity the token command runs first, on every invocation, and its time
   # comes out of TIMEOUT_SECONDS, so the hook as a whole stays within the budget.
   local max_time=$TIMEOUT_SECONDS
@@ -342,8 +357,10 @@ hook_main() {
     curl_args+=(-H "X-Client-Id: ${pushkey}")
   fi
   curl_args+=(--data-binary @-)
-  if [[ -n "$agent_surface" ]]; then
-    curl_args+=(-H "X-Agent-Surface: ${agent_surface}")
+  local surface
+  surface="$(get_agent_surface "$client")"
+  if [[ -n "$surface" ]]; then
+    curl_args+=(-H "X-Agent-Surface: ${surface}")
   fi
 
   local curl_status=0

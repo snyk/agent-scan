@@ -253,25 +253,6 @@ $xUser = @{
     machine_serial = $serial
 } | ConvertTo-Json -Compress
 
-# Identify whether GitHub Copilot invoked this hook (see get_agent_surface in
-# snyk-agent-guard.sh for why the -Client argument cannot answer this: one Copilot hook
-# config is shared by the CLI, Copilot in VS Code, and the Copilot desktop app, so only
-# the inherited environment identifies them). Empty when the sender isn't Copilot, in
-# which case the header is omitted and agent-monitor falls back to its non-Copilot
-# agent name.
-# Only reported for the Copilot client: these variables describe the environment rather
-# than the caller and are inherited, so another agent running inside a Copilot session
-# would otherwise claim a Copilot surface.
-$agentSurface = if ($Client -ne "github-copilot") {
-    ""
-} elseif ($env:AI_AGENT -eq "github_copilot_vscode_agent") {
-    "copilot-vscode"
-} elseif ($env:AI_AGENT -like "github_copilot_*" -or $env:COPILOT_CLI) {
-    "copilot"
-} else {
-    ""
-}
-
 # With machine identity the token command runs first, on every invocation, and its time comes
 # out of $TIMEOUT_SECONDS, so the hook as a whole stays within the budget.
 $requestTimeout = $TIMEOUT_SECONDS
@@ -286,6 +267,49 @@ if ($machineIdentity) {
     $requestTimeout = [Math]::Max(1, $TIMEOUT_SECONDS - [int][Math]::Ceiling($stopwatch.Elapsed.TotalSeconds))
 }
 
+# GetEnvironmentVariables preserves the difference between empty and absent markers.
+function Get-AgentSurface([string]$HookClient) {
+    $surfaceEnv = [Environment]::GetEnvironmentVariables()
+    switch ($HookClient) {
+        "claude-code" {
+            $entrypoint = $surfaceEnv["CLAUDE_CODE_ENTRYPOINT"]
+            if ($null -eq $entrypoint) { return }
+            switch -CaseSensitive ($entrypoint) {
+                { $_ -cin ("cli", "sdk-cli") } { return "cli" }
+                "claude-desktop" { return "desktop" }
+                "claude-vscode" { return "vscode" }
+            }
+        }
+        "codex" {
+            $originator = $surfaceEnv["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"]
+            if ($null -eq $originator) { return }
+            switch -CaseSensitive ($originator) {
+                "Codex Desktop" { return "desktop" }
+                "codex_vscode" { return "vscode" }
+            }
+        }
+        "cursor" {
+            $invocation = $surfaceEnv["CURSOR_INVOKED_AS"]
+            $mode = $surfaceEnv["CURSOR_CLI_MODE"]
+            if ($surfaceEnv["CURSOR_AGENT_SOCKET"]) { return "cloud" }
+            if ($invocation -cin ("agent", "cursor-agent")) { return "cli" }
+            if ($null -eq $invocation -and $mode -ceq "local") { return "desktop" }
+            if ($null -eq $invocation -and $null -eq $mode -and $null -eq $surfaceEnv["CURSOR_CLI"]) { return }
+        }
+        "github-copilot" {
+            $agent = $surfaceEnv["AI_AGENT"]
+            $cli = $surfaceEnv["COPILOT_CLI"]
+            if ($agent -ceq "github_copilot_vscode_agent") { return "vscode" }
+            if ($agent -ceq "github_copilot_app_agent") { return "desktop" }
+            if ($null -eq $agent -and $cli -ceq "1") { return "cli" }
+            if ($agent -clike "github_copilot_*" -or $cli) { return "copilot" }
+            if ($null -eq $agent -and $null -eq $cli) { return }
+        }
+        default { return }
+    }
+    return "unrecognized"
+}
+
 # Execute request. Any failure past this point fails open; see FailOpen.
 try {
     $headers = @{
@@ -298,8 +322,9 @@ try {
     } else {
         $headers["X-Client-Id"] = $PushKey
     }
-    if ($agentSurface) {
-        $headers["X-Agent-Surface"] = $agentSurface
+    $surface = Get-AgentSurface $Client
+    if ($surface) {
+        $headers["X-Agent-Surface"] = $surface
     }
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)
     $response = Invoke-WebRequest -Uri $url -Method POST -Body $bodyBytes -Headers $headers `
