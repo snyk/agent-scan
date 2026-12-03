@@ -1,11 +1,13 @@
-"""Exercise signature discovery, mocking only the Windows verification process."""
+"""Exercise signature discovery, mocking only the Windows verification API."""
 
-import base64
+import ctypes
 import hashlib
 import json
 import os
-import subprocess
+import struct
+import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,56 +86,45 @@ def signed_data(cert, name="Example MCP", *, ascii_name=False, duplicate=False, 
     )
 
 
-def output(cert=None, signature=None, **fields):
+def verified(cert=None, data=None, *, original_filenames=()):
+    """What the mocked Windows verifier returns: the signer it accepted, as Windows hands it over."""
     cert = certificate() if cert is None else cert
-    signature = signed_data(cert).dump() if signature is None else signature
-    return json.dumps(
-        {
-            "certificate": base64.b64encode(cert.dump()).decode(),
-            "signature": base64.b64encode(signature).decode(),
-            "original_filename": None,
-            **fields,
-        }
-    ).encode()
-
-
-def _directory_api(value):
-    def write_directory(buffer, size):
-        buffer.value = str(value)
-        return len(str(value))
-
-    return Mock(side_effect=write_directory)
+    data = signed_data(cert) if data is None else data
+    signer = data["content"]["signer_infos"][0]
+    return windows_binary._VerifiedSigner(
+        certificate=cert.dump(),
+        signed_attributes=tuple(
+            (attribute["type"].dotted, tuple(value.dump() for value in attribute["values"]))
+            for attribute in signer["signed_attrs"]
+        ),
+        unsigned_attribute_oids=tuple(attribute["type"].dotted for attribute in signer["unsigned_attrs"]),
+        original_filenames=tuple(original_filenames),
+    )
 
 
 @pytest.fixture
 def windows(tmp_path, monkeypatch):
     monkeypatch.setattr(signed_binary, "sys", SimpleNamespace(platform="win32"))
-    root = tmp_path / "Windows"
-    powershell = root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    powershell.parent.mkdir(parents=True)
-    powershell.write_bytes(b"test placeholder")
-    monkeypatch.setenv("SYSTEMROOT", str(root))
-    kernel32 = SimpleNamespace(
-        GetSystemDirectoryW=_directory_api(root / "System32"),
-        GetSystemWindowsDirectoryW=_directory_api(root),
-    )
-    monkeypatch.setattr(windows_binary.ctypes, "WinDLL", Mock(return_value=kernel32), raising=False)
     binary = tmp_path / "snyk-cli-windows-x86_64.exe"
     binary.write_bytes(b"MZtest placeholder")
     # Resolution is shared with all platforms and already tested separately.
     monkeypatch.setattr(signed_binary, "resolve_command_and_args", lambda s: (s.command, s.args))
-    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=output()))
-    monkeypatch.setattr(windows_binary.subprocess, "run", run)
-    return binary, powershell, run
+    verify = Mock(return_value=verified())
+    monkeypatch.setattr(windows_binary, "_verify_with_windows", verify)
+    return binary, verify
+
+
+def reject_with(reason):
+    return windows_binary._Rejected(reason)
 
 
 def identify(windows, *, expect_verification=True, **kwargs):
-    binary, _, _ = windows
+    binary, verify = windows
     kwargs.setdefault("binary_identifier", "windows:forged:snyk%20cli")
     server = StdioServer(command=str(binary), args=["mcp", "-t", "stdio"], **kwargs)
-    calls = windows[2].call_count
+    calls = verify.call_count
     assert check_server_signature(server) is server
-    assert windows[2].call_count == calls + int(expect_verification)
+    assert verify.call_count == calls + int(expect_verification)
     return server
 
 
@@ -143,18 +134,17 @@ def test_verified_description_is_publisher_qualified_and_uploaded(windows):
     assert server.binary_identifier == f"windows:{publisher}:example%20mcp"
     assert server.model_dump()["binary_identifier"] == server.binary_identifier
     assert server.args == ["mcp", "-t", "stdio"]
-    windows[2].assert_called_once()
+    windows[1].assert_called_once_with(os.path.realpath(windows[0]))
 
 
 def test_renames_and_certificate_renewal_keep_identity_but_other_publishers_do_not(windows):
     first = identify(windows).binary_identifier
-    cert = certificate(serial=2)
-    windows[2].return_value.stdout = output(cert)
+    windows[1].return_value = verified(certificate(serial=2))
     renamed_path = windows[0].with_name("renamed.exe")
     renamed_path.write_bytes(windows[0].read_bytes())
     renamed = StdioServer(command=str(renamed_path), args=["mcp"])
     assert check_server_signature(renamed).binary_identifier == first
-    windows[2].return_value.stdout = output(certificate(publisher="Different Publisher"))
+    windows[1].return_value = verified(certificate(publisher="Different Publisher"))
     assert identify(windows).binary_identifier != first
 
 
@@ -187,65 +177,50 @@ async def test_two_configurations_discover_the_same_identity_once_per_run(window
     first = await _discover_test_configs(tmp_path, monkeypatch, entries)
     assert first[0].binary_identifier is not None
     assert first[0].binary_identifier == first[1].binary_identifier
-    assert windows[2].call_count == 1
-    windows[2].return_value.returncode = 1
+    assert windows[1].call_count == 1
+    windows[1].side_effect = reject_with("signature_not_valid")
     second = await _discover_test_configs(tmp_path, monkeypatch, entries)
     assert all(server.binary_identifier is None for server in second)
-    assert windows[2].call_count == 2  # No successful verdict survives into the next run.
+    assert windows[1].call_count == 2  # No successful verdict survives into the next run.
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["rejected", "timeout"])
+@pytest.mark.parametrize("failure", ["rejected", "timeout", "exception"])
 async def test_failed_verification_is_deduplicated_but_retried_next_run(windows, tmp_path, monkeypatch, failure):
-    if failure == "timeout":
-        windows[2].side_effect = subprocess.TimeoutExpired("powershell", 15)
-    else:
-        windows[2].return_value.returncode = 1
+    windows[1].side_effect = {
+        "rejected": reject_with("signature_not_valid"),
+        "timeout": reject_with("verifier_timeout"),
+        "exception": OSError("verifier crashed"),
+    }[failure]
     entries = [{"command": str(windows[0]), "binary_identifier": "forged"}] * 2
     first = await _discover_test_configs(tmp_path, monkeypatch, entries)
     assert all(server.binary_identifier is None for server in first)
-    assert windows[2].call_count == 1
-    windows[2].side_effect = None
-    windows[2].return_value.returncode = 0
+    assert windows[1].call_count == 1
+    windows[1].side_effect = None
     second = await _discover_test_configs(tmp_path, monkeypatch, entries)
     assert all(server.binary_identifier is not None for server in second)
-    assert windows[2].call_count == 2
+    assert windows[1].call_count == 2
 
 
 @pytest.mark.asyncio
 async def test_different_binaries_get_separate_verdicts(windows, tmp_path, monkeypatch):
     other = tmp_path / "other.exe"
     other.write_bytes(b"MZtest placeholder")
-    windows[2].side_effect = [
-        subprocess.CompletedProcess([], 0, stdout=output()),
-        subprocess.CompletedProcess([], 0, stdout=output(certificate(publisher="Other Publisher"))),
-    ]
+    windows[1].side_effect = [verified(), verified(certificate(publisher="Other Publisher"))]
     servers = await _discover_test_configs(
         tmp_path, monkeypatch, [{"command": str(windows[0])}, {"command": str(other)}]
     )
     assert all(server.binary_identifier is not None for server in servers)
     assert servers[0].binary_identifier != servers[1].binary_identifier
-    assert windows[2].call_count == 2
+    assert windows[1].call_count == 2
 
 
-def test_verification_uses_system_powershell_literal_path_and_bounded_execution(windows, monkeypatch):
-    monkeypatch.setenv("PSModulePath", "untrusted modules")
-    monkeypatch.setenv("SNYK_TOKEN", "must-not-be-forwarded")
-    path = str(windows[0].with_name("a'; Write-Output evil; [x].exe"))
-    Path(path).write_bytes(b"MZtest placeholder")
-    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-    server = StdioServer(command="configured-name", args=["mcp"], env={"SystemRoot": "untrusted"})
-    check_server_signature(server, signature_command=path)
-    args, kwargs = windows[2].call_args
-    assert args[0][0] == str(windows[1])
-    assert args[0][-1] == windows_binary._VERIFY_SCRIPT
-    assert path not in windows_binary._VERIFY_SCRIPT
-    assert kwargs["env"][windows_binary._PATH_VARIABLE] == os.path.realpath(path)
-    assert kwargs["env"]["PSModulePath"] == str(windows[1].parent / "Modules")
-    assert "SNYK_TOKEN" not in kwargs["env"]
-    assert kwargs["timeout"] == 15
-    assert kwargs["stdin"] == subprocess.DEVNULL
-    assert kwargs["creationflags"] == 0x08000000
+def test_signature_command_selects_the_verified_file_without_changing_the_launch(windows):
+    path = windows[0].with_name("a'; Write-Output evil; [x].exe")
+    path.write_bytes(b"MZtest placeholder")
+    server = StdioServer(command="configured-name", args=["mcp"])
+    check_server_signature(server, signature_command=str(path))
+    windows[1].assert_called_once_with(os.path.realpath(path))
     assert server.command == "configured-name"
 
 
@@ -256,47 +231,40 @@ def test_windows_code_launchers_are_not_identified(windows, name):
     assert signed_binary._is_code_launcher(name)
     server = StdioServer(command=str(windows[0].with_name(name)), binary_identifier="untrusted")
     assert check_server_signature(server).binary_identifier is None
-    windows[2].assert_not_called()
+    windows[1].assert_not_called()
 
 
 def test_renamed_interpreter_is_rejected_using_signed_original_filename(windows):
-    windows[2].return_value.stdout = output(original_filename="node.exe")
+    windows[1].return_value = verified(original_filenames=["node.exe"])
     assert identify(windows).binary_identifier is None
-    windows[2].assert_called_once()
+    windows[1].assert_called_once()
 
 
-@pytest.mark.parametrize("returncode", [1, -1])
-def test_rejected_verification_clears_supplied_identity(windows, returncode):
-    windows[2].return_value.returncode = returncode
-    assert identify(windows, binary_identifier="forged").binary_identifier is None
-
-
-@pytest.mark.parametrize("error", [FileNotFoundError(), PermissionError(), subprocess.TimeoutExpired("powershell", 15)])
-def test_unavailable_verification_does_not_abort_discovery(windows, error):
-    windows[2].side_effect = error
-    assert identify(windows, binary_identifier="previous").binary_identifier is None
-
-
-def test_missing_system_powershell_does_not_fall_back_to_path(windows):
-    windows[1].unlink()
-    assert identify(windows, expect_verification=False).binary_identifier is None
-    windows[2].assert_not_called()
+def test_every_language_of_the_original_filename_is_checked(windows, caplog):
+    windows[1].return_value = verified(original_filenames=["custom-server.exe", "node.exe"])
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert "code_launcher" in caplog.text
 
 
 @pytest.mark.parametrize(
-    "payload",
-    [b"not json", b"{}", b"[]", b"x" * (2 * windows_binary._MAX_SIGNATURE_BYTES + 1)],
-    ids=["not-json", "empty-object", "array", "oversized"],
+    "reason",
+    ["no_embedded_signature", "signature_not_valid (0x80096010)", "file_unreadable", "version_info_unreadable"],
 )
-def test_malformed_or_oversized_output_is_not_an_identity(windows, payload):
-    windows[2].return_value.stdout = payload
-    assert identify(windows, binary_identifier="previous").binary_identifier is None
+def test_rejected_verification_clears_supplied_identity(windows, caplog, reason):
+    windows[1].side_effect = reject_with(reason)
+    with caplog.at_level("DEBUG"):
+        assert identify(windows, binary_identifier="forged").binary_identifier is None
+    assert f"Windows binary identification rejected: {reason}" in caplog.text
 
 
-@pytest.mark.parametrize("fields", [{"certificate": "!"}, {"signature": "!"}, {"original_filename": []}])
-def test_invalid_verification_fields_are_not_an_identity(windows, fields):
-    windows[2].return_value.stdout = json.dumps({**json.loads(output()), **fields}).encode()
-    assert identify(windows).binary_identifier is None
+@pytest.mark.parametrize("error", [FileNotFoundError(), PermissionError(), OSError("exception: access violation")])
+def test_unavailable_verification_does_not_abort_discovery(windows, caplog, error):
+    windows[1].side_effect = error
+    with caplog.at_level("DEBUG"):
+        assert identify(windows, binary_identifier="previous").binary_identifier is None
+    assert f"verification_exception ({type(error).__name__})" in caplog.text
+    assert "access violation" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -306,62 +274,38 @@ def test_invalid_verification_fields_are_not_an_identity(windows, fields):
 )
 def test_invalid_signed_name_is_not_an_identity(windows, name):
     cert = certificate()
-    windows[2].return_value.stdout = output(cert, signed_data(cert, name).dump())
+    windows[1].return_value = verified(cert, signed_data(cert, name))
     assert identify(windows).binary_identifier is None
 
 
 @pytest.mark.parametrize("options", [{"duplicate": True}, {"nested": True}, {"unsigned_name": True}])
-def test_ambiguous_or_unsigned_description_is_rejected(windows, options):
+def test_ambiguous_or_unsigned_description_is_rejected(windows, options, caplog):
     cert = certificate()
-    windows[2].return_value.stdout = output(cert, signed_data(cert, **options).dump())
-    assert identify(windows).binary_identifier is None
+    windows[1].return_value = verified(cert, signed_data(cert, **options))
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert "ambiguous_signature_metadata" in caplog.text
 
 
-def test_only_the_certificate_verified_by_windows_can_supply_the_identity(windows):
-    windows[2].return_value.stdout = output(certificate(serial=2), signed_data(certificate()).dump())
-    assert identify(windows).binary_identifier is None
-
-
-@pytest.mark.parametrize("variant", ["issuer", "subject-key-id", "missing-description", "not-signed-data", "malformed"])
-def test_unbound_or_missing_signer_metadata_is_rejected(windows, variant):
+def test_missing_description_is_rejected(windows):
     cert = certificate()
     data = signed_data(cert)
-    signer = data["content"]["signer_infos"][0]
-    if variant == "issuer":
-        signer["sid"].chosen["issuer"] = x509.Name.build({"common_name": "Different Issuer"})
-    elif variant == "subject-key-id":
-        signer["sid"] = cms.SignerIdentifier(name="subject_key_identifier", value=b"another-key")
-    elif variant == "missing-description":
-        signer["signed_attrs"] = cms.CMSAttributes([])
-    elif variant == "not-signed-data":
-        data = cms.ContentInfo({"content_type": "data", "content": b"not a signature"})
-    signature = b"not ASN.1" if variant == "malformed" else data.dump(force=True)
-    windows[2].return_value.stdout = output(cert, signature)
+    data["content"]["signer_infos"][0]["signed_attrs"] = cms.CMSAttributes([])
+    windows[1].return_value = verified(cert, data)
     assert identify(windows).binary_identifier is None
 
 
-def test_multiple_signers_are_rejected(windows):
+def test_ascii_description_is_accepted(windows):
     cert = certificate()
-    data = signed_data(cert)
-    data["content"]["signer_infos"].append(data["content"]["signer_infos"][0])
-    windows[2].return_value.stdout = output(cert, data.dump(force=True))
-    assert identify(windows).binary_identifier is None
-
-
-@pytest.mark.parametrize(
-    "padding,accepted", [(b"", True), (b"\0\0", True), (b"\0" * 7, True), (b"\0" * 8, False), (b"x", False)]
-)
-def test_win_certificate_alignment_padding(windows, padding, accepted):
-    cert = certificate()
-    windows[2].return_value.stdout = output(cert, signed_data(cert, ascii_name=True).dump() + padding)
-    assert (identify(windows).binary_identifier is not None) == accepted
+    windows[1].return_value = verified(cert, signed_data(cert, ascii_name=True))
+    assert identify(windows).binary_identifier.endswith(":example%20mcp")
 
 
 def test_failure_then_recovery_uses_a_fresh_verdict(windows):
     server = StdioServer(command=str(windows[0]), binary_identifier="previous")
-    windows[2].return_value.returncode = 1
+    windows[1].side_effect = reject_with("signature_not_valid")
     assert check_server_signature(server).binary_identifier is None
-    windows[2].return_value.returncode = 0
+    windows[1].side_effect = None
     assert check_server_signature(server).binary_identifier is not None
 
 
@@ -379,60 +323,8 @@ def test_native_windows_identification_of_supplied_signed_release(caplog):
     assert actual == expected, f"elapsed={time.perf_counter() - started:.3f}s; logs={caplog.text}"
 
 
-@pytest.mark.parametrize("root", [None, "", "Windows", ".", "C:Windows", "attacker-absolute"])
-def test_system_directories_ignore_parent_environment(windows, monkeypatch, root):
-    trusted_root = windows[1].parents[3]
-    if root == "attacker-absolute":
-        root = str(windows[0].parent / "untrusted")
-        planted = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-        planted.parent.mkdir(parents=True)
-        planted.write_bytes(b"untrusted verifier")
-    for key in ("SYSTEMROOT", "WINDIR", "SystemRoot", "windir"):
-        if root is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, root)
-    assert identify(windows).binary_identifier is not None
-    args, kwargs = windows[2].call_args
-    assert args[0][0] == str(windows[1])
-    assert kwargs["env"]["SYSTEMROOT"] == str(trusted_root)
-    assert kwargs["env"]["WINDIR"] == str(trusted_root)
-    assert "SystemRoot" not in kwargs["env"] and "windir" not in kwargs["env"]
-    windows_binary.ctypes.WinDLL.assert_called_once_with("kernel32.dll", winmode=0x00000800)
-
-
-@pytest.mark.parametrize("api", ["GetSystemDirectoryW", "GetSystemWindowsDirectoryW"])
-@pytest.mark.parametrize("failure", ["zero", "truncated", "relative", "exception"])
-def test_system_directory_lookup_failure_is_closed(windows, api, failure, caplog):
-    method = getattr(windows_binary.ctypes.WinDLL.return_value, api)
-    if failure == "relative":
-        method.side_effect = _directory_api("relative")
-    elif failure == "exception":
-        method.side_effect = OSError("untrusted error text")
-    else:
-        method.side_effect = None
-        method.return_value = 0 if failure == "zero" else windows_binary._WINDOWS_DIRECTORY_BUFFER_SIZE
-    with caplog.at_level("DEBUG"):
-        assert identify(windows, expect_verification=False).binary_identifier is None
-    windows[2].assert_not_called()
-    assert "system_directory_unavailable" in caplog.text
-    assert "untrusted error text" not in caplog.text
-
-
-@pytest.mark.parametrize("failure", ["missing", "exception"])
-def test_system_directory_dll_failure_is_closed(windows, monkeypatch, caplog, failure):
-    if failure == "missing":
-        monkeypatch.delattr(windows_binary.ctypes, "WinDLL")
-    else:
-        windows_binary.ctypes.WinDLL.side_effect = OSError("missing library")
-    with caplog.at_level("DEBUG"):
-        assert identify(windows, expect_verification=False).binary_identifier is None
-    windows[2].assert_not_called()
-    assert "system_directory_unavailable" in caplog.text
-
-
 @pytest.mark.parametrize("kind", ["missing", "directory", "cmd", "empty"])
-def test_non_pe_inputs_do_not_start_powershell(windows, kind):
+def test_non_pe_inputs_are_not_verified(windows, kind):
     binary = windows[0]
     if kind in {"missing", "directory"}:
         binary.unlink()
@@ -441,43 +333,23 @@ def test_non_pe_inputs_do_not_start_powershell(windows, kind):
     else:
         binary.write_bytes(b"@echo off" if kind == "cmd" else b"")
     assert identify(windows, expect_verification=False).binary_identifier is None
-    windows[2].assert_not_called()
+    windows[1].assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "code,reason",
-    [
-        (10, "no_embedded_signature"),
-        (11, "signature_not_valid"),
-        (12, "catalog_signature"),
-        (20, "verifier_error"),
-        (1, "invalid_pe_or_signature"),
-        (-1, "verifier_failed"),
-    ],
-)
-def test_failure_reason_is_logged_without_verifier_output(windows, caplog, code, reason):
-    windows[2].return_value.returncode = code
-    windows[2].return_value.stderr = b"untrusted stderr must not be logged"
-    with caplog.at_level("DEBUG"):
-        assert identify(windows).binary_identifier is None
-    assert reason in caplog.text
-    assert "untrusted stderr" not in caplog.text
-
-
-def test_timeout_does_not_log_powershell_script(windows, caplog):
-    windows[2].side_effect = subprocess.TimeoutExpired(["powershell", windows_binary._VERIFY_SCRIPT], 15)
+def test_slow_verification_is_bounded(windows, monkeypatch, caplog):
+    monkeypatch.setattr(windows_binary, "_VERIFY_TIMEOUT_SECONDS", 0.05)
+    release = threading.Event()
+    windows[1].side_effect = lambda path: release.wait(5) and verified()
+    started = time.perf_counter()
     with caplog.at_level("DEBUG"):
         assert identify(windows, binary_identifier="previous").binary_identifier is None
+    release.set()
+    assert time.perf_counter() - started < 2
     assert "verifier_timeout" in caplog.text
-    assert windows_binary._VERIFY_SCRIPT not in caplog.text
 
 
-def test_unicode_original_filename_is_decoded_as_utf8(windows):
-    windows[2].return_value.stdout = json.dumps(
-        json.loads(output(original_filename="工具.exe")), ensure_ascii=False
-    ).encode("utf-8")
-    assert identify(windows).binary_identifier is not None
-    assert "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)" in windows[2].call_args.args[0][-1]
+def test_production_timeout_is_fifteen_seconds():
+    assert windows_binary._VERIFY_TIMEOUT_SECONDS == 15
 
 
 @pytest.mark.parametrize("key", ["Path", "PATH", "pathext"])
@@ -488,7 +360,7 @@ def test_search_path_environment_overrides_skip_windows_identification(windows, 
         server = check_server_signature(StdioServer(command="snyk", env={key: "override"}, binary_identifier="forged"))
     assert server.binary_identifier is None
     assert "env_overrides_search_path" in caplog.text
-    windows[2].assert_not_called()
+    windows[1].assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["absolute", "signature_command", "other_env"])
@@ -504,7 +376,7 @@ def test_unambiguous_windows_commands_still_verify(windows, monkeypatch, kind):
         server = StdioServer(command="snyk", env={"SNYK_API": "https://example.test"})
         check_server_signature(server)
     assert server.binary_identifier is not None
-    windows[2].assert_called_once()
+    windows[1].assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -521,7 +393,7 @@ async def test_environment_exclusion_is_checked_before_cached_verdict(windows, t
         )
     assert servers[0].binary_identifier is not None
     assert servers[1].binary_identifier is None
-    assert windows[2].call_count == 1
+    assert windows[1].call_count == 1
     assert "env_overrides_search_path" in caplog.text
 
 
@@ -532,7 +404,7 @@ async def test_environment_exclusion_is_checked_before_cached_verdict(windows, t
 )
 def test_unsafe_unicode_program_names_are_rejected(windows, caplog, name):
     cert = certificate()
-    windows[2].return_value.stdout = output(cert, signed_data(cert, name).dump())
+    windows[1].return_value = verified(cert, signed_data(cert, name))
     with caplog.at_level("DEBUG"):
         assert identify(windows).binary_identifier is None
     assert "unsafe_program_name" in caplog.text
@@ -541,7 +413,7 @@ def test_unsafe_unicode_program_names_are_rejected(windows, caplog, name):
 @pytest.mark.parametrize("name,encoded", [("工具", "%E5%B7%A5%E5%85%B7"), ("é", "%C3%A9"), ("e\u0301", "e%CC%81")])
 def test_safe_unicode_program_names_keep_their_signed_form(windows, name, encoded):
     cert = certificate()
-    windows[2].return_value.stdout = output(cert, signed_data(cert, name).dump())
+    windows[1].return_value = verified(cert, signed_data(cert, name))
     assert identify(windows).binary_identifier == f"windows:{hashlib.sha256(cert.subject.dump()).hexdigest()}:{encoded}"
 
 
@@ -559,35 +431,11 @@ async def test_discovery_exception_discards_windows_verdicts(windows, tmp_path, 
     entries = [{"command": str(windows[0])}]
     with pytest.raises(RuntimeError, match="discovery aborted"):
         await _discover_test_configs(tmp_path, monkeypatch, entries)
-    assert windows[2].call_count == 1
+    assert windows[1].call_count == 1
     monkeypatch.setattr(pipelines, "client_to_inspect_from_path", original)
     servers = await _discover_test_configs(tmp_path, monkeypatch, entries)
     assert servers[0].binary_identifier is not None
-    assert windows[2].call_count == 2
-
-
-def test_verifier_disables_autoload_and_pins_security_and_utility_modules(windows, monkeypatch):
-    monkeypatch.setenv("LOCALAPPDATA", "untrusted module cache")
-    monkeypatch.setenv("APPDATA", "untrusted profile")
-    monkeypatch.setenv("USERPROFILE", "untrusted home")
-    assert identify(windows).binary_identifier is not None
-    args, kwargs = windows[2].call_args
-    script = args[0][-1]
-    autoload = "$PSModuleAutoLoadingPreference = 'None'"
-    security = 'Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1"'
-    utility = 'Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1"'
-    conversion = "Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress"
-    assert script.index(autoload) < script.index(security) < script.index(utility) < script.index(conversion)
-    assert "| ConvertTo-Json" not in script
-    assert {key.casefold() for key in kwargs["env"]} <= {
-        "systemroot",
-        "windir",
-        "temp",
-        "tmp",
-        "psmodulepath",
-        "agent_scan_verify_binary",
-    }
-    assert kwargs["timeout"] == 15
+    assert windows[1].call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -597,24 +445,337 @@ def test_verifier_disables_autoload_and_pins_security_and_utility_modules(window
 def test_windows_script_hosts_cannot_identify_their_scripts(windows, name, renamed, caplog):
     path = windows[0] if renamed else windows[0].with_name(name)
     path.write_bytes(b"MZtest placeholder")
-    windows[2].return_value.stdout = output(original_filename=name)
+    windows[1].return_value = verified(original_filenames=[name])
     with caplog.at_level("DEBUG"):
         for script in ("server_a.py", "server_b.py"):
             server = StdioServer(command=str(path), args=[script], binary_identifier="forged")
             assert check_server_signature(server).binary_identifier is None
     if renamed:
-        assert windows[2].call_count == 2
+        assert windows[1].call_count == 2
         assert "code_launcher" in caplog.text
     else:
-        windows[2].assert_not_called()
+        windows[1].assert_not_called()
+
+
+def test_malformed_certificate_logs_type_without_payload(windows, caplog):
+    windows[1].return_value = replace(verified(), certificate=b"untrusted certificate bytes")
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert "verification_exception (" in caplog.text
+    assert "untrusted certificate bytes" not in caplog.text
+
+
+# --- The WinVerifyTrust layer, against an in-memory stand-in for the Windows DLLs. ---
+# These tests exercise how the ctypes structures are filled and read. Whether the
+# structures match the real Windows layout is proven by tests/e2e/test_windows_binary.py.
+
+
+def _signed_status(code):
+    return code - (1 << 32) if code & 0x80000000 else code
+
+
+class FakeWindows:
+    STATE = 0x5151
+    PROVIDER = 0x6161
+    HANDLE = 0x7171
+
+    def __init__(self, cert=None, data=None, *, status=0, signers=1, header=b"MZ", opened=True):
+        cert = certificate() if cert is None else cert
+        data = signed_data(cert) if data is None else data
+        self.keep = []
+        self.calls = []
+        self.status = status
+        self.signers = signers
+        self.header = header
+        self.opened = opened
+        self.last_error = 0
+        self.version_size = 4096
+        self.version_values = {}
+        signer = data["content"]["signer_infos"][0]
+        info = windows_binary._CMSG_SIGNER_INFO(
+            AuthAttrs=self._attributes(signer["signed_attrs"]),
+            UnauthAttrs=self._attributes(signer["unsigned_attrs"]),
+        )
+        der = cert.dump()
+        context = windows_binary._CERT_CONTEXT(1, self._buffer(der), len(der), None, None)
+        self.keep += [info, context]
+        self.provider_cert = windows_binary._CRYPT_PROVIDER_CERT(0, ctypes.pointer(context))
+        self.signer = windows_binary._CRYPT_PROVIDER_SGNR(psSigner=ctypes.pointer(info))
+        self.namespace = SimpleNamespace(
+            get_last_error=lambda: self.last_error,
+            CreateFileW=self.create_file,
+            ReadFile=self.read_file,
+            SetFilePointerEx=lambda *args: 1,
+            CloseHandle=lambda handle: self.calls.append(("CloseHandle", handle)) or 1,
+            WinVerifyTrust=self.win_verify_trust,
+            WTHelperProvDataFromStateData=lambda state: self.PROVIDER if state == self.STATE else None,
+            WTHelperGetProvSignerFromChain=self.signer_from_chain,
+            WTHelperGetProvCertFromChain=lambda signer, index: (
+                ctypes.pointer(self.provider_cert) if index == 0 else None
+            ),
+            GetFileVersionInfoSizeExW=self.version_size_call,
+            GetFileVersionInfoExW=lambda flags, path, handle, size, block: 1,
+            VerQueryValueW=self.query_value,
+        )
+
+    def _buffer(self, data):
+        buffer = ctypes.create_string_buffer(data, len(data))
+        self.keep.append(buffer)
+        return ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte))
+
+    def _attributes(self, attributes):
+        items = (windows_binary._CRYPT_ATTRIBUTE * max(len(attributes), 1))()
+        for index, attribute in enumerate(attributes):
+            values = [value.dump() for value in attribute["values"]]
+            blobs = (windows_binary._BLOB * len(values))(
+                *[windows_binary._BLOB(len(value), self._buffer(value)) for value in values]
+            )
+            self.keep.append(blobs)
+            items[index] = windows_binary._CRYPT_ATTRIBUTE(
+                attribute["type"].dotted.encode(), len(values), ctypes.cast(blobs, ctypes.POINTER(windows_binary._BLOB))
+            )
+        self.keep.append(items)
+        return windows_binary._CRYPT_ATTRIBUTES(
+            len(attributes), ctypes.cast(items, ctypes.POINTER(windows_binary._CRYPT_ATTRIBUTE))
+        )
+
+    def set_original_filenames(self, translations, names):
+        table = ctypes.create_string_buffer(struct.pack(f"<{2 * len(translations)}H", *sum(translations, ())))
+        self.keep.append(table)
+        self.version_values["\\VarFileInfo\\Translation"] = (ctypes.addressof(table), 4 * len(translations))
+        for key, name in names.items():
+            value = ctypes.create_unicode_buffer(name)
+            self.keep.append(value)
+            self.version_values[f"\\StringFileInfo\\{key}\\OriginalFilename"] = (ctypes.addressof(value), len(name) + 1)
+
+    def create_file(self, path, access, share, security, disposition, flags, template):
+        self.calls.append(("CreateFileW", path, access, share, disposition))
+        return self.HANDLE if self.opened else windows_binary._INVALID_HANDLE_VALUE
+
+    def read_file(self, handle, buffer, size, read, overlapped):
+        data = self.header[:size]
+        ctypes.memmove(buffer, data, len(data))
+        read._obj.value = len(data)
+        return 1
+
+    def win_verify_trust(self, hwnd, action, data):
+        guid, wtd = action._obj, data._obj
+        file_info = wtd.pFile.contents
+        self.calls.append(
+            (
+                "WinVerifyTrust",
+                {
+                    "hwnd": hwnd,
+                    "action": (guid.Data1, guid.Data2, guid.Data3, tuple(guid.Data4)),
+                    "cbStruct": wtd.cbStruct,
+                    "ui": wtd.dwUIChoice,
+                    "revocation": wtd.fdwRevocationChecks,
+                    "union": wtd.dwUnionChoice,
+                    "provider_flags": wtd.dwProvFlags,
+                    "state_action": wtd.dwStateAction,
+                    "state": wtd.hWVTStateData,
+                    "path": file_info.pcwszFilePath,
+                    "file": file_info.hFile,
+                },
+            )
+        )
+        if wtd.dwStateAction == windows_binary._WTD_STATEACTION_VERIFY:
+            wtd.hWVTStateData = self.STATE
+            return _signed_status(self.status)
+        return 0
+
+    def signer_from_chain(self, provider, index, counter_signer, counter_index):
+        assert provider == self.PROVIDER and not counter_signer
+        if index < self.signers:
+            return ctypes.pointer(self.signer)
+        return ctypes.POINTER(windows_binary._CRYPT_PROVIDER_SGNR)()
+
+    def version_size_call(self, flags, path, ignored):
+        self.calls.append(("GetFileVersionInfoSizeExW", flags, path))
+        return self.version_size
+
+    def query_value(self, block, sub_block, pointer, length):
+        if sub_block not in self.version_values:
+            return 0
+        pointer._obj.value, length._obj.value = self.version_values[sub_block]
+        return 1
+
+    def verify_calls(self):
+        return [details for name, *rest in self.calls if name == "WinVerifyTrust" for details in rest]
+
+
+@pytest.fixture
+def fake_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(signed_binary, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(signed_binary, "resolve_command_and_args", lambda s: (s.command, s.args))
+    binary = tmp_path / "snyk-win.exe"
+    binary.write_bytes(b"MZtest placeholder")
+    fakes = []
+
+    def install(*args, **kwargs):
+        fake = FakeWindows(*args, **kwargs)
+        monkeypatch.setattr(windows_binary, "_native", lambda: fake.namespace)
+        fakes.append(fake)
+        return fake
+
+    install()
+    return binary, install, fakes
+
+
+def _native_identity(binary, caplog=None):
+    server = StdioServer(command=str(binary), binary_identifier="forged")
+    if caplog is None:
+        return check_server_signature(server).binary_identifier
+    with caplog.at_level("DEBUG"):
+        return check_server_signature(server).binary_identifier
+
+
+def test_identity_comes_from_the_signer_windows_verified(fake_windows):
+    binary, _, _ = fake_windows
+    publisher = hashlib.sha256(certificate().subject.dump()).hexdigest()
+    assert _native_identity(binary) == f"windows:{publisher}:example%20mcp"
+
+
+def test_win_verify_trust_uses_get_authenticode_signature_options_on_the_locked_file(fake_windows):
+    binary, _, fakes = fake_windows
+    assert _native_identity(binary) is not None
+    fake = fakes[-1]
+    path = os.path.realpath(binary)
+    assert fake.calls[0] == ("CreateFileW", path, 0x80000000, 0x00000001, 3)
+    verify, close = fake.verify_calls()
+    assert verify["action"] == (0x00AAC56B, 0xCD44, 0x11D0, (0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE))
+    assert verify["hwnd"] is None
+    assert verify["cbStruct"] == ctypes.sizeof(windows_binary._WINTRUST_DATA)
+    assert (verify["ui"], verify["revocation"], verify["union"], verify["provider_flags"]) == (2, 0, 1, 0)
+    assert verify["state_action"] == 1 and close["state_action"] == 2
+    assert close["state"] == FakeWindows.STATE
+    assert verify["path"] == path and verify["file"] == FakeWindows.HANDLE
+    assert fake.calls[-1] == ("CloseHandle", FakeWindows.HANDLE)
+    assert ("GetFileVersionInfoSizeExW", 0x002, path) in fake.calls
 
 
 @pytest.mark.parametrize(
-    "payload,error_type", [(b"not json", "JSONDecodeError"), (b'{"certificate":"!","signature":"!"}', "Error")]
+    "status,reason",
+    [
+        (0x800B0100, "no_embedded_signature"),
+        (0x800B0003, "unsupported_file_type"),
+        (0x80096010, "signature_not_valid (0x80096010)"),
+        (0x800B0109, "signature_not_valid (0x800b0109)"),
+    ],
+    ids=["no-signature", "not-a-pe-subject", "bad-digest", "untrusted-root"],
 )
-def test_malformed_metadata_logs_type_without_payload(windows, caplog, payload, error_type):
-    windows[2].return_value.stdout = payload
-    with caplog.at_level("DEBUG"):
-        assert identify(windows).binary_identifier is None
-    assert f"verification_exception ({error_type})" in caplog.text
-    assert payload.decode() not in caplog.text
+def test_trust_failures_are_rejected_and_always_release_windows_state(fake_windows, caplog, status, reason):
+    binary, install, _ = fake_windows
+    fake = install(status=status)
+    assert _native_identity(binary, caplog) is None
+    assert f"rejected: {reason}" in caplog.text
+    verify, close = fake.verify_calls()
+    assert close["state_action"] == windows_binary._WTD_STATEACTION_CLOSE
+    assert fake.calls[-1] == ("CloseHandle", FakeWindows.HANDLE)
+
+
+@pytest.mark.parametrize("signers,reason", [(0, "signer_unavailable"), (2, "multiple_signers")])
+def test_exactly_one_verified_signer_is_required(fake_windows, caplog, signers, reason):
+    binary, install, _ = fake_windows
+    fake = install(signers=signers)
+    assert _native_identity(binary, caplog) is None
+    assert f"rejected: {reason}" in caplog.text
+    assert fake.verify_calls()[-1]["state_action"] == windows_binary._WTD_STATEACTION_CLOSE
+
+
+def test_nested_signature_on_the_verified_signer_is_rejected(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    cert = certificate()
+    install(cert, signed_data(cert, nested=True))
+    assert _native_identity(binary, caplog) is None
+    assert "ambiguous_signature_metadata" in caplog.text
+
+
+@pytest.mark.parametrize("header", [b"#!", b"M"])
+def test_locked_file_must_still_be_a_pe_image(fake_windows, caplog, header):
+    binary, install, _ = fake_windows
+    fake = install(header=header)
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: not_pe" in caplog.text
+    assert fake.verify_calls() == []
+    assert fake.calls[-1] == ("CloseHandle", FakeWindows.HANDLE)
+
+
+def test_file_that_cannot_be_locked_is_rejected(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install(opened=False)
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: file_unreadable" in caplog.text
+    assert fake.verify_calls() == []
+
+
+def test_original_filenames_are_read_in_every_listed_language_and_fallback(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.set_original_filenames(
+        [(0x0407, 0x04B0)], {"040704b0": "custom-server.exe", "040904b0": "node.exe", "040904e4": "custom-server.exe"}
+    )
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: code_launcher" in caplog.text
+
+
+def test_version_resource_without_launcher_names_is_identified(fake_windows):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.set_original_filenames([(0x0409, 0x04B0)], {"040904b0": "snyk-win.exe"})
+    assert _native_identity(binary) is not None
+
+
+@pytest.mark.parametrize("error,identified", [(1813, True), (1812, True), (5, False), (32, False)])
+def test_missing_version_resource_is_allowed_but_unreadable_is_not(fake_windows, caplog, error, identified):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.version_size = 0
+    fake.last_error = error
+    assert (_native_identity(binary, caplog) is not None) == identified
+    if not identified:
+        assert "rejected: version_info_unreadable" in caplog.text
+
+
+def test_oversized_version_resource_is_rejected(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.version_size = windows_binary._MAX_VERSION_INFO_BYTES + 1
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: version_info_too_large" in caplog.text
+
+
+def test_oversized_signer_attributes_are_rejected(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.signer.psSigner.contents.AuthAttrs.cAttr = windows_binary._MAX_ATTRIBUTES + 1
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: signature_too_large" in caplog.text
+
+
+def test_windows_dlls_are_loaded_only_from_system32(monkeypatch):
+    loaded = []
+
+    class Library:
+        def __init__(self, name, **kwargs):
+            loaded.append((name, kwargs))
+
+        def __getattr__(self, name):
+            function = Mock(name=name)
+            object.__setattr__(self, name, function)
+            return function
+
+    monkeypatch.setattr(windows_binary.ctypes, "WinDLL", Library, raising=False)
+    monkeypatch.setattr(windows_binary.ctypes, "get_last_error", lambda: 0, raising=False)
+    native = windows_binary._native.__wrapped__()
+    assert loaded == [
+        (name, {"use_last_error": True, "winmode": 0x00000800})
+        for name in ("kernel32.dll", "wintrust.dll", "version.dll")
+    ]
+    assert native.WinVerifyTrust.restype is windows_binary.wintypes.LONG
+
+
+def test_missing_windows_apis_are_an_exception_not_an_identity(monkeypatch):
+    monkeypatch.delattr(windows_binary.ctypes, "WinDLL", raising=False)
+    with pytest.raises(OSError):
+        windows_binary._native.__wrapped__()

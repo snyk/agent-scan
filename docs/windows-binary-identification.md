@@ -2,8 +2,11 @@
 
 Agent Scan can identify a directly launched Windows PE executable from its
 Authenticode signature without executing the server. It verifies the signature
-with Windows PowerShell, then reads the publisher and the signed program
-description (`SpcSpOpusInfo`). The executable's filename is not proof of identity.
+with [`WinVerifyTrust`](https://learn.microsoft.com/en-us/windows/win32/api/wintrust/nf-wintrust-winverifytrust),
+the API behind `Get-AuthenticodeSignature`, then reads the publisher and the signed
+program description (`SpcSpOpusInfo`) from the signer Windows verified. Agent Scan
+does not parse the PE file or the signature bytes itself. The executable's filename
+is not proof of identity.
 
 This covers Snyk CLI releases whose top-level PE file has no version resource:
 their signed description is `Snyk CLI`. Reading `FileVersionInfo.ProductName`
@@ -42,39 +45,42 @@ on a particular machine still depends on Windows successfully validating it.
 
 ## Verification boundaries
 
-- Locate system Windows PowerShell and its module directory using
-  [`GetSystemDirectoryW`](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw)
-  and [`GetSystemWindowsDirectoryW`](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemwindowsdirectoryw),
-  loading `kernel32.dll` from the Windows system directory. Never select the
-  verifier through the parent `SYSTEMROOT`, `WINDIR` or `PATH`; set the child
-  `SYSTEMROOT` and `WINDIR` from the API result. A failed or invalid directory
-  lookup leaves the binary unidentified. Never load a user profile. Close verifier
-  stdin and suppress its console window so hook hosts cannot leave it waiting for input. Disable module
-  auto-loading, explicitly import Security and Utility from `$PSHOME`, and call
-  their cmdlets by module-qualified names. Keep profile/cache variables such as
-  `LOCALAPPDATA`, `APPDATA` and `USERPROFILE` out of the verifier environment.
-- Pass the target path as environment data, with `-LiteralPath`, not script text.
-  Server environment variables are not forwarded.
-- Keep a read handle open that denies writing and deletion while extracting
-  metadata and calling the verifier. `Get-AuthenticodeSignature` still reopens
-  the path; this is not verification through the same handle. Accept only a
-  `Valid` embedded Authenticode signature.
-- Bound the certificate table to 256 KiB and the verifier to 15 seconds. Missing
-  PowerShell, trust failures, malformed metadata and timeouts leave the binary
-  unidentified without aborting discovery.
-- Require exactly one embedded certificate record, one signer and one signed
-  description, bound to the certificate Windows verified. Nested signatures and
-  Windows catalog-file signatures are currently unsupported and fail closed.
+- Call `WinVerifyTrust` in-process with the Authenticode policy
+  (`WINTRUST_ACTION_GENERIC_VERIFY_V2`) and the same options
+  `Get-AuthenticodeSignature` uses: no UI, no extra revocation or provider flags,
+  and a file input. Accept only a zero (trusted) result for the embedded signature;
+  Windows catalog signatures are not consulted and leave the file unidentified.
+- Load `kernel32.dll`, `wintrust.dll` and `version.dll` only from System32
+  (`LOAD_LIBRARY_SEARCH_SYSTEM32`), never from the current directory, `PATH` or a
+  parent `SYSTEMROOT`. Nothing is launched and no environment is forwarded.
+- Open the file once with read access and read sharing only, so it cannot be
+  written, renamed or deleted, and pass that handle to `WinVerifyTrust`. Read the
+  signer certificate and its signed attributes from the verification state with
+  `WTHelperProvDataFromStateData`, `WTHelperGetProvSignerFromChain` and
+  `WTHelperGetProvCertFromChain`, so the metadata always belongs to the signature
+  Windows accepted. Always release that state with `WTD_STATEACTION_CLOSE`.
+- Require exactly one signer and exactly one signed description. Files whose
+  verified signer carries a nested signature remain unidentified until we decide
+  which signature should name them. Bound signer data to 256 KiB, 64 attributes
+  and the version resource to 1 MiB.
+- Run verification on a worker thread bounded to 15 seconds, because chain
+  building and revocation can wait on the network. Trust failures, malformed
+  metadata, unavailable APIs and timeouts leave the binary unidentified without
+  aborting discovery.
 - Exclude known code launchers such as Node, Python and PowerShell, including
   Windows executable suffixes. Also check the verified original filename when
-  present, so renaming `node.exe` does not identify the script it launches.
+  present, so renaming `node.exe` does not identify the script it launches. The
+  version resource is read from the locked file itself (`FILE_VER_GET_NEUTRAL`),
+  in every listed language plus the usual US-English fallbacks; any launcher name
+  rejects the file. A missing resource is allowed, an unreadable one is not.
   Windows also excludes `py`, `pyw`, `pythonw` and `wsl`, including renamed copies
   whose verified original filename names one of these hosts. These additional
   exclusions do not change macOS behavior.
 - Clear supplied or previous identifiers on every platform before verification.
   macOS uses `codesign` but rejects the reserved `windows:` identifier prefix;
   Linux remains unsupported. The upload field remains compatible.
-- Reject missing files, directories and non-`MZ` files before starting PowerShell.
+- Reject missing files, directories and non-`MZ` files before calling Windows, and
+  check `MZ` again through the locked handle so signed scripts never qualify.
   Within a discovery run, reuse the verdict for the same resolved path across
   client configurations and nested local/remote phases. Failures remain failures.
   Discard all verdicts when that run exits, including on an exception. The next
@@ -90,22 +96,23 @@ on a particular machine still depends on Windows successfully validating it.
   Ordinary non-ASCII names are supported. No NFC/NFKC normalization is applied;
   the existing case-folding and URL encoding still form the identity.
 - Trust uses the machine's configured roots, including enterprise roots.
-  Revocation and expiry follow `Get-AuthenticodeSignature`'s Windows policy.
+  Revocation and expiry follow the same Windows policy as `Get-AuthenticodeSignature`.
   A valid RFC 3161 timestamp can keep a signature valid after the signing
   certificate expires; it does not bypass other trust checks. See
   [Microsoft's Authenticode timestamp guidance](https://learn.microsoft.com/en-us/windows/win32/seccrypto/time-stamping-authenticode-signatures).
-- Planned follow-up: in-process `WinVerifyTrust`, verifying and reading metadata
-  through one file handle without PowerShell, to reduce startup cost, timeouts
-  and the separate-reads gap.
 - Debug logs include fixed rejection reasons (for example `verifier_timeout`,
-  `verifier_unavailable`, `no_embedded_signature` or `signature_not_valid`).
-  Verifier stdout, stderr and the script are not included in error logs.
-  PowerShell emits UTF-8 so non-ASCII metadata can be decoded.
+  `no_embedded_signature`, `signature_not_valid (0x80096010)` with the Windows
+  error code, `multiple_signers` or `code_launcher`). Exception text and signature
+  contents are not logged.
 
 ## Validation
 
 `tests/unit/test_windows_binary.py` exercises the public signature-check entry
-point with synthetic ASN.1 data and a mocked native verifier. It also exercises
+point with synthetic ASN.1 data and a mocked native verifier. An in-memory
+stand-in for the Windows DLLs exercises how the ctypes structures are filled and
+read: the `WinVerifyTrust` options, the locked handle, state release on every
+path, signer counts, nested signatures, version-resource languages and limits.
+Only the native Windows tests prove the structures match Windows. It also exercises
 configuration discovery and serialization. Pipeline tests cover one verification
 per path per run, separate paths, failure/recovery across runs, and cleanup after
 a discovery exception. Mocked tests cover environment exclusions and Unicode
@@ -120,19 +127,19 @@ three attempts; partial downloads are discarded and only a hash-verified file
 enters the cache. Digest mismatches and size-limit failures are not retried. It then modifies a covered byte and
 requires verification to reject it. The test never launches the downloaded
 executable. Additional native tests cover an unsigned PE, a command shim, Node,
-a catalog-only Notepad when present, and verification with an open parent stdin
-pipe. A native regression also poisons the parent `SYSTEMROOT` and `WINDIR`
-and requires identification to keep using the system verifier. Tests copy the
+a renamed Node, a catalog-only Notepad when present, and verification with an open
+parent stdin pipe. Native regressions poison the parent `SYSTEMROOT` and `WINDIR`,
+and plant fake `wintrust.dll` and `version.dll` in a child process's current
+directory and `PATH`; identification must still succeed. Tests copy the
 cached release before changing it. They run in the existing
 Windows CI job and skip on other platforms. Assertions on the native verified
 path include DEBUG rejection reasons and verification duration, including logs
 from the child used by the open-stdin test.
 
-Windows CI showed module auto-loading made `ConvertTo-Json` take about
-18–26 seconds. The verifier therefore disables auto-loading and explicitly
-imports Security and Utility from `$PSHOME`. With those imports, the slowest
-measured full verification took 4.5 seconds; the production timeout remains
-15 seconds.
+An earlier version verified through a Windows PowerShell child process, which took
+1.4–4.5 seconds per binary (and 18–26 seconds before module auto-loading was
+disabled). Calling `WinVerifyTrust` directly removes that process; the 15-second
+bound remains for network-dependent chain and revocation checks.
 
 For a real Windows check, supply a trusted, independently obtained Snyk release:
 
