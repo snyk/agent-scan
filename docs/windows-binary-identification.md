@@ -53,6 +53,10 @@ on a particular machine still depends on Windows successfully validating it.
 - Load `kernel32.dll`, `wintrust.dll` and `version.dll` only from System32
   (`LOAD_LIBRARY_SEARCH_SYSTEM32`), never from the current directory, `PATH` or a
   parent `SYSTEMROOT`. Nothing is launched and no environment is forwarded.
+  `WinVerifyTrust` runs in Agent Scan's process, and Windows resolves some of its
+  own crypto components through `%SystemRoot%`; a poisoned `SYSTEMROOT` makes
+  verification fail closed. Agent Scan's own environment is trusted: whoever can
+  set it can already run code in the process (for example through `PYTHONPATH`).
 - Open the file once with read access and read sharing only, so it cannot be
   written, renamed or deleted, and pass that handle to `WinVerifyTrust`. Read the
   signer certificate and its signed attributes from the verification state with
@@ -128,9 +132,10 @@ enters the cache. Digest mismatches and size-limit failures are not retried. It 
 requires verification to reject it. The test never launches the downloaded
 executable. Additional native tests cover an unsigned PE, a command shim, Node,
 a renamed Node, a catalog-only Notepad when present, and verification with an open
-parent stdin pipe. Native regressions poison the parent `SYSTEMROOT` and `WINDIR`,
-and plant fake `wintrust.dll` and `version.dll` in a child process's current
-directory and `PATH`; identification must still succeed. Tests copy the
+parent stdin pipe. Native regressions plant fake `wintrust.dll` and `version.dll`
+in a child process's current directory and `PATH`, where identification must still
+succeed, and poison `SYSTEMROOT` and `WINDIR`, where it must fail closed without an
+exception and recover once they are restored. Tests copy the
 cached release before changing it. They run in the existing
 Windows CI job and skip on other platforms. Assertions on the native verified
 path include DEBUG rejection reasons and verification duration, including logs

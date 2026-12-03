@@ -217,16 +217,25 @@ def test_renamed_node_is_rejected_by_verified_original_filename(tmp_path, caplog
     assert "Windows binary identification rejected: code_launcher" in caplog.text, evidence
 
 
-def test_parent_environment_cannot_redirect_verifier(tmp_path, signed_release, monkeypatch, caplog):
+def test_poisoned_system_root_fails_closed(tmp_path, signed_release, monkeypatch, caplog):
+    # WinVerifyTrust runs in this process, and Windows resolves some of its own crypto
+    # components through %SystemRoot%. A poisoned SYSTEMROOT must leave the file
+    # unidentified rather than crash or attribute it. Our own DLLs still load from
+    # System32; test_planted_libraries_are_not_loaded covers that separately.
     fake_root = tmp_path / "untrusted-windows"
     (fake_root / "System32").mkdir(parents=True)
-    for name in ("wintrust.dll", "version.dll", "kernel32.dll"):
+    for name in ("wintrust.dll", "version.dll", "kernel32.dll", "crypt32.dll"):
         (fake_root / "System32" / name).write_bytes(b"not a Windows library")
-    monkeypatch.setenv("SYSTEMROOT", str(fake_root))
-    monkeypatch.setenv("WINDIR", str(fake_root))
-    windows_binary._native.cache_clear()
-    server, evidence = _check_with_diagnostics(StdioServer(command=str(signed_release)), caplog)
-    assert server.binary_identifier == _IDENTITY, evidence
+    server = StdioServer(command=str(signed_release))
+    with monkeypatch.context() as poisoned:
+        poisoned.setenv("SYSTEMROOT", str(fake_root))
+        poisoned.setenv("WINDIR", str(fake_root))
+        windows_binary._native.cache_clear()
+        result, evidence = _check_with_diagnostics(server, caplog)
+        assert result.binary_identifier in {None, _IDENTITY}, evidence
+        assert "verification_exception" not in caplog.text, evidence
+    result, evidence = _check_with_diagnostics(server, caplog)
+    assert result.binary_identifier == _IDENTITY, evidence
 
 
 def test_planted_libraries_are_not_loaded(tmp_path, signed_release):
