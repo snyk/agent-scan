@@ -1,6 +1,7 @@
 import asyncio
 import getpass
 import gzip
+import html
 import logging
 import os
 import ssl
@@ -240,6 +241,42 @@ async def _response_detail(response: aiohttp.ClientResponse) -> str | None:
     return detail if isinstance(detail, str) and detail else None
 
 
+_FIREWALL_DENIED_MARKER = "<h1>access denied</h1>"
+_FIREWALL_REFERENCE_MARKER = "reference&#32;&#35;"
+
+
+def _firewall_block_error_id(status: int, body: str) -> str | None:
+    """Error ID of a web application firewall deny page, "unknown" if missing, None if not a block."""
+    lowered = body.lower()
+    if status != 403 or _FIREWALL_DENIED_MARKER not in lowered:
+        return None
+    start = lowered.find(_FIREWALL_REFERENCE_MARKER)
+    if start < 0:
+        return "unknown"
+    raw = body[start + len(_FIREWALL_REFERENCE_MARKER) :].split("<", 1)[0]
+    return html.unescape(raw).strip() or "unknown"
+
+
+async def _firewall_block_from_response(response: aiohttp.ClientResponse) -> str | None:
+    """If the firewall blocked the request, print why and return a short error, else None."""
+    if response.status != 403:
+        return None
+    try:
+        body = await response.text()
+    except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
+        return None
+    error_id = _firewall_block_error_id(response.status, body) if isinstance(body, str) else None
+    if error_id is None:
+        return None
+    rich.print(
+        "[bold red]The scan upload was blocked by Snyk's web application firewall. "
+        "Content in a scanned skill or MCP server can look like an attack and trigger this. "
+        f"Please contact Snyk support and share this error ID: {escape(error_id)}[/bold red]",
+        file=sys.stderr,
+    )
+    return f"Scan upload blocked by Snyk's web application firewall (error ID: {error_id})."
+
+
 async def _submit_async_analysis(
     async_url: str,
     payload: ScanRequest,
@@ -309,6 +346,8 @@ async def _submit_async_analysis(
                         )
                         logger.error(error_text)
                         return False, error_text, None
+                    if firewall_block := await _firewall_block_from_response(response):
+                        return False, firewall_block, None
                     if response.status < 500:
                         # Deterministic client error (e.g. 400/403): retrying won't help.
                         detail = await _response_detail(response) or response.reason
@@ -718,6 +757,8 @@ async def analyze_machine(
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=180),
                 ) as response:
+                    if firewall_block := await _firewall_block_from_response(response):
+                        return _analysis_error_response(payload, firewall_block)
                     response.raise_for_status()
                     if response.status == 200:
                         response_data = ScanResponse.model_validate_json(await response.text())
