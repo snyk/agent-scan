@@ -38,6 +38,7 @@ from agent_scan.models.mcp import RemoteServer, ServerSignature, StdioServer
 from agent_scan.models.skill import SkillFile
 from agent_scan.verify_api import (
     AgentScanConfig,
+    _firewall_block_error_id,
     _submit_async_analysis,
     agent_scan_config_url,
     analyze_machine,
@@ -939,6 +940,52 @@ def _make_get_session_seq(get_cms):
     return mock_session
 
 
+FIREWALL_DENY_PAGE = """<HTML><HEAD>
+<TITLE>Access Denied</TITLE>
+</HEAD><BODY>
+<H1>Access Denied</H1>
+
+You don't have permission to access "http&#58;&#47;&#47;api&#46;snyk&#46;io&#47;hidden&#47;agent&#45;scan&#47;async&#47;analysis&#63;" on this server.<P>
+Reference&#32;&#35;18&#46;56ca3017&#46;1796226924&#46;961a4c9d
+<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46;net&#47;18&#46;56ca3017&#46;1796226924&#46;961a4c9d</P>
+</BODY>
+</HTML>
+"""
+
+
+FIREWALL_ERROR_ID = "18.56ca3017.1796226924.961a4c9d"
+FIREWALL_SHORT_ERROR = f"Scan upload blocked by Snyk's web application firewall (error ID: {FIREWALL_ERROR_ID})."
+FIREWALL_PRINTED = (
+    "The scan upload was blocked by Snyk's web application firewall. "
+    "Content in a scanned skill or MCP server can look like an attack and trigger this. "
+    f"Please contact Snyk support and share this error ID: {FIREWALL_ERROR_ID}"
+)
+
+
+def _stderr_text(capsys) -> str:
+    """Captured stderr with Rich line wrapping undone."""
+    return " ".join(capsys.readouterr().err.split())
+
+
+class TestFirewallBlockErrorId:
+    def test_deny_page_gives_error_id(self):
+        assert _firewall_block_error_id(403, FIREWALL_DENY_PAGE) == FIREWALL_ERROR_ID
+
+    def test_deny_page_without_reference_says_unknown(self):
+        assert _firewall_block_error_id(403, "<html><h1>Access Denied</h1></html>") == "unknown"
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (403, '{"detail": "Access denied for tenant"}'),
+            (500, FIREWALL_DENY_PAGE),
+            (403, ""),
+        ],
+    )
+    def test_other_responses_are_not_firewall_blocks(self, status, body):
+        assert _firewall_block_error_id(status, body) is None
+
+
 def _make_post_session(*, status=202, post_exc=None, json_data=None, reason="Reason"):
     """A mock ClientSession whose ``.post(...)`` yields a response with the given status."""
     mock_session = MagicMock()
@@ -1422,6 +1469,22 @@ class TestSubmitAsyncAnalysis:
         assert error_text == "The analysis server returned an error for your request: 403 - Tenant is not entitled"
 
     @pytest.mark.asyncio
+    async def test_firewall_block_prints_message_with_error_id(self, capsys):
+        payload = MagicMock()
+        payload.model_dump_json.return_value = "{}"
+
+        with patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_cls:
+            session = _make_post_session(status=403, reason="Forbidden")
+            session.post.return_value.__aenter__.return_value.text = AsyncMock(return_value=FIREWALL_DENY_PAGE)
+            mock_cls.return_value = session
+            success, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+
+        assert not success
+        assert error_text == FIREWALL_SHORT_ERROR
+        assert FIREWALL_PRINTED in _stderr_text(capsys)
+        session.post.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_4xx_falls_back_to_reason_without_detail(self):
         payload = MagicMock()
         payload.model_dump_json.return_value = "{}"
@@ -1764,6 +1827,48 @@ class TestAnalyzeMachineAsyncRouting:
         assert call[0][0] == self._ANALYSIS_URL
         assert call[1]["headers"]["X-Push-Key"] == "push-abc"
         assert result == ScanResponse(scan_path_responses=[ScanPathResponse(path="/test/path")])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("push_key", "snyk_token", "url_part"),
+        [("push-abc", None, "/hidden/mcp-scan/analysis-machine"), (None, "snyk-tok-123", "/cli/analysis-machine")],
+        ids=["push_key", "cli_snyk_token"],
+    )
+    async def test_sync_firewall_block_prints_message(self, capsys, monkeypatch, push_key, snyk_token, url_part):
+        if snyk_token:
+            monkeypatch.setenv("SNYK_TOKEN", snyk_token)
+        else:
+            monkeypatch.delenv("SNYK_TOKEN", raising=False)
+        inspected_paths = [InspectedPath(path="/test/path")]
+        session = _make_sync_ok_session()
+        response = session.post.return_value.__aenter__.return_value
+        response.status = 403
+        response.text = AsyncMock(return_value=FIREWALL_DENY_PAGE)
+
+        with (
+            patch(
+                "agent_scan.verify_api.fetch_agent_scan_config",
+                new_callable=AsyncMock,
+                return_value=AgentScanConfig(async_analysis_enabled=False),
+            ),
+            patch("agent_scan.verify_api.aiohttp.ClientSession", return_value=session),
+        ):
+            result = await analyze_machine(
+                inspected_paths=inspected_paths,
+                analysis_url=self._ANALYSIS_URL,
+                identifier=None,
+                push_key=push_key,
+            )
+
+        error = result.scan_path_responses[0].error
+        assert error is not None
+        assert error.message == FIREWALL_SHORT_ERROR
+        response.raise_for_status.assert_not_called()
+        session.post.assert_called_once()
+        assert url_part in session.post.call_args[0][0]
+        printed = _stderr_text(capsys)
+        assert FIREWALL_PRINTED in printed
+        assert f"Scan failed: {FIREWALL_SHORT_ERROR}" in printed
 
     @pytest.mark.asyncio
     async def test_show_analysis_results_skips_async_check_even_with_push_key(self):
