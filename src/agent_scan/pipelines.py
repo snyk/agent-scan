@@ -475,6 +475,7 @@ async def inspect_analyze_push_pipeline(
         show_analysis_results=analyze_args.show_analysis_results,
         agent_scan_config=analyze_args.agent_scan_config,
         machine_auth=analyze_args.machine_auth,
+        home_dirs=[home for home, _user in get_readable_home_directories(all_users=inspect_args.all_users)],
     )
 
     return response
