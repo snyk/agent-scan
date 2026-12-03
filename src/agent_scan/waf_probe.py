@@ -42,12 +42,11 @@ def _say(message: str) -> None:
 
 
 def _reference(body: str, headers: dict[str, str]) -> str:
-    if "akamai-grn" in headers:
-        return headers["akamai-grn"]
+    """The `18.…` reference Akamai's error decoder accepts, else the GRN header."""
     marker = "Reference&#32;&#35;"
     if marker in body:
         return body.split(marker, 1)[1].split("<", 1)[0].strip().replace("&#46;", ".")
-    return "-"
+    return headers.get("akamai-grn", "-")
 
 
 async def _send(session: aiohttp.ClientSession, url: str, request: ScanRequest) -> ProbeResult:

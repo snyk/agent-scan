@@ -12,7 +12,8 @@ DENY_PAGE = "<HTML>Access Denied Reference&#32;&#35;18&#46;abc</HTML>"
 async def _fake_edge(request: web.Request) -> web.Response:
     assert request.headers["Content-Encoding"] == "gzip"
     if "EVIL" in await request.text():
-        return web.Response(status=403, text=DENY_PAGE, headers={"Server": "AkamaiGHost"}, content_type="text/html")
+        headers = {"Server": "AkamaiGHost", "Akamai-GRN": "0.abc"}
+        return web.Response(status=403, text=DENY_PAGE, headers=headers, content_type="text/html")
     return web.json_response({"detail": "Unauthorized"}, status=401)
 
 
