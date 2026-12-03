@@ -1167,6 +1167,9 @@ def _install_hooks(
         rich.print(f"[green]\u2713[/green]  {label} {scope} hook integration up to date")
     rich.print(f"   Config:     [dim]{config_path}[/dim]")
     rich.print(f"   Script:     [dim]{dest_path}[/dim]")
+    if not env_mode:
+        # Printed even when the file was left unchanged, which writes no "Wrote ..." line.
+        rich.print(f"   Settings:   [dim]{guard_config_path}[/dim]")
     if machine_identity is not None:
         rich.print(f"   Remote URL: [dim]{machine_identity.base_url}[/dim]")
         rich.print(f"   Auth:       [yellow]Machine identity (tenant {machine_identity.tenant_id})[/yellow]")

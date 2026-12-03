@@ -6092,6 +6092,38 @@ class TestInstallHooksOrchestration:
         self._call(tmp_path, minted=False, config_exists=True)
         assert any("up to date" in m for m in self._print_messages(ctx))
 
+    def test_summary_shows_the_guard_config_path_when_nothing_changed(self, ctx, tmp_path):
+        # The guard configuration is unchanged, so no "Wrote guard configuration" line is printed.
+        ctx["write"].return_value = False
+        ctx["write_guard_config"].return_value = False
+        config = self._call(tmp_path, minted=False, config_exists=True)
+        messages = self._print_messages(ctx)
+        assert any("up to date" in m for m in messages)
+        expected = str(guard_module._guard_config_path(config))
+        assert any(m.startswith("   Settings:") and expected in m for m in messages)
+
+    def test_summary_shows_no_guard_config_path_in_env_mode(self, ctx, tmp_path):
+        config = tmp_path / "config.json"
+        config.write_text("{}")
+        _install_hooks(
+            "claude",
+            "claude-code",
+            "pk-test",
+            "https://api.snyk.io",
+            config,
+            "user",
+            "Claude Code",
+            False,
+            "tid-1",
+            "snyk-tok",
+            "machine-1",
+            machine_serial="",
+            env_placeholders={"PUSH_KEY": "SNYK_PUSH_KEY"},
+        )
+        messages = self._print_messages(ctx)
+        assert any(m.startswith("   Values:") for m in messages)
+        assert not any(m.startswith("   Settings:") for m in messages)
+
 
 # ===================================================================
 # _send_test_event: hooks_script payload
