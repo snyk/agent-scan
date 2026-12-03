@@ -219,6 +219,35 @@ class TestUploadSkills:
         assert result.skill_errors == {(0, 0): reason}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, url, reason",
+        [
+            ("POST", f"{_BASE}?version=2024-10-15", "upload_error"),
+            ("PATCH", f"{_BASE}/{_REVISION_ID}?version=2024-10-15", "seal_error"),
+        ],
+        ids=["create", "seal"],
+    )
+    async def test_unparseable_success_body_fails_without_raising(self, tmp_path, method, url, reason):
+        """For example a proxy's HTML page with a 200."""
+        request = _request(_skill(str(tmp_path / ".claude/skills/x"), "SKILL.md"))
+        session = _Session()
+        respond = session.request
+
+        def request_with_html(m, u, headers, **kwargs):
+            response = respond(m, u, headers, **kwargs)
+            if (m, u) == (method, url):
+                response.json = AsyncMock(side_effect=json.JSONDecodeError("Expecting value", "<html>", 0))
+            return response
+
+        session.request = request_with_html
+
+        result = await upload_skills(request, _credential(), session, [tmp_path])
+
+        assert (result.status, result.reason, result.revision_id) == ("failed", reason, None)
+        assert result.skill_errors == {(0, 0): reason}
+        assert [c[0] for c in session.calls].count(method) == 1
+
+    @pytest.mark.asyncio
     async def test_server_error_is_retried(self, tmp_path):
         request = _request(_skill(str(tmp_path / ".claude/skills/x"), "SKILL.md"))
         session = _Session({("POST", f"{_BASE}?version=2024-10-15"): [503, 201]})

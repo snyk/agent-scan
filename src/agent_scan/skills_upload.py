@@ -209,7 +209,13 @@ async def _send(
                         f"{step}: {response.status} (snyk-request-id={response.headers.get('snyk-request-id', '-')})",
                         "dim",
                     )
-                    return await response.json(content_type=None) if response.status != 204 else None
+                    if response.status == 204:
+                        return None
+                    try:
+                        return await response.json(content_type=None)
+                    except ValueError as e:
+                        _say(f"{step}: unparseable response body", "red")
+                        raise _UploadFailed(failure) from e
                 _say(f"{tag} failed: {await _error_detail(response)}")
                 try:
                     if await auth_retry.should_retry(response.status):
