@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from asn1crypto import cms, keys, x509
+from asn1crypto import cms, core, keys, x509
 
 from agent_scan import signed_binary, windows_binary
 from agent_scan.models import StdioServer
@@ -479,7 +479,22 @@ class FakeWindows:
     PROVIDER = 0x6161
     HANDLE = 0x7171
 
-    def __init__(self, cert=None, data=None, *, status=0, signers=1, header=b"MZ", opened=True):
+    MODULE = 0x9191
+
+    def __init__(
+        self,
+        cert=None,
+        data=None,
+        *,
+        status=0,
+        signers=1,
+        header=b"MZ",
+        opened=True,
+        padding=b"",
+        entries=1,
+        certificate_type=0x0002,
+        mui=False,
+    ):
         cert = certificate() if cert is None else cert
         data = signed_data(cert) if data is None else data
         self.keep = []
@@ -491,6 +506,14 @@ class FakeWindows:
         self.last_error = 0
         self.version_size = 4096
         self.version_values = {}
+        self.verify_error = None
+        self.mui = mui
+        self.entries = entries
+        signature = data.dump() + padding
+        self.entry = struct.pack("<IHH", 8 + len(signature), 0x0200, certificate_type) + signature
+        self.provider = windows_binary._CRYPT_PROVIDER_DATA(
+            cbStruct=ctypes.sizeof(windows_binary._CRYPT_PROVIDER_DATA), csSigners=signers
+        )
         signer = data["content"]["signer_infos"][0]
         info = windows_binary._CMSG_SIGNER_INFO(
             AuthAttrs=self._attributes(signer["signed_attrs"]),
@@ -508,7 +531,11 @@ class FakeWindows:
             SetFilePointerEx=lambda *args: 1,
             CloseHandle=lambda handle: self.calls.append(("CloseHandle", handle)) or 1,
             WinVerifyTrust=self.win_verify_trust,
-            WTHelperProvDataFromStateData=lambda state: self.PROVIDER if state == self.STATE else None,
+            WTHelperProvDataFromStateData=lambda state: (
+                ctypes.pointer(self.provider)
+                if state == self.STATE
+                else ctypes.POINTER(windows_binary._CRYPT_PROVIDER_DATA)()
+            ),
             WTHelperGetProvSignerFromChain=self.signer_from_chain,
             WTHelperGetProvCertFromChain=lambda signer, index: (
                 ctypes.pointer(self.provider_cert) if index == 0 else None
@@ -516,6 +543,14 @@ class FakeWindows:
             GetFileVersionInfoSizeExW=self.version_size_call,
             GetFileVersionInfoExW=lambda flags, path, handle, size, block: 1,
             VerQueryValueW=self.query_value,
+            LoadLibraryExW=lambda path, reserved, flags: self.calls.append(("LoadLibraryExW", path, flags))
+            or self.MODULE,
+            FindResourceW=lambda module, name, kind: 1
+            if (module, name, kind, self.mui) == (self.MODULE, 1, 222, True)
+            else None,
+            FreeLibrary=lambda module: self.calls.append(("FreeLibrary", module)) or 1,
+            ImageEnumerateCertificates=self.enumerate_certificates,
+            ImageGetCertificateData=self.certificate_data,
         )
 
     def _buffer(self, data):
@@ -581,14 +616,30 @@ class FakeWindows:
         )
         if wtd.dwStateAction == windows_binary._WTD_STATEACTION_VERIFY:
             wtd.hWVTStateData = self.STATE
+            if self.verify_error is not None:
+                raise self.verify_error
             return _signed_status(self.status)
         return 0
 
     def signer_from_chain(self, provider, index, counter_signer, counter_index):
-        assert provider == self.PROVIDER and not counter_signer
+        assert ctypes.addressof(provider.contents) == ctypes.addressof(self.provider) and not counter_signer
         if index < self.signers:
             return ctypes.pointer(self.signer)
         return ctypes.POINTER(windows_binary._CRYPT_PROVIDER_SGNR)()
+
+    def enumerate_certificates(self, handle, type_filter, count, indices, index_count):
+        assert (handle, type_filter) == (self.HANDLE, 0x00FF)
+        count._obj.value = self.entries
+        return 1
+
+    def certificate_data(self, handle, index, buffer, required):
+        assert (handle, index) == (self.HANDLE, 0)
+        if buffer is None or required._obj.value < len(self.entry):
+            required._obj.value = len(self.entry)
+            return 0
+        ctypes.memmove(buffer, self.entry, len(self.entry))
+        required._obj.value = len(self.entry)
+        return 1
 
     def version_size_call(self, flags, path, ignored):
         self.calls.append(("GetFileVersionInfoSizeExW", flags, path))
@@ -683,6 +734,112 @@ def test_exactly_one_verified_signer_is_required(fake_windows, caplog, signers, 
     assert fake.verify_calls()[-1]["state_action"] == windows_binary._WTD_STATEACTION_CLOSE
 
 
+def test_signer_count_comes_from_provider_data_not_a_helper_null(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install(signers=1)
+    fake.provider.csSigners = 2  # The helper would still return only the first signer.
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: multiple_signers" in caplog.text
+
+
+def test_truncated_provider_data_is_rejected(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.provider.cbStruct = 8
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: signer_unavailable" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "padding,accepted", [(b"", True), (b"\0\0", True), (b"\0" * 7, True), (b"\0" * 8, False), (b"x", False)]
+)
+def test_signature_entry_padding_is_checked_regardless_of_machine_policy(fake_windows, caplog, padding, accepted):
+    binary, install, _ = fake_windows
+    install(padding=padding)
+    assert (_native_identity(binary, caplog) is not None) == accepted
+    if not accepted:
+        assert "rejected: certificate_padding" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({"entries": 2}, "multiple_certificate_entries"),
+        ({"entries": 0}, "multiple_certificate_entries"),
+        ({"certificate_type": 0x0001}, "invalid_certificate_table"),
+    ],
+)
+def test_certificate_table_must_hold_one_pkcs7_entry(fake_windows, caplog, options, reason):
+    binary, install, _ = fake_windows
+    install(**options)
+    assert _native_identity(binary, caplog) is None
+    assert f"rejected: {reason}" in caplog.text
+
+
+def test_signer_data_shares_one_size_budget(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    cert = certificate()
+    data = signed_data(cert)
+    large = cms.CMSAttribute({"type": "1.3.6.1.4.1.99999.1", "values": [core.OctetString(b"x" * 200_000)]})
+    data["content"]["signer_infos"][0]["signed_attrs"].append(large)
+    data["content"]["signer_infos"][0]["signed_attrs"].append(large)
+    fake = install(cert, data)
+    # Keep the certificate-table entry small, so only the signer-data budget can reject.
+    small = signed_data(cert).dump()
+    fake.entry = struct.pack("<IHH", 8 + len(small), 0x0200, 0x0002) + small
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: signature_too_large" in caplog.text
+
+
+def test_mui_enabled_files_are_not_identified(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install(mui=True)
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: localized_version_info" in caplog.text
+    assert ("LoadLibraryExW", os.path.realpath(binary), 0x00000002) in fake.calls
+    assert ("FreeLibrary", FakeWindows.MODULE) in fake.calls
+
+
+def test_every_translation_is_checked_or_the_file_is_rejected(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install()
+    translations = [(0x0400 + index, 0x04B0) for index in range(33)]
+    fake.set_original_filenames(translations, {"042004b0": "node.exe"})
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: version_info_too_large" in caplog.text
+
+
+def test_verify_exception_still_releases_windows_state(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.verify_error = OSError("exception: access violation")
+    assert _native_identity(binary, caplog) is None
+    verify, close = fake.verify_calls()
+    assert close["state_action"] == windows_binary._WTD_STATEACTION_CLOSE and close["state"] == FakeWindows.STATE
+    assert fake.calls[-1] == ("CloseHandle", FakeWindows.HANDLE)
+
+
+def test_timed_out_workers_are_capped(windows, monkeypatch, caplog):
+    monkeypatch.setattr(windows_binary, "_VERIFY_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(windows_binary, "_PENDING_VERIFICATIONS", threading.BoundedSemaphore(1))
+    release = threading.Event()
+    windows[1].side_effect = lambda path: release.wait(5) and verified()
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+        assert "verifier_timeout" in caplog.text
+        caplog.clear()
+        assert identify(windows, expect_verification=False).binary_identifier is None
+        assert "verifier_busy" in caplog.text
+    release.set()
+    deadline = time.monotonic() + 5
+    while not windows_binary._PENDING_VERIFICATIONS.acquire(blocking=False):
+        assert time.monotonic() < deadline, "the finished worker must release its slot"
+        time.sleep(0.01)
+    windows_binary._PENDING_VERIFICATIONS.release()
+    windows[1].side_effect = None
+    assert identify(windows).binary_identifier is not None
+
+
 def test_nested_signature_on_the_verified_signer_is_rejected(fake_windows, caplog):
     binary, install, _ = fake_windows
     cert = certificate()
@@ -770,7 +927,7 @@ def test_windows_dlls_are_loaded_only_from_system32(monkeypatch):
     native = windows_binary._native.__wrapped__()
     assert loaded == [
         (name, {"use_last_error": True, "winmode": 0x00000800})
-        for name in ("kernel32.dll", "wintrust.dll", "version.dll")
+        for name in ("kernel32.dll", "wintrust.dll", "version.dll", "imagehlp.dll")
     ]
     assert native.WinVerifyTrust.restype is windows_binary.wintypes.LONG
 
