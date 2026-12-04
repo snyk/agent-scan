@@ -230,8 +230,8 @@ def run_guard(args) -> int:
     except PermissionError as e:
         rich.print(f"[bold red]Error:[/bold red] Permission denied: {e}")
         return 1
-    except CodexRequirementsError as e:
-        rich.print(f"[bold red]Error:[/bold red] {e}")
+    except (CodexRequirementsError, GuardConfigBoundaryError) as e:
+        rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
         return 1
     except MachineAuthError as e:
         rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
@@ -492,6 +492,10 @@ def _run_install(args) -> None:
 
     scope = "managed" if managed else "user"
     snyk_token = ""
+    if managed and not IS_WINDOWS and env_placeholders is None:
+        # Before anything is minted or written (see _check_managed_config_not_redirected).
+        for c in clients:
+            _check_managed_config_not_redirected(_config_path(c, getattr(args, "file", None), managed=True))
 
     if machine_identity is not None:
         # Check the token command once before touching any config. A failure fails the install:
@@ -912,18 +916,45 @@ def _hook_account(config_path: Path) -> tuple[int, int] | None:
             continue
         if st.st_uid != 0:
             # The account's own primary group, not the path's, which may be a shared one; the
-            # test hook runs with it too. A uid without a passwd entry keeps the path's group.
+            # test hook runs with it too. A uid without a passwd entry (a deleted account, an
+            # unreachable directory service) has no group to use, so there is no hook account:
+            # the file stays root's and install warns.
             import pwd
 
             try:
                 return st.st_uid, pwd.getpwuid(st.st_uid).pw_gid
             except KeyError:
-                return st.st_uid, st.st_gid
+                return None
     return None
 
 
 # The widest mode a guard configuration file gets: owner read/write, everyone else read only.
 _GUARD_CONFIG_MAX_MODE = 0o644
+
+
+class GuardConfigBoundaryError(ValueError):
+    """The guard configuration file can't be kept as private as the agent config. Nothing is written."""
+
+
+def _check_managed_config_not_redirected(config_path: Path) -> None:
+    """Refuse a managed agent config that is a symlink into another directory.
+
+    The guard configuration file copies the agent config's read access, but is written next to
+    the link, in the hooks directory beside it. The directories above the target, which may be
+    what keeps the push key private, would not cover it, so it could be readable by users who
+    could not read the target. Installing with ``--file <real path>`` puts it behind them.
+    """
+    try:
+        target_dir = config_path.resolve().parent
+        link_dir = config_path.parent.resolve()
+    except OSError:
+        return
+    if target_dir != link_dir:
+        raise GuardConfigBoundaryError(
+            f"{config_path} is a symlink into {target_dir}. Install can't keep that directory's access limits "
+            f"for {GUARD_CONFIG_NAME}, which holds the push key and would be written next to the link. "
+            f"Install with --file {config_path.resolve()} or replace the symlink with the file."
+        )
 
 
 def _guard_config_access(config_path: Path, *, managed: bool) -> tuple[int | None, tuple[int, int] | None]:
@@ -941,6 +972,7 @@ def _guard_config_access(config_path: Path, *, managed: bool) -> tuple[int | Non
         return 0o600, _hook_account(config_path)
     if IS_WINDOWS:
         return None, None
+    _check_managed_config_not_redirected(config_path)
     try:
         st = config_path.stat()
     except OSError:
@@ -1140,7 +1172,10 @@ def _install_hooks(
     managed = scope == "managed"
     # A user install run as root (e.g. by an MDM) hands the private file to the hooks' account.
     # Read before the agent config is rewritten: a managed file copies its read access.
-    guard_config_mode, guard_config_owner = _guard_config_access(config_path, managed=managed)
+    # A managed env-mode install writes no file, so there is nothing to keep private there.
+    guard_config_mode, guard_config_owner = (
+        (None, None) if managed and env_mode else _guard_config_access(config_path, managed=managed)
+    )
     if (
         not managed
         and not env_mode

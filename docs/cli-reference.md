@@ -423,7 +423,9 @@ still read it, and runs its install-time test event as that user (with the user'
 the hook needs: `PATH`, locale, proxy and CA settings), never as root. A managed install writes it
 root-owned and exactly as readable as the managed agent configuration it sits next to: the same read permissions and
 group, so a 0640 or 0600 policy stays as narrow. On a fresh managed install it gets 0644 less the umask, as the agent
-configuration install creates then does.
+configuration install creates then does. A managed install refuses a managed configuration that is a symlink into
+another directory, before anything is written: the file would sit next to the link, outside the access limits of the
+target's directory. Install with `--file <real path>` instead.
 
 The scripts resolve each value on its own:
 

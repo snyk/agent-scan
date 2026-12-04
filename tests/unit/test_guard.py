@@ -7627,6 +7627,53 @@ class TestRunInstallSendsServersDiscovered:
             machine_id=machine_id,
         )
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_managed_install_refuses_a_config_symlinked_into_another_directory(self, tmp_path, monkeypatch):
+        """Before anything is minted or written: the .conf would land next to the link, outside the
+        target directory's access limits."""
+        monkeypatch.setenv("PUSH_KEY", "headless-pk")
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "config.json").write_text("{}")
+        (tmp_path / "config.json").symlink_to(private / "config.json")
+        with (
+            patch(f"{_G}._install_hooks") as install,
+            patch(f"{_G}.mint_push_key") as mint,
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="--file"),
+        ):
+            _run_install(self._args(tmp_path, managed=True))
+        install.assert_not_called()
+        mint.assert_not_called()
+        assert not (tmp_path / "hooks").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_run_guard_reports_the_refusal_without_a_traceback(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PUSH_KEY", "headless-pk")
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "config.json").write_text("{}")
+        (tmp_path / "config.json").symlink_to(private / "config.json")
+        args = self._args(tmp_path, managed=True)
+        args.guard_command = "install"
+        with patch(f"{_G}.rich") as rich_mock:
+            assert guard_module.run_guard(args) == 1
+        assert "is a symlink into" in str(rich_mock.print.call_args)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_user_install_is_not_refused_for_a_symlinked_config(self, tmp_path, monkeypatch):
+        """A user install's .conf is 0600, so it can't be more readable than any target."""
+        monkeypatch.setenv("PUSH_KEY", "headless-pk")
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "config.json").write_text("{}")
+        (tmp_path / "config.json").symlink_to(private / "config.json")
+        with (
+            patch(f"{_G}._install_hooks", return_value=Path("/installed/claude/hook.sh")) as install,
+            patch(f"{_G}._send_servers_discovered_event", return_value=True),
+        ):
+            _run_install(self._args(tmp_path))
+        install.assert_called_once()
+
     def test_single_client_sends_once_directly(self, tmp_path, monkeypatch):
         from agent_scan.agents import DiscoveryScope
 
@@ -10872,6 +10919,28 @@ class TestGuardConfigAccess:
         with patch(f"{_G}.os.geteuid", return_value=0):
             assert guard_module._guard_config_access(config, managed=True) == (0o640, (0, gid))
 
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_managed_config_symlinked_into_another_directory_is_refused(self, tmp_path):
+        private = tmp_path / "private"
+        private.mkdir()
+        (private / "managed-settings.json").write_text("{}")
+        link = tmp_path / "managed-settings.json"
+        link.symlink_to(private / "managed-settings.json")
+        with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(private)):
+            guard_module._guard_config_access(link, managed=True)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_managed_config_in_a_symlinked_directory_is_allowed(self, tmp_path):
+        """The hooks directory then resolves into the same directory as the config."""
+        real = tmp_path / "real"
+        real.mkdir()
+        (real / "managed-settings.json").write_text("{}")
+        (real / "managed-settings.json").chmod(0o640)
+        (tmp_path / "linked").symlink_to(real, target_is_directory=True)
+        with patch(f"{_G}.os.geteuid", return_value=1000):
+            mode, _ = guard_module._guard_config_access(tmp_path / "linked" / "managed-settings.json", managed=True)
+        assert mode == 0o640
+
     def test_fresh_managed_install_uses_the_umask(self, tmp_path):
         assert guard_module._guard_config_access(tmp_path / "missing.json", managed=True) == (None, None)
 
@@ -10889,7 +10958,7 @@ class TestHookAccount:
     @contextlib.contextmanager
     def _owners(owners: dict[Path, int], primary_gids: dict[int, int] | None = None):
         """Patch Path.stat so each path in *owners* reports that uid (gid uid + 1000); others are
-        missing. pwd knows only the uids in *primary_gids*, with those primary groups."""
+        missing. pwd knows every uid (primary gid uid + 1000), or only those in *primary_gids*."""
 
         def fake_stat(self, *args, **kwargs):
             if self in owners:
@@ -10897,12 +10966,25 @@ class TestHookAccount:
             raise FileNotFoundError(self)
 
         def fake_getpwuid(uid):
-            if primary_gids and uid in primary_gids:
+            if primary_gids is None:
+                return SimpleNamespace(pw_gid=uid + 1000)
+            if uid in primary_gids:
                 return SimpleNamespace(pw_gid=primary_gids[uid])
             raise KeyError(uid)
 
         with patch.object(Path, "stat", fake_stat), patch("pwd.getpwuid", side_effect=fake_getpwuid):
             yield
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_an_account_without_a_passwd_entry_is_no_hook_account(self, tmp_path):
+        """Its group would be a guess, so the file stays root's (install warns)."""
+        config = tmp_path / "settings.json"
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            self._owners({config: 501, tmp_path: 502}, primary_gids={}),
+            patch.object(Path, "home", return_value=Path("/home/u")),
+        ):
+            assert guard_module._hook_account(config) is None
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
     def test_the_account_primary_group_not_the_path_group(self, tmp_path):
