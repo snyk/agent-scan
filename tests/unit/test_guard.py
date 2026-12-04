@@ -7612,6 +7612,17 @@ def _fake_homes(tmp_path, installed_clients, *, users=("tester",)):
     return patch(f"{_G}.get_readable_home_directories", return_value=homes)
 
 
+@contextlib.contextmanager
+def _root_run_for_hook_account(home: Path | str, uid: int = 501):
+    """A root-run user install whose hook account (*uid*, named ``u``) has *home* as its home directory."""
+    entry = SimpleNamespace(pw_uid=uid, pw_gid=uid + 1000, pw_name="u", pw_dir=str(home))
+    with (
+        patch(f"{_G}._hook_account", return_value=(uid, uid + 1000)),
+        patch("pwd.getpwuid", return_value=entry),
+    ):
+        yield
+
+
 class TestRunInstallSendsServersDiscovered:
     @pytest.mark.parametrize("serial,expected", [(None, ""), ("   ", ""), (" C02XYZ123 ", "C02XYZ123")])
     def test_serial_is_captured_once_before_install_and_discovery(self, tmp_path, monkeypatch, serial, expected):
@@ -7697,6 +7708,7 @@ class TestRunInstallSendsServersDiscovered:
         (tmp_path / "hooks").symlink_to(outside, target_is_directory=True)
         with (
             patch(f"{_G}.os.geteuid", return_value=euid),
+            _root_run_for_hook_account(tmp_path),
             patch(f"{_G}._install_hooks") as install,
             patch(f"{_G}.mint_push_key") as mint,
             patch(f"{_G}._send_servers_discovered_event", return_value=True),
@@ -11027,31 +11039,120 @@ class TestGuardConfigAccess:
         (config.parent / "hooks").symlink_to(config.parent / "real-hooks", target_is_directory=True)
         guard_module._check_install_not_redirected(config, managed=True)
 
+    @staticmethod
+    def _user_home(tmp_path):
+        """A hook account's home with ~/.claude/settings.json, and a directory outside it."""
+        home = tmp_path / "home"
+        (home / ".claude").mkdir(parents=True)
+        (home / ".claude" / "settings.json").write_text("{}")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        return home, home / ".claude" / "settings.json", outside
+
     @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
     def test_user_hooks_directory_symlinked_elsewhere_is_refused(self, tmp_path):
         """A root-run user install would write the push key wherever the user's link points."""
-        config, outside = self._managed_dir(tmp_path)
+        home, config, outside = self._user_home(tmp_path)
         (config.parent / "hooks").symlink_to(outside, target_is_directory=True)
-        with pytest.raises(guard_module.GuardConfigBoundaryError, match="Running as root"):
+        with (
+            _root_run_for_hook_account(home),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="Running as root"),
+        ):
             guard_module._check_install_not_redirected(config, managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_user_agent_config_directory_symlinked_elsewhere_is_refused(self, tmp_path):
+        """~/.claude itself is the user's link: everything resolves into its target, which must not
+        become the boundary (root would create a user-owned .conf in, say, /etc/ld.so.conf.d)."""
+        home, _, outside = self._user_home(tmp_path)
+        (outside / "settings.json").write_text("{}")
+        shutil.rmtree(home / ".claude")
+        (home / ".claude").symlink_to(outside, target_is_directory=True)
+        with (
+            _root_run_for_hook_account(home),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="outside u's home directory"),
+        ):
+            guard_module._check_install_not_redirected(home / ".claude" / "settings.json", managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_copilot_hooks_directory_symlinked_elsewhere_is_refused(self, tmp_path):
+        """Copilot's config lives in ~/.copilot/hooks, which is then also the hooks directory."""
+        home, _, outside = self._user_home(tmp_path)
+        (home / ".copilot").mkdir()
+        (home / ".copilot" / "hooks").symlink_to(outside, target_is_directory=True)
+        config = home / ".copilot" / "hooks" / "snyk-agent-guard.json"
+        with (
+            _root_run_for_hook_account(home),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside)),
+        ):
+            guard_module._check_install_not_redirected(config, managed=False)
+        assert list(outside.iterdir()) == []
 
     @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
     def test_user_guard_config_symlinked_to_a_root_file_is_refused(self, tmp_path):
         """Root would replace the file the link points to and hand it to the user."""
-        config, outside = self._managed_dir(tmp_path)
+        home, config, outside = self._user_home(tmp_path)
         (config.parent / "hooks").mkdir()
         (config.parent / "hooks" / guard_module.GUARD_CONFIG_NAME).symlink_to(outside / "sudoers")
-        with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / "sudoers")):
+        with (
+            _root_run_for_hook_account(home),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / "sudoers")),
+        ):
             guard_module._check_install_not_redirected(config, managed=False)
 
     @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_user_agent_config_symlinked_elsewhere_is_allowed(self, tmp_path):
+    def test_user_agent_config_symlinked_inside_the_home_is_allowed(self, tmp_path):
         """Dotfiles often link the agent config; the hooks directory sits next to the link."""
-        config, outside = self._managed_dir(tmp_path)
+        home, config, _ = self._user_home(tmp_path)
+        (home / "dotfiles").mkdir()
+        (home / "dotfiles" / "settings.json").write_text("{}")
+        config.unlink()
+        config.symlink_to(home / "dotfiles" / "settings.json")
+        (home / "real-hooks").mkdir()
+        (config.parent / "hooks").symlink_to(home / "real-hooks", target_is_directory=True)
+        with _root_run_for_hook_account(home):
+            guard_module._check_install_not_redirected(config, managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_user_agent_config_symlinked_outside_the_home_is_refused(self, tmp_path):
+        """Root would rewrite the file the link points to."""
+        home, config, outside = self._user_home(tmp_path)
         (outside / "settings.json").write_text("{}")
-        link = config.parent / "settings.json"
-        link.symlink_to(outside / "settings.json")
-        guard_module._check_install_not_redirected(link, managed=False)
+        config.unlink()
+        config.symlink_to(outside / "settings.json")
+        with (
+            _root_run_for_hook_account(home),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / "settings.json")),
+        ):
+            guard_module._check_install_not_redirected(config, managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
+    def test_file_outside_the_hook_account_home_is_refused(self, tmp_path):
+        home, _, outside = self._user_home(tmp_path)
+        with (
+            _root_run_for_hook_account(home),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="Run install as that user"),
+        ):
+            guard_module._check_install_not_redirected(outside / ".claude" / "settings.json", managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
+    @pytest.mark.parametrize("pw_dir", ["", "/"])
+    def test_hook_account_without_a_home_directory_is_refused(self, tmp_path, pw_dir):
+        """A home of / would put every path in bounds."""
+        _, config, _ = self._user_home(tmp_path)
+        with (
+            _root_run_for_hook_account(pw_dir),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="has no home directory"),
+        ):
+            guard_module._check_install_not_redirected(config, managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_user_install_without_a_hook_account_is_not_checked(self, tmp_path):
+        """Not root, or everything is root's (root in a container): no other account controls the path."""
+        _, config, outside = self._user_home(tmp_path)
+        (config.parent / "hooks").symlink_to(outside, target_is_directory=True)
+        with patch(f"{_G}._hook_account", return_value=None):
+            guard_module._check_install_not_redirected(config, managed=False)
 
     def test_fresh_managed_install_passes_the_redirect_check(self, tmp_path):
         guard_module._check_install_not_redirected(tmp_path / "missing" / "managed-settings.json", managed=True)

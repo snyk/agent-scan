@@ -951,25 +951,68 @@ def _install_runs_as_root() -> bool:
 
 
 def _check_install_not_redirected(config_path: Path, *, managed: bool) -> None:
-    """Refuse an install whose hook files would be written outside the agent config's directory.
+    """Refuse an install whose hook files would be written outside the directory that bounds it.
 
     Checked for a managed install, and for a user install run as root (e.g. by an MDM). The hooks
-    directory, the guard configuration file and the scripts must all resolve into the agent
-    config's directory:
+    directory, the guard configuration file and the scripts must all resolve inside it:
 
-    - A managed install's guard configuration file copies the agent config's read access, and
-      the test hook runs the scripts as root. Both rely on that directory (and those above it)
-      to keep the push key private and the scripts root's. For the same reason the managed
-      agent config itself may not be a symlink into another directory.
-    - A root-run user install writes into a directory the user controls. A symlink there would
-      have root replace, and hand to the user, a file the link points to, or write the push key
-      wherever the user chose. The user's agent config may be a symlink (dotfiles often are);
-      the hooks directory is derived from the link, not its target.
+    - A managed install is bounded by the agent config's directory. Its guard configuration
+      file copies the agent config's read access, and the test hook runs the scripts as root.
+      Both rely on that directory (and those above it) to keep the push key private and the
+      scripts root's. For the same reason the managed agent config itself may not be a symlink
+      into another directory.
+    - A root-run user install writes into directories the user controls, and the user controls
+      every symlink in them, including the agent config's own directory (e.g. ``~/.claude``, or
+      Copilot's ``~/.copilot/hooks``). Such a link would have root replace, and hand to the user,
+      a file it points to, or write the push key wherever the user chose. So the boundary is not
+      the agent config's directory but the hook account's home directory (from its account
+      entry, not HOME, which may be root's): the hook files and the agent config's target must
+      resolve inside it. The agent config may be a symlink within it (dotfiles often are); the
+      hooks directory is derived from the link, not its target. With no hook account
+      (_hook_account: everything is root's, e.g. root in a container) there is nothing to check.
 
-    A config inside a symlinked directory is fine, as everything then resolves into the same real
-    directory. Paths that don't exist yet resolve to themselves. This is checked before anything
+    A config inside a symlinked directory is fine, as long as everything resolves inside the
+    boundary. Paths that don't exist yet resolve to themselves. This is checked before anything
     is written; it does not stop a user who swaps in a symlink while a root-run install runs.
     """
+    if managed:
+        _check_managed_install_not_redirected(config_path)
+        return
+    account = _hook_account(config_path)
+    if account is None:
+        return
+    import pwd
+
+    entry = pwd.getpwuid(account[0])
+    try:
+        home = Path(entry.pw_dir).resolve() if entry.pw_dir else Path("/")
+        destinations = (
+            config_path,
+            _hooks_dir(config_path),
+            _guard_config_path(config_path),
+            _forwarder_script_path(config_path),
+            _discover_script_path(config_path),
+        )
+        resolved = [(path, path.resolve()) for path in destinations]
+    except OSError:
+        return
+    if home == Path(home.anchor):
+        raise GuardConfigBoundaryError(
+            f"Running as root, and {entry.pw_name}, whose agent runs these hooks, has no home directory "
+            f"({entry.pw_dir or 'none'}). Install writes the push key and the scripts only inside it. "
+            "Run install as that user."
+        )
+    for path, target in resolved:
+        if not target.is_relative_to(home):
+            raise GuardConfigBoundaryError(
+                f"{path} resolves to {target}, outside {entry.pw_name}'s home directory {home}. Running as root, "
+                "install writes the push key and the scripts only inside it. Run install as that user, "
+                "or replace the symlink, and run install again."
+            )
+
+
+def _check_managed_install_not_redirected(config_path: Path) -> None:
+    """The managed half of _check_install_not_redirected: everything inside the agent config's directory."""
     try:
         base = config_path.parent.resolve()
         destinations = (
@@ -982,7 +1025,7 @@ def _check_install_not_redirected(config_path: Path, *, managed: bool) -> None:
         resolved = [(path, path.resolve()) for path in destinations]
     except OSError:
         return
-    if managed and config_target.parent != base:
+    if config_target.parent != base:
         raise GuardConfigBoundaryError(
             f"{config_path} is a symlink into {config_target.parent}. Install can't keep that directory's access "
             f"limits for {GUARD_CONFIG_NAME}, which holds the push key and would be written next to the link. "
@@ -990,14 +1033,10 @@ def _check_install_not_redirected(config_path: Path, *, managed: bool) -> None:
         )
     for path, target in resolved:
         if not target.is_relative_to(base):
-            what = (
-                "A managed install writes the push key and the scripts root runs"
-                if managed
-                else "Running as root, install writes the push key and the scripts"
-            )
             raise GuardConfigBoundaryError(
-                f"{path} is a symlink to {target}, outside {base}. {what} only inside the agent "
-                "config's directory. Replace the symlink and run install again."
+                f"{path} is a symlink to {target}, outside {base}. A managed install writes the push key and "
+                "the scripts root runs only inside the agent config's directory. Replace the symlink and run "
+                "install again."
             )
 
 

@@ -427,13 +427,18 @@ root-owned and exactly as readable as the managed agent configuration it sits ne
 group, so a 0640 or 0600 policy stays as narrow. On a fresh managed install it gets 0644 less the umask, as the agent
 configuration install creates then does. A managed install refuses a managed configuration that is a symlink into
 another directory, before anything is written: the file would sit next to the link, outside the access limits of the
-target's directory. Install with `--file <real path>` instead. A managed install, and a user install run as root,
-also refuse, with or without `--no-config-file`, a `hooks` directory, `snyk-agent-guard.conf` or hook script that is a
-symlink outside the agent configuration's directory, before anything is written. In a managed install, the push key
-and the scripts the install-time test runs as root must stay behind that directory's access limits. A root-run user
-install writes into a directory the user controls, where such a link would have root replace the file it points to.
-A user's agent configuration may itself be a symlink: the hook files go next to the link. These checks run before
-install writes; they can't stop a user from swapping in a symlink while a root-run install is running.
+target's directory. Install with `--file <real path>` instead. A managed install also refuses, with or without
+`--no-config-file`, a `hooks` directory, `snyk-agent-guard.conf` or hook script that is a symlink outside the agent
+configuration's directory, before anything is written: the push key and the scripts the install-time test runs as
+root must stay behind that directory's access limits. A user install run as root writes into directories the user
+controls, where any link, including the agent configuration's own directory (such as `~/.claude` or
+`~/.copilot/hooks`), would have root replace the file it points to. So it writes only inside the home directory of the
+account that runs the hooks (from its account entry, not `HOME`): the agent configuration, the `hooks` directory,
+`snyk-agent-guard.conf` and the hook scripts must all resolve inside it, or install stops before writing anything. The
+agent configuration may be a symlink within that home: the hook files go next to the link. To install somewhere else,
+run install as that user. When everything is root's (root's own agents, e.g. in a container), none of this applies.
+These checks run before install writes; they can't stop a user from swapping in a symlink while a root-run install is
+running.
 
 The scripts resolve each value on its own:
 
