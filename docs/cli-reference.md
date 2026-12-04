@@ -419,7 +419,8 @@ evaluate it.
 The file holds the push key. A user install writes it private (mode 0600) to the user whose agent runs the hooks;
 when root runs a user install (e.g. an MDM script), the file is given to the owner of the agent's configuration or of the
 nearest existing directory above it (or else of the home directory), the first that isn't root's, so the hooks can
-still read it, and runs its install-time test event as that user, never as root. A managed install writes it
+still read it, and runs its install-time test event as that user (with the user's primary group and only the environment
+the hook needs: `PATH`, locale, proxy and CA settings), never as root. A managed install writes it
 root-owned and exactly as readable as the managed agent configuration it sits next to: the same read permissions and
 group, so a 0640 or 0600 policy stays as narrow. On a fresh managed install it gets 0644 less the umask, as the agent
 configuration install creates then does.

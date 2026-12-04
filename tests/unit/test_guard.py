@@ -6582,6 +6582,65 @@ class TestInvokeHookScript:
         kwargs = run.call_args.kwargs
         assert (kwargs["user"], kwargs["group"], kwargs["extra_groups"], kwargs["cwd"]) == (501, 20, [], "/")
 
+    _INSTALLER_ENV: ClassVar[dict[str, str]] = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/var/root",
+        "USER": "root",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C",
+        "https_proxy": "http://proxy:3128",
+        "NO_PROXY": "localhost",
+        "SSL_CERT_FILE": "/etc/ads/proxy-ca.pem",
+        "SNYK_TOKEN": "installer-api-token",
+        "PUSH_KEY": "pk-from-installer",
+        "ADS_TOKEN_COMMAND": "/opt/ads/token",
+        "SECRET_X": "x",
+    }
+
+    def _run_as_env(self, monkeypatch, env=None):
+        for key in list(os.environ):
+            monkeypatch.delenv(key)
+        for key, value in self._INSTALLER_ENV.items():
+            monkeypatch.setenv(key, value)
+        completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+        account = SimpleNamespace(pw_dir="/Users/x", pw_name="x", pw_gid=20)
+        with (
+            patch(f"{_G}.IS_WINDOWS", False),
+            patch("subprocess.run", return_value=completed) as run,
+            patch("pwd.getpwuid", return_value=account),
+        ):
+            guard_module._invoke_hook_script(
+                PurePosixPath("/hook.sh"),
+                "claude-code",
+                "{}",
+                run_as=(501, 20),
+                **({} if env is None else {"env": env}),
+            )
+        return run.call_args.kwargs["env"]
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
+    def test_run_as_passes_only_what_the_hook_needs(self, monkeypatch):
+        env = self._run_as_env(monkeypatch)
+        assert env == {
+            "PATH": "/usr/bin:/bin",
+            "LANG": "en_US.UTF-8",
+            "LC_ALL": "C",
+            "https_proxy": "http://proxy:3128",
+            "NO_PROXY": "localhost",
+            "SSL_CERT_FILE": "/etc/ads/proxy-ca.pem",
+            # The account's own, not root's.
+            "HOME": "/Users/x",
+            "USER": "x",
+            "LOGNAME": "x",
+        }
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
+    def test_run_as_in_env_mode_also_passes_the_hook_values(self, monkeypatch):
+        values = {"PUSH_KEY": "pk-1", "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io", "MACHINE_ID": "m-1"}
+        env = self._run_as_env(monkeypatch, env={**self._INSTALLER_ENV, **values})
+        assert {k: env[k] for k in values} == values
+        assert "SNYK_TOKEN" not in env and "ADS_TOKEN_COMMAND" not in env and "SECRET_X" not in env
+
     def test_without_run_as_the_script_runs_as_this_process(self):
         completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
         with patch(f"{_G}.IS_WINDOWS", False), patch("subprocess.run", return_value=completed) as run:
@@ -10827,15 +10886,33 @@ class TestHookAccount:
     """_hook_account: who a root-run user install gives the private guard configuration to."""
 
     @staticmethod
-    def _owners(owners: dict[Path, int]):
-        """Patch Path.stat so each path in *owners* reports that uid (gid uid + 1000); others are missing."""
+    @contextlib.contextmanager
+    def _owners(owners: dict[Path, int], primary_gids: dict[int, int] | None = None):
+        """Patch Path.stat so each path in *owners* reports that uid (gid uid + 1000); others are
+        missing. pwd knows only the uids in *primary_gids*, with those primary groups."""
 
         def fake_stat(self, *args, **kwargs):
             if self in owners:
                 return SimpleNamespace(st_uid=owners[self], st_gid=owners[self] + 1000)
             raise FileNotFoundError(self)
 
-        return patch.object(Path, "stat", fake_stat)
+        def fake_getpwuid(uid):
+            if primary_gids and uid in primary_gids:
+                return SimpleNamespace(pw_gid=primary_gids[uid])
+            raise KeyError(uid)
+
+        with patch.object(Path, "stat", fake_stat), patch("pwd.getpwuid", side_effect=fake_getpwuid):
+            yield
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_the_account_primary_group_not_the_path_group(self, tmp_path):
+        config = tmp_path / "settings.json"
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            self._owners({config: 501}, primary_gids={501: 20}),
+            patch.object(Path, "home", return_value=Path("/home/u")),
+        ):
+            assert guard_module._hook_account(config) == (501, 20)
 
     def test_none_when_not_running_as_root(self, tmp_path):
         with patch(f"{_G}.os.geteuid", return_value=1000, create=True):

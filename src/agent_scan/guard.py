@@ -911,7 +911,14 @@ def _hook_account(config_path: Path) -> tuple[int, int] | None:
         except OSError:
             continue
         if st.st_uid != 0:
-            return st.st_uid, st.st_gid
+            # The account's own primary group, not the path's, which may be a shared one; the
+            # test hook runs with it too. A uid without a passwd entry keeps the path's group.
+            import pwd
+
+            try:
+                return st.st_uid, pwd.getpwuid(st.st_uid).pw_gid
+            except KeyError:
+                return st.st_uid, st.st_gid
     return None
 
 
@@ -2522,6 +2529,41 @@ def _has_success_payload(stdout: str | None) -> bool:
     return isinstance(body, dict) and body.get("success") is True
 
 
+# What a test hook run as the hook account (a root-run user install) keeps of the installer's
+# environment: what the forwarder's curl and the token command need to reach the API, through a
+# proxy and its CA too (the ADS installer sets SSL_CERT_FILE for one). Nothing else: the account
+# can change the files the test runs, so its code must not see the installer's secrets, such as
+# a SNYK_TOKEN.
+_HOOK_ACCOUNT_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        *(f"{name}_proxy" for name in ("http", "https", "no", "all")),
+        *(f"{name}_PROXY" for name in ("HTTP", "HTTPS", "NO", "ALL")),
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
+
+
+def _hook_account_environment(base: Mapping[str, str], uid: int, *, keep: Iterable[str] = ()) -> dict[str, str]:
+    """The environment a test hook run as *uid* gets: _HOOK_ACCOUNT_ENV_KEYS and ``LC_*`` from
+    *base*, the *keep* keys (env-mode hook values), and the account's own HOME, USER and LOGNAME."""
+    import pwd
+
+    kept = set(keep)
+    env = {k: v for k, v in base.items() if k in _HOOK_ACCOUNT_ENV_KEYS or k.startswith("LC_") or k in kept}
+    with contextlib.suppress(KeyError):  # a uid without a passwd entry gets no HOME/USER
+        account = pwd.getpwuid(uid)
+        env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
+    return env
+
+
 def _invoke_hook_script(
     script_path: Path,
     hook_client: str,
@@ -2550,6 +2592,12 @@ def _invoke_hook_script(
     cmd = _render_argv(_HookInvocation(script_path=script_path, hook_client=hook_client))
     # Without *env* the script inherits this process's environment, as before.
     run_env = dict(os.environ) if env is None else dict(env)
+    if run_as is not None and not IS_WINDOWS:
+        # The hook account can change the files the test runs, so its code must not see the
+        # installer's environment. An env-mode *env* also holds the hook values it needs.
+        run_env = _hook_account_environment(
+            run_env, run_as[0], keep=_ENV_MODE_FORWARDER_KEYS if env is not None else ()
+        )
     # This subprocess verifies the install. Its inherited agent markers do not describe a hook invocation.
     for marker in SURFACE_MARKERS.get(hook_client, ()):
         run_env.pop(marker, None)
