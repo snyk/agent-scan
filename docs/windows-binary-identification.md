@@ -34,8 +34,7 @@ That release has no top-level PE `OriginalFilename`, which is why the signed
 program description supplies the product name. Where present, every
 `OriginalFilename` translation is checked to reject renamed launchers.
 `windows:` is intentionally architecture-neutral: x64 and ARM64 share product
-identity. Native ARM64 ABI and runner verification is required before claiming
-ARM64 support; current Windows CI runs on x64.
+identity.
 
 ## Trust boundary
 
@@ -61,16 +60,10 @@ AuthRoot or intermediates on a clean runner, record that evidence before
 changing Pass 1. Pass 2 remains cache-only; any fallback to no revocation check
 requires a separate decision.
 
-On disconnected machines or fleets where Group Policy disables AuthRoot updates,
-identification that needs the CTL fails if the cached list is missing
-(`authroot_ctl_unavailable`) or its Microsoft signer chain has expired
-(`authroot_ctl_stale`). Windows evaluates that chain at the current time.
-
 Windows handles certificate expiry and verified timestamps. AuthRoot's
 Disallowed restriction uses the verification time; NotBefore restrictions use
 leaf issuance time. Unsupported CA-issuance restrictions fail closed.
-One PKCS#7 certificate entry is required, with at most seven zero padding bytes;
-nested or dual signatures and MUI version resources remain unsupported.
+One PKCS#7 certificate entry is required, with at most seven zero padding bytes.
 Version-resource pointers are bounded by their owned buffer before reading.
 
 ## Discovery boundaries
@@ -97,10 +90,23 @@ Version-resource pointers are bounded by their owned buffer before reading.
   remain active. A timed-out worker releases its handle and state when Windows
   returns. ImageHlp calls remain serialized.
 
-SYSTEM PATH under `--scan-all-users`, executable shims, shell quoting and
-`%VAR%` expansion remain fail-closed. The Windows catalog entry is a separate
-mcp-catalog change. A binary identity is a catalog correlation key, not proof
-that all invocations of a signed program are safe.
+## Limitations
+
+- **Offline or GPO-locked AuthRoot CTL:** On disconnected machines or fleets
+  where Group Policy disables AuthRoot updates, non-Microsoft-root binaries fail
+  closed if the cached CTL is missing (`authroot_ctl_unavailable`) or its
+  Microsoft signer chain has expired at current time (`authroot_ctl_stale`).
+- **Windows ARM64 not CI-verified:** `sys.platform` is `"win32"` on ARM64 and
+  `windows:` is architecture-neutral, but current Windows CI runs on x64 only.
+  Native ARM64 ABI and runner verification is required before claiming ARM64
+  support.
+- **Unsupported binary shapes:** Nested or dual Authenticode signatures and MUI
+  version resources are not identified.
+- **Fail-closed lookup cases:** SYSTEM PATH under `--scan-all-users`, executable
+  shims, shell quoting, and `%VAR%` expansion remain unidentified.
+- **Catalog and trust scope:** The Windows catalog entry is a separate
+  `mcp-catalog` change. A binary identity is a catalog correlation key, not
+  proof that all invocations of a signed program are safe.
 
 ## Validation
 
