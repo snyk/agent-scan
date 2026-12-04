@@ -312,7 +312,13 @@ def test_locally_trusted_signer_cannot_claim_a_public_publisher(tmp_path, caplog
     binary = tmp_path / "local-publisher.exe"
     thumbprint = tmp_path / "test-certificate-thumbprint.txt"
     powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    environment = {**os.environ, "TEST_PE_PATH": str(binary), "TEST_CERT_THUMBPRINT": str(thumbprint)}
+    environment = {
+        **os.environ,
+        # CI shells are PowerShell 7; Windows PowerShell 5.1 needs its own modules for the Cert: drive.
+        "PSModulePath": str(powershell.parent / "Modules"),
+        "TEST_PE_PATH": str(binary),
+        "TEST_CERT_THUMBPRINT": str(thumbprint),
+    }
     create = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition 'public class LocalPublisher { public static void Main() {} }' -OutputAssembly $env:TEST_PE_PATH -OutputType ConsoleApplication
