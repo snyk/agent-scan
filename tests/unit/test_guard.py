@@ -6589,6 +6589,7 @@ class TestInvokeHookScript:
             result = guard_module._invoke_hook_script(Path("/hook.sh"), "cursor", "{}")
         assert result == (False, "bad request")
 
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
     def test_run_as_drops_to_that_account_with_no_other_groups(self):
         completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
         with patch(f"{_G}.IS_WINDOWS", False), patch("subprocess.run", return_value=completed) as run:
@@ -6662,6 +6663,7 @@ class TestInvokeHookScript:
             guard_module._invoke_hook_script(PurePosixPath("/hook.sh"), "claude-code", "{}")
         assert not {"user", "group", "extra_groups", "cwd"} & run.call_args.kwargs.keys()
 
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
     def test_failing_to_switch_accounts_fails_the_check(self):
         with patch(f"{_G}.IS_WINDOWS", False), patch("subprocess.run", side_effect=PermissionError("setgroups")):
             ok, detail = guard_module._invoke_hook_script(
