@@ -894,14 +894,18 @@ def _hook_account(config_path: Path) -> tuple[int, int] | None:
     """The (uid, gid) a user install run as root gives the guard configuration file, or None.
 
     The file is private (0600), so it must belong to the account whose agent runs the hooks,
-    or they could not read it and would fail open. That is the owner of the agent config, its
-    directory or the home directory, the first of them that exists and is not root's. None when
-    not running as root (what this process writes is already the user's), on Windows (the file
-    inherits the profile's ACL), or when all of them are root's.
+    or they could not read it and would fail open. That is the owner of the agent config or
+    of the nearest directory above it, then of the home directory: the first of them that
+    exists and is not root's. A first install creates the config and its directories, so the
+    walk goes up past those that don't exist yet (e.g. ``--file ~x/.copilot/hooks/...`` finds
+    ``~x/.copilot`` or ``~x``). None when not running as root (what this process writes is
+    already the user's), on Windows (the file inherits the profile's ACL), or when all of them
+    are root's.
     """
     if IS_WINDOWS or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return None
-    for candidate in (config_path, config_path.parent, Path.home()):
+    path = Path(os.path.abspath(config_path))
+    for candidate in (path, *path.parents, Path.home()):
         try:
             st = candidate.stat()
         except OSError:
@@ -3486,15 +3490,19 @@ def _atomic_write_text(
         if not IS_WINDOWS:
             # On Windows chmod only toggles the read-only flag; copying it would
             # make the temp file impossible to clean up if os.replace fails.
+            # Mode and owner are set on the open descriptor, never by path: the
+            # directory may be writable by another user (a root-run user install
+            # writes into the user's home), who could swap the temp name for a
+            # symlink and have root chmod or chown the file it points to.
             if mode is not None:
-                os.chmod(tmp, mode)
+                os.fchmod(fd, mode)
             elif existing is not None:
-                shutil.copymode(target, tmp)
+                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
             if owner is not None:
-                os.chown(tmp, *owner)
+                os.fchown(fd, *owner)
             elif existing is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
                 with contextlib.suppress(OSError):
-                    os.chown(tmp, existing.st_uid, existing.st_gid)
+                    os.fchown(fd, existing.st_uid, existing.st_gid)
         with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
             fd = -1  # now owned (and closed) by f
             f.write(content)
