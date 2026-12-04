@@ -184,7 +184,7 @@ def _merge_client(clients_to_inspect: list[ClientToInspect], cti: ClientToInspec
     existing.skills_dirs = {**existing.skills_dirs, **cti.skills_dirs}
 
 
-def _merge_local_only(
+async def _merge_local_only(
     clients_to_inspect: list[ClientToInspect],
     home_dirs_with_users: list[tuple[Path, str]],
     scope: DiscoveryScope,
@@ -193,7 +193,7 @@ def _merge_local_only(
     for home_directory, username in home_dirs_with_users:
         for discoverer in find_discoverers(home_directory):
             try:
-                cti = discoverer.discover_local_only(scope)
+                cti = await run_signature_checks(discoverer.discover_local_only, scope)
             except Exception:
                 logger.exception("Discoverer %s.discover_local_only() raised; skipping", type(discoverer).__name__)
                 continue
@@ -279,7 +279,7 @@ async def discover_clients_remotely(
         remote.duration_s,
         remote.partial,
     )
-    _merge_local_only(clients_to_inspect, home_dirs_with_users, inspect_args.discovery_scope)
+    await _merge_local_only(clients_to_inspect, home_dirs_with_users, inspect_args.discovery_scope)
     all_usernames = [username for _path, username in home_dirs_with_users]
     discovered: DiscoveredClients = (
         clients_to_inspect,
@@ -342,7 +342,7 @@ async def discover_clients(
         outcome = await run_remote
         if outcome.discovered is None:
             local_only: list[ClientToInspect] = []
-            _merge_local_only(local_only, homes, inspect_args.discovery_scope)
+            await _merge_local_only(local_only, homes, inspect_args.discovery_scope)
             usernames = _scanned_usernames(local_only, inspect_args, [u for _path, u in homes])
             return (local_only, [], usernames), {
                 "mode": "on",
