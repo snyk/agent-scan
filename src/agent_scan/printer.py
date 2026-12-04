@@ -55,6 +55,11 @@ MCP_ENTITY_TYPE_LABELS = {
     "resource_template": "resource template",
 }
 SKILL_FILE_TYPE_ORDER = ("instruction", "script", "asset")
+TOOL_CAPABILITY_STYLES: dict[str, str] = {
+    "read": "",
+    "write": "yellow",
+    "unknown": "gray62",
+}
 
 
 def _format_entity_type(entity: Entity) -> str:
@@ -229,6 +234,14 @@ def _format_response_entity_line(entity: McpEntitySummary) -> Text:
     name = entity.name + " " * max(0, MAX_ENTITY_NAME_LENGTH - len(entity.name))
     result = Text(type_str)
     result.append(name, style="bold")
+    if entity.type == "tool":
+        capability = entity.capability or "unknown"
+        result.append("  ")
+        style = TOOL_CAPABILITY_STYLES.get(capability, "")
+        if style:
+            result.append(capability, style=style)
+        else:
+            result.append(capability)
     return result
 
 

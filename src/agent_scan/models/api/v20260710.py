@@ -7,7 +7,7 @@ types under the path that was analyzed.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agent_scan.models.api.common import ScanUserInfo
 from agent_scan.models.errors import ScanError
@@ -155,9 +155,22 @@ MCP_SERVER_RISK_DISPLAY_NAMES: dict[str, str] = {
 }
 
 
+ToolCapability = Literal["read", "write", "unknown"]
+
+
 class McpEntitySummary(BaseModel):
     name: str
     type: Literal["tool", "resource", "resource_template", "prompt"]
+    capability: ToolCapability | None = None
+
+    @model_validator(mode="after")
+    def _normalize_capability(self) -> "McpEntitySummary":
+        if self.type == "tool":
+            if self.capability is None:
+                self.capability = "unknown"
+        else:
+            self.capability = None
+        return self
 
 
 class McpServerRiskResponse(BaseModel):

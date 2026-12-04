@@ -137,6 +137,43 @@ class TestInspectionResults:
 
         assert risks.model_dump(exclude_none=True) == {"private_data": {"score": 300, "evidence": "Active result"}}
 
+    def test_v20260710_entity_summary_parses_and_defaults_tool_capability(self):
+        from agent_scan.models.api.v20260710 import McpEntitySummary, McpServerRiskResponse
+
+        server = McpServerRiskResponse.model_validate(
+            {
+                "name": "github",
+                "entities": [
+                    {"name": "search_code", "type": "tool", "capability": "read"},
+                    {"name": "create_pull_request", "type": "tool", "capability": "write"},
+                    {"name": "legacy_backend_tool", "type": "tool"},
+                    {"name": "review_prompt", "type": "prompt"},
+                    {"name": "repo_resource", "type": "resource"},
+                    {"name": "file_template", "type": "resource_template"},
+                ],
+            }
+        )
+
+        assert [e.capability for e in server.entities] == [
+            "read",
+            "write",
+            "unknown",
+            None,
+            None,
+            None,
+        ]
+        assert server.model_dump(mode="json", exclude_none=True)["entities"] == [
+            {"name": "search_code", "type": "tool", "capability": "read"},
+            {"name": "create_pull_request", "type": "tool", "capability": "write"},
+            {"name": "legacy_backend_tool", "type": "tool", "capability": "unknown"},
+            {"name": "review_prompt", "type": "prompt"},
+            {"name": "repo_resource", "type": "resource"},
+            {"name": "file_template", "type": "resource_template"},
+        ]
+
+        with pytest.raises(ValidationError):
+            McpEntitySummary.model_validate({"name": "bad", "type": "tool", "capability": "execute"})
+
 
 class TestRemoteServerUrlAlias:
     """Test that RemoteServer accepts both 'url' and 'serverUrl' field names."""

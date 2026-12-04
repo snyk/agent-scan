@@ -30,6 +30,7 @@ from agent_scan.models.api.v20260710 import (
 )
 from agent_scan.printer import (
     _format_component_line,
+    _format_response_entity_line,
     _format_risk,
     _risk_score_color,
     format_skill_file_line,
@@ -580,3 +581,48 @@ def test_plain_scan_output_uses_backend_enriched_entities(capsys):
     print_scan_response(response)
 
     assert "Affected tools: catalog_tool" in capsys.readouterr().out
+
+
+def test_response_entity_line_renders_tool_capabilities_and_omits_non_tools(capsys):
+    read_line = _format_response_entity_line(McpEntitySummary(name="list_issues", type="tool", capability="read"))
+    write_line = _format_response_entity_line(McpEntitySummary(name="create_issue", type="tool", capability="write"))
+    unknown_line = _format_response_entity_line(McpEntitySummary(name="custom_tool", type="tool"))
+    prompt_line = _format_response_entity_line(McpEntitySummary(name="summarize", type="prompt"))
+
+    assert read_line.plain.endswith("  read")
+    assert write_line.plain.endswith("  write")
+    assert unknown_line.plain.endswith("  unknown")
+    assert prompt_line.plain.rstrip() == "prompt      summarize"
+
+    write_offset = write_line.plain.rindex("write")
+    assert any(span.start <= write_offset < span.end and "yellow" in str(span.style) for span in write_line.spans)
+    unknown_offset = unknown_line.plain.rindex("unknown")
+    assert any(span.start <= unknown_offset < span.end and "gray62" in str(span.style) for span in unknown_line.spans)
+    read_offset = read_line.plain.rindex("read")
+    assert not any(span.start <= read_offset < span.end for span in read_line.spans)
+
+    response = ScanResponse(
+        scan_path_responses=[
+            ScanPathResponse(
+                path="/config",
+                server_risks=[
+                    McpServerRiskResponse(
+                        name="github",
+                        entities=[
+                            McpEntitySummary(name="list_issues", type="tool", capability="read"),
+                            McpEntitySummary(name="create_issue", type="tool", capability="write"),
+                            McpEntitySummary(name="legacy_tool", type="tool"),
+                            McpEntitySummary(name="repo_readme", type="resource"),
+                        ],
+                    )
+                ],
+            )
+        ]
+    )
+    print_scan_response(response, show_all=True)
+    output = capsys.readouterr().out
+    lines = output.splitlines()
+    assert any("list_issues" in line and line.endswith("  read") for line in lines)
+    assert any("create_issue" in line and line.endswith("  write") for line in lines)
+    assert any("legacy_tool" in line and line.endswith("  unknown") for line in lines)
+    assert any("repo_readme" in line and not line.endswith(("read", "write", "unknown")) for line in lines)

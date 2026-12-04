@@ -241,6 +241,51 @@ class TestFullScanFlow:
         assert "and 1 resource" not in complete.stdout
 
     @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
+    def test_scan_renders_tool_capabilities_in_text_and_json(self, agent_scan_cmd, v20260710_analysis_server):
+        _V20260710AnalysisHandler.server_entities = [
+            {"name": "write_file", "type": "tool", "capability": "write"},
+            {"name": "read_file", "type": "tool", "capability": "read"},
+            {"name": "untyped_backend_tool", "type": "tool"},
+            {"name": "docs_resource", "type": "resource"},
+        ]
+        base_command = [
+            *agent_scan_cmd,
+            "scan",
+            "--dangerously-run-mcp-servers",
+            "tests/mcp_servers/configs_files/math_config.json",
+            "--analysis-url",
+            v20260710_analysis_server,
+        ]
+
+        text_result = subprocess.run(
+            [*base_command, "--show-full-discovery"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert text_result.returncode == 0, text_result.stderr
+        lines = text_result.stdout.splitlines()
+        assert any("write_file" in line and line.endswith("  write") for line in lines)
+        assert any("read_file" in line and line.endswith("  read") for line in lines)
+        assert any("untyped_backend_tool" in line and line.endswith("  unknown") for line in lines)
+        assert any("docs_resource" in line and not line.endswith(("read", "write", "unknown")) for line in lines)
+
+        json_result = subprocess.run(
+            [*base_command, "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert json_result.returncode == 0, json_result.stderr
+        entities = json.loads(json_result.stdout)["scan_path_responses"][0]["server_risks"][0]["entities"]
+        assert entities == [
+            {"name": "write_file", "type": "tool", "capability": "write"},
+            {"name": "read_file", "type": "tool", "capability": "read"},
+            {"name": "untyped_backend_tool", "type": "tool", "capability": "unknown"},
+            {"name": "docs_resource", "type": "resource"},
+        ]
+
+    @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
     @pytest.mark.parametrize(
         ("ignored_risk", "expected_exit"),
         [("private_data", 0), ("untrusted_content", 1)],
