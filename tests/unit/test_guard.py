@@ -2162,15 +2162,32 @@ class TestConfigPath:
 
     def test_copilot_file_override_takes_precedence_over_managed(self):
         override = "/custom/path/agent-guard.json"
-        assert _config_path("github-copilot", override=override, managed=True) == Path(override)
+        assert _config_path("github-copilot", override=override, managed=True) == Path(override).absolute()
 
     def test_file_override_takes_precedence_over_managed(self):
         override = "/custom/path/settings.json"
-        assert _config_path("claude", override=override, managed=True) == Path(override)
+        assert _config_path("claude", override=override, managed=True) == Path(override).absolute()
 
     def test_file_override_takes_precedence_over_user(self):
         override = "/custom/path/settings.json"
-        assert _config_path("claude", override=override) == Path(override)
+        assert _config_path("claude", override=override) == Path(override).absolute()
+
+    def test_relative_file_override_is_made_absolute(self, tmp_path, monkeypatch):
+        """Hook commands and the install's test event (run from / as the hook account) name
+        scripts derived from it, so it must not depend on the working directory."""
+        monkeypatch.chdir(tmp_path)
+        path = _config_path("claude", override=os.path.join(".claude", "settings.json"))
+        assert path.is_absolute()
+        assert path == tmp_path / ".claude" / "settings.json"
+        assert guard_module._forwarder_script_path(path).is_absolute()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_file_override_keeps_symlinks(self, tmp_path, monkeypatch):
+        real = tmp_path / "real"
+        real.mkdir()
+        (tmp_path / "link").symlink_to(real, target_is_directory=True)
+        monkeypatch.chdir(tmp_path)
+        assert _config_path("claude", override="link/settings.json") == tmp_path / "link" / "settings.json"
 
 
 class TestGitHubCopilotClientMapping:
