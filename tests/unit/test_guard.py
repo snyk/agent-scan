@@ -6122,6 +6122,44 @@ class TestInstallHooksOrchestration:
         assert any(m.startswith("   Values:") for m in messages)
         assert not any(m.startswith("   Settings:") for m in messages)
 
+    def _install_env_mode_without_agent_scan_command(self, tmp_path, monkeypatch, *, windows):
+        monkeypatch.delenv("AGENT_SCAN_COMMAND", raising=False)
+        config = tmp_path / "config.json"
+        config.write_text("{}")
+        with patch(f"{_G}.IS_WINDOWS", windows):
+            _install_hooks(
+                "claude",
+                "claude-code",
+                "pk-test",
+                "https://api.snyk.io",
+                config,
+                "user",
+                "Claude Code",
+                False,
+                "tid-1",
+                "snyk-tok",
+                "machine-1",
+                machine_serial="",
+                env_placeholders={
+                    "PUSH_KEY": "PUSH_KEY",
+                    "REMOTE_HOOKS_BASE_URL": "REMOTE_HOOKS_BASE_URL",
+                    "MACHINE_ID": "MACHINE_ID",
+                },
+            )
+
+    def test_windows_env_mode_skips_discovery_for_an_inferred_agent_scan_command(self, ctx, tmp_path, monkeypatch):
+        self._install_env_mode_without_agent_scan_command(tmp_path, monkeypatch, windows=True)
+        ctx["build_discover"].assert_not_called()
+        assert all("discover" not in c.args[0].name for c in ctx["copy"].call_args_list)
+        messages = self._print_messages(ctx)
+        assert any("--env-placeholder AGENT_SCAN_COMMAND=AGENT_SCAN_COMMAND" in m for m in messages)
+        assert not any("temporarily using the current" in m for m in messages)
+
+    def test_posix_env_mode_writes_an_inferred_agent_scan_command_literally(self, ctx, tmp_path, monkeypatch):
+        self._install_env_mode_without_agent_scan_command(tmp_path, monkeypatch, windows=False)
+        ctx["build_discover"].assert_called_once()
+        assert "AGENT_SCAN_COMMAND='/usr/local/bin/snyk-agent-scan'" in ctx["build_discover"].call_args.kwargs["prefix"]
+
 
 # ===================================================================
 # _send_test_event: hooks_script payload
@@ -11769,6 +11807,52 @@ class TestEnvModeInstallOptions:
                 "m",
                 "",
             )
+
+    _OWN_NAME_PLACEHOLDERS: ClassVar[list[str]] = [
+        "PUSH_KEY=PUSH_KEY",
+        "REMOTE_HOOKS_BASE_URL=REMOTE_HOOKS_BASE_URL",
+        "MACHINE_ID=MACHINE_ID",
+    ]
+
+    def test_windows_does_not_require_an_inferred_agent_scan_command(self, monkeypatch):
+        """The frozen binary always infers its own path; on Windows it can't reach the hooks, so it
+        is dropped rather than demanded as a placeholder the admin never set."""
+        monkeypatch.delenv("AGENT_SCAN_COMMAND", raising=False)
+        with (
+            patch(f"{_G}.IS_WINDOWS", True),
+            patch(f"{_G}._agent_scan_command", return_value="C:/x/snyk-agent-scan.exe"),
+            patch(f"{_G}.rich"),
+        ):
+            placeholders = guard_module._env_placeholders_from_args(
+                self._args(no_config_file=True, env_placeholder=self._OWN_NAME_PLACEHOLDERS),
+                True,
+                "pk",
+                "https://api.snyk.io",
+                "m",
+                "",
+            )
+        assert placeholders == {
+            "PUSH_KEY": "PUSH_KEY",
+            "REMOTE_HOOKS_BASE_URL": "REMOTE_HOOKS_BASE_URL",
+            "MACHINE_ID": "MACHINE_ID",
+        }
+
+    def test_windows_still_requires_a_set_agent_scan_command_as_a_placeholder(self, monkeypatch):
+        monkeypatch.setenv("AGENT_SCAN_COMMAND", "C:/x/snyk-agent-scan.exe")
+        with (
+            patch(f"{_G}.IS_WINDOWS", True),
+            patch(f"{_G}.rich") as rich_mock,
+            pytest.raises(SystemExit),
+        ):
+            guard_module._env_placeholders_from_args(
+                self._args(no_config_file=True, env_placeholder=self._OWN_NAME_PLACEHOLDERS),
+                True,
+                "pk",
+                "https://api.snyk.io",
+                "m",
+                "",
+            )
+        assert "missing: AGENT_SCAN_COMMAND" in str(rich_mock.print.call_args)
 
     def test_config_file_install_has_no_placeholders(self):
         assert (

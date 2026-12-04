@@ -460,7 +460,10 @@ PUSH_KEY=... sudo -E snyk-agent-scan guard install cursor --managed --url https:
 ```
 
 On Windows, `powershell -File` can't set environment variables, so every value must already be in the agent's
-environment under its own name. `--env-placeholder` then only accepts `NAME=NAME`.
+environment under its own name. `--env-placeholder` then only accepts `NAME=NAME`. If you don't set
+`AGENT_SCAN_COMMAND`, install can't pass the Agent Scan executable it would otherwise use to the hooks, so it skips
+the session-start discovery hook and says so. To install it, set `AGENT_SCAN_COMMAND` in the agent's environment and
+pass `--env-placeholder AGENT_SCAN_COMMAND=AGENT_SCAN_COMMAND`.
 
 **Security.** A value that doesn't come from the configuration file comes from whatever sets the agent's environment
 or writes the hook command. That includes the push key, and so the tenant whose policy decides and which receives the

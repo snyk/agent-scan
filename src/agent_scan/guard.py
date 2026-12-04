@@ -380,7 +380,7 @@ def _env_placeholders_from_args(
             "REMOTE_HOOKS_BASE_URL": url,
             "MACHINE_ID": machine_id,
             "MACHINE_SERIAL": machine_serial,
-            "AGENT_SCAN_COMMAND": _agent_scan_command() or "",
+            "AGENT_SCAN_COMMAND": _install_agent_scan_command(placeholders) or "",
         }
         _check_env_mode(values, placeholders)
     except ValueError as e:
@@ -455,7 +455,7 @@ def _run_install(args) -> None:
     # A placeholder is expanded only when the hook runs, so install can check only a literal value.
     if env_placeholders is None or "AGENT_SCAN_COMMAND" not in env_placeholders:
         try:
-            _check_agent_scan_command(_agent_scan_command() or "")
+            _check_agent_scan_command(_install_agent_scan_command(env_placeholders) or "")
         except ValueError as e:
             rich.print(f"[bold red]Error:[/bold red] {e}")
             sys.exit(1)
@@ -1021,9 +1021,17 @@ def _install_hooks(
     push_key_changed = bool(old_push_key) and old_push_key != push_key
 
     configured_agent_scan_command = os.environ.get("AGENT_SCAN_COMMAND", "").strip()
-    agent_scan_command = _agent_scan_command()
+    agent_scan_command = _install_agent_scan_command(env_placeholders)
     install_discovery = agent_scan_command is not None
-    if not configured_agent_scan_command and agent_scan_command is not None:
+    if agent_scan_command is None and _agent_scan_command() is not None:
+        # Dropped by _install_agent_scan_command: Windows env mode with an inferred value only.
+        rich.print(
+            "[yellow]Warning:[/yellow] On Windows, --no-config-file can't pass the inferred Agent Scan "
+            "executable to the hooks; the session-start discovery hook will not be installed. To install "
+            "it, set AGENT_SCAN_COMMAND in the agent's environment and pass "
+            "--env-placeholder AGENT_SCAN_COMMAND=AGENT_SCAN_COMMAND."
+        )
+    elif not configured_agent_scan_command and agent_scan_command is not None:
         rich.print(
             "[yellow]Warning:[/yellow] AGENT_SCAN_COMMAND is not set; temporarily using the current "
             "Agent Scan executable. AGENT_SCAN_COMMAND will become mandatory once ADS Installer is updated."
@@ -3147,6 +3155,24 @@ def _agent_scan_command() -> str | None:
     if console_script.is_file() and os.access(console_script, os.X_OK):
         return str(console_script.absolute())
     return None
+
+
+def _install_agent_scan_command(env_placeholders: Mapping[str, str] | None) -> str | None:
+    """The AGENT_SCAN_COMMAND this install writes: _agent_scan_command(), except on Windows with
+    --no-config-file when it was only inferred (AGENT_SCAN_COMMAND not set and no placeholder).
+
+    `powershell -File` can't pass a value to the hooks, which would need it in their environment
+    under its own name, and the admin never set one there. The value is dropped, so discovery is
+    not installed, instead of the install refusing a value the admin never gave.
+    """
+    if (
+        env_placeholders is not None
+        and IS_WINDOWS
+        and "AGENT_SCAN_COMMAND" not in env_placeholders
+        and not os.environ.get("AGENT_SCAN_COMMAND", "").strip()
+    ):
+        return None
+    return _agent_scan_command()
 
 
 def _build_discover_hook_command(script_path: Path, hook_client: str, *, prefix: tuple[str, ...] = ()) -> str:
