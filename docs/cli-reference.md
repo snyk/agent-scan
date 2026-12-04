@@ -406,6 +406,109 @@ configuration file, set them again after installing or uninstalling.
 | `--managed` | boolean | `false` | Install in the admin/MDM-managed configuration rather than the user configuration. |
 | `--check-installed` | boolean | `false` | With `--managed`, skip agents that are not installed for any user on the machine. Without it, managed installs do not check. Non-managed installs always check. |
 | `--test` | boolean | `false` | **Deprecated/no-op.** |
+| `--no-config-file` | boolean | `false` | Write no guard configuration file, and remove an existing one; the hooks then read their values from the environment, which the commands set (see below). Needs `PUSH_KEY` set and `--env-placeholder PUSH_KEY=<VAR>`. |
+| `--env-placeholder NAME=VAR` | string, repeatable | — | With `--no-config-file`, write `NAME="$VAR"` into the hook commands, expanded when the hook runs. `NAME` is one of `PUSH_KEY`, `REMOTE_HOOKS_BASE_URL`, `MACHINE_ID`, `MACHINE_SERIAL`, `AGENT_SCAN_COMMAND`. Values without a placeholder are written as literals; the push key never is. `AGENT_SCAN_COMMAND` must be the absolute path of an executable file: install refuses another literal value, and the discovery hook skips another expanded one. |
+
+#### Where the hooks get their values
+
+By default, `guard install` writes the hook values to `snyk-agent-guard.conf`, next to the hook scripts. That's `PUSH_KEY`, or with [machine identity](#guard-machine-identity)
+`ADS_TOKEN_COMMAND`, plus `REMOTE_HOOKS_BASE_URL`, `TENANT_ID`, `MACHINE_ID`, `MACHINE_SERIAL` and
+`AGENT_SCAN_COMMAND`. The hook commands carry no values. The scripts parse the file line by line and never source or
+evaluate it.
+
+The file holds the push key. A user install writes it private (mode 0600) to the user whose agent runs the hooks;
+when root runs a user install (e.g. an MDM script), the file is given to the owner of the agent's configuration or of the
+nearest existing directory above it (or else of the home directory), the first that isn't root's, so the hooks can
+still read it, and runs its install-time test event as that user (with the user's primary group and only the environment
+the hook needs: `PATH`, locale, proxy and CA settings), never as root. If that owner has no account entry (a deleted
+account, an unreachable directory service), install stops before writing anything; install as that user or restore
+the account. A managed install writes it
+root-owned and exactly as readable as the managed agent configuration it sits next to: the same read permissions and
+group, so a 0640 or 0600 policy stays as narrow. On a fresh managed install it gets 0644 less the umask, as the agent
+configuration install creates then does. A managed install refuses a managed configuration that is a symlink into
+another directory, before anything is written: the file would sit next to the link, outside the access limits of the
+target's directory. Install with `--file <real path>` instead. A managed install also refuses, with or without
+`--no-config-file`, a `hooks` directory, `snyk-agent-guard.conf` or hook script that is a symlink outside the agent
+configuration's directory, before anything is written: the push key and the scripts the install-time test runs as
+root must stay behind that directory's access limits. A user install run as root writes into directories the user
+controls, where any link, including the agent configuration's own directory (such as `~/.claude` or
+`~/.copilot/hooks`), would have root replace the file it points to. So it writes only inside the home directory of the
+account that runs the hooks (from its account entry, not `HOME`): the agent configuration, the `hooks` directory,
+`snyk-agent-guard.conf` and the hook scripts must all resolve inside it, or install stops before writing anything. The
+agent configuration may be a symlink within that home: the hook files go next to the link. To install somewhere else,
+run install as that user. When everything is root's (root's own agents, e.g. in a container), none of this applies.
+These checks run before install writes; they can't stop a user from swapping in a symlink while a root-run install is
+running.
+
+The scripts resolve each value on its own:
+
+1. **The configuration file wins.** A key the file contains is used even when it's empty (`PUSH_KEY=`). Install
+   writes every key, unset ones empty, so an installed file pins all values and the agent's environment changes
+   nothing.
+2. **A key the file doesn't contain, or every key when there's no file, comes from elsewhere:**
+   - bash: the environment variable of the same name. `PUSHKEY` stands in only for an unset `PUSH_KEY`.
+   - PowerShell: the parameter (`-PushKey`, `-RemoteUrl`, `-MachineId`, `-MachineSerial`, `-TokenCommand`,
+     `-TenantId`; `-AgentScanCommand` for discovery), then the environment variable. A `-TokenCommand` parameter
+     outranks a push key from the environment, as in earlier versions.
+
+   This applies to `PUSH_KEY`, `REMOTE_HOOKS_BASE_URL`, `MACHINE_ID`, `MACHINE_SERIAL`, `ADS_TOKEN_COMMAND`,
+   `TENANT_ID` and `AGENT_SCAN_COMMAND`. So hook commands written by earlier versions, which carry these values, keep
+   working with the new scripts before `guard install` writes the file.
+
+   Such values are checked harder than the file's: `REMOTE_HOOKS_BASE_URL` must be https to `snyk.io` or a
+   subdomain, and `ADS_TOKEN_COMMAND`, which the hook runs on every call, must be the absolute path of an existing
+   executable file. A push key still wins over machine identity.
+
+If a required value is missing everywhere or isn't valid, for example a `REMOTE_HOOKS_BASE_URL` from the environment
+that isn't a Snyk endpoint, the hook fails open: exit 0, one line on stderr, and the `systemMessage` where supported.
+A lost or broken configuration then doesn't block the agent. A file that exists but can't be read, for example one
+without read permission, also fails open, and nothing falls back. The discovery hook does nothing in these cases.
+
+This lets the hook scripts run without `guard install`, for example from a plugin that ships them with commands like
+`PUSH_KEY="$PUSH_KEY" bash .../snyk-agent-guard.sh --client claude-code`.
+
+With `--no-config-file`, install writes no such file, and removes an existing one, which would otherwise pin every
+value. It's for push-key installs only; with `ADS_TOKEN_COMMAND` set, install fails. On POSIX the commands set the
+values, from differently named variables if you like, for example secrets:
+
+```bash
+PUSH_KEY=... sudo -E snyk-agent-scan guard install cursor --managed --url https://api.snyk.io \
+  --no-config-file --env-placeholder PUSH_KEY=SNYK_ADS_PUSH_KEY --env-placeholder MACHINE_ID=SNYK_ADS_MACHINE_ID
+# writes: PUSH_KEY="$SNYK_ADS_PUSH_KEY" REMOTE_HOOKS_BASE_URL='https://api.snyk.io' MACHINE_ID="$SNYK_ADS_MACHINE_ID" \
+#         bash '/etc/cursor/hooks/snyk-agent-guard.sh' --client cursor
+```
+
+On Windows, `powershell -File` can't set environment variables, so every value must already be in the agent's
+environment under its own name. `--env-placeholder` then only accepts `NAME=NAME`. If you don't set
+`AGENT_SCAN_COMMAND`, install can't pass the Agent Scan executable it would otherwise use to the hooks, so it skips
+the session-start discovery hook and says so. To install it, set `AGENT_SCAN_COMMAND` in the agent's environment and
+pass `--env-placeholder AGENT_SCAN_COMMAND=AGENT_SCAN_COMMAND`.
+
+**Security.** A value that doesn't come from the configuration file comes from whatever sets the agent's environment
+or writes the hook command. That includes the push key, and so the tenant whose policy decides and which receives the
+events. Rely on it only where an administrator controls that environment, such as agent secrets or MDM. Don't rely on
+it where a repository or user can set it, for example through `env` in a project's agent settings. An installed
+configuration file pins every value, so this applies only to keys the file lacks or to hooks without one. The
+scripts limit the damage:
+
+- A `REMOTE_HOOKS_BASE_URL` from the environment or a parameter must be `https://` to `snyk.io` or a subdomain. Any
+  other URL is refused, `localhost` included, so events and the push key can't be sent anywhere else. A local
+  endpoint, for example in a developer setup, goes in the configuration file, which is not checked.
+- An `ADS_TOKEN_COMMAND` from the environment or a parameter, which the hook runs on every call, must be the
+  absolute path of an existing executable file, and it's used only when there's no push key. A configuration file
+  written by install contains every key, so its empty `ADS_TOKEN_COMMAND` blocks one from elsewhere.
+- A `PUSH_KEY="$VAR"` placeholder that expands to nothing counts as set, so it doesn't fall back to an inherited
+  `PUSHKEY`.
+- The discovery hook runs `AGENT_SCAN_COMMAND` only if it's the absolute path of an executable file, wherever the
+  value comes from. It never evaluates it as a shell command. A relative path, which would resolve against the
+  agent's working directory (the repository), is refused.
+
+Without a configuration file there's no configuration checksum, so Agent Guard can't detect a change to the values
+between installs.
+
+`guard uninstall` never revokes a push key that the hooks take from their environment: a `"$VAR"` placeholder, or an
+inherited variable. Revoke it in Snyk when nothing else uses it. A key in the configuration file, or one an earlier version wrote onto
+the command, is revoked as before.
 
 ### `guard discover`
 
@@ -445,19 +548,19 @@ kept.
 | `TENANT_ID` | Tenant UUID alternative to `--tenant-id` |
 | `SNYK_TOKEN` | Required to mint/revoke push keys and verify that Guard is enabled for the tenant |
 | `MACHINE_ID` | Required non-anonymous machine identifier sent with hook events; alternative to `guard install --machine-id` |
-| `MACHINE_SERIAL` | Optional hardware serial captured by `guard install` for hook and discovery events. Sent as `machine_serial` alongside the hostname; absent or empty values become JSON `null`. The captured value, including an empty value, overrides any later inherited `MACHINE_SERIAL`. Does not change `MACHINE_ID`. |
-| `AGENT_SCAN_COMMAND` | Optional Agent Scan command invoked by the session-start discovery hook, with the hook arguments appended. The hook is installed only when this is set. A value that is not an existing executable file is run as a shell command. |
+| `MACHINE_SERIAL` | Optional hardware serial captured by `guard install` for hook and discovery events. Sent as `machine_serial` alongside the hostname; absent or empty values become JSON `null`. The captured value, including an empty value, overrides any later inherited `MACHINE_SERIAL`. The exception is Windows with `--no-config-file`: there every hook value, the serial included, comes from the hook's environment when it runs, so nothing is captured. Does not change `MACHINE_ID`. |
+| `AGENT_SCAN_COMMAND` | Optional Agent Scan command invoked by the session-start discovery hook, with the hook arguments appended. The hook is installed only when this is set. It must be the absolute path of an executable file, such as the `snyk-agent-scan` binary: `guard install` refuses anything else, and the hook never runs it as a shell command. |
 | `ADS_TOKEN_COMMAND` | Machine identity: a command that prints a machine access token on stdout when run as `<command> token --base-url <url>`, where `<url>` is `guard install --url`. Set together with `TENANT_ID`; see [Guard machine identity](#guard-machine-identity). |
 
-Pass `MACHINE_SERIAL` again whenever you reinstall or update Guard hooks. Reinstalling without it, or with a blank value, replaces any previously captured serial with JSON `null`; the old value is not preserved.
+Pass `MACHINE_SERIAL` again whenever you reinstall or update Guard hooks. Reinstalling without it, or with a blank value, replaces any previously captured serial with JSON `null`; the old value is not preserved. On Windows with `--no-config-file`, set it in the hook's environment instead.
 
 #### Guard machine identity
 
 The ADS installer decides how the hooks authenticate and passes `guard install` either a push key or a machine identity: `ADS_TOKEN_COMMAND` and `TENANT_ID` (or `--tenant-id`), for user-mode installs on an enrolled machine. Machine identity needs both, as in `scan`. `TENANT_ID` alone is the push-key flow's tenant, and `ADS_TOKEN_COMMAND` without `TENANT_ID` prints a warning and uses the push key. The API is `--url`, as for a push key; the token command refuses any API other than the one the machine enrolled with. `ADS_BASE_URL` is not used.
 
-- **Install:** `guard install` runs `"$ADS_TOKEN_COMMAND" token --base-url <--url>` once as a check. If it fails (non-zero exit, timeout, no single token on stdout), the install fails with an error and exit code 1 and changes nothing. A `TENANT_ID` that is not a plain id (letters, digits, `.`, `_`, `~`, `-`), or a `--url` with quotes, backslashes or whitespace fails the same way. No push key is minted or used, even when `PUSH_KEY` is also set. The hook commands carry `ADS_TOKEN_COMMAND`, `REMOTE_HOOKS_BASE_URL`, `TENANT_ID`, `MACHINE_ID` and `MACHINE_SERIAL` (`-TokenCommand`, `-RemoteUrl`, `-TenantId`, `-MachineId`, `-MachineSerial` for PowerShell) and no push key or other secret (POSIX commands set `PUSH_KEY` and `PUSHKEY` empty). The test event goes through the tenant route like every later hook event; if it is rejected, the install fails as it does with a push key. `--managed` installs use a push key only and fail when `ADS_TOKEN_COMMAND` is set.
-- **Hook runtime:** on every invocation the hooks, and the events that `guard install` and `guard discover` send themselves, run the token command and send the event to `POST {REMOTE_HOOKS_BASE_URL}/hidden/tenants/{TENANT_ID}/agent-monitor/hooks/{client}?version=2025-11-11` (the same version as the push-key route) with `Authorization: Bearer <token>` and no `X-Client-Id`. The token command's time counts toward the 60-second request budget. If it fails, the hook fails open like an unreachable API (exit 0, one stderr line, the `systemMessage` where supported); it never falls back to the push key. The payload and the other headers are the same as with a push key. The token is never logged and never put on a command line. A push key wins over machine identity in the hooks and in `guard discover`: a hook installed with a push key ignores any `ADS_TOKEN_COMMAND` in the agent's environment, and a machine identity hook ignores any `PUSH_KEY` there.
-- **Switching:** re-running `guard install` in the other mode replaces the installed hooks. Switching from a push key to machine identity does not revoke the old push key, because a machine identity install has no Snyk API token to revoke it with; install warns, and the key stays active until you revoke it in Snyk. `guard status` shows `[Machine identity]` for such hooks, and `guard uninstall` removes them without a push key to revoke.
+- **Install:** `guard install` runs `"$ADS_TOKEN_COMMAND" token --base-url <--url>` once as a check. If it fails (non-zero exit, timeout, no single token on stdout), the install fails with an error and exit code 1 and changes nothing. A `TENANT_ID` that is not a plain id (letters, digits, `.`, `_`, `~`, `-`), or a `--url` with quotes, backslashes or whitespace fails the same way. No push key is minted or used, even when `PUSH_KEY` is also set. The [configuration file](#where-the-hooks-get-their-values) holds `ADS_TOKEN_COMMAND`, `REMOTE_HOOKS_BASE_URL`, `TENANT_ID`, `MACHINE_ID` and `MACHINE_SERIAL`, and no push key or other secret. The test event goes through the tenant route like every later hook event; if it is rejected, the install fails as it does with a push key. `--managed` installs use a push key only and fail when `ADS_TOKEN_COMMAND` is set.
+- **Hook runtime:** on every invocation the hooks, and the events that `guard install` and `guard discover` send themselves, run the token command and send the event to `POST {REMOTE_HOOKS_BASE_URL}/hidden/tenants/{TENANT_ID}/agent-monitor/hooks/{client}?version=2025-11-11` (the same version as the push-key route) with `Authorization: Bearer <token>` and no `X-Client-Id`. The token command's time counts toward the 60-second request budget. If it fails, the hook fails open like an unreachable API (exit 0, one stderr line, the `systemMessage` where supported); it never falls back to the push key. The payload and the other headers are the same as with a push key. The token is never logged and never put on a command line. A push key wins over machine identity in the hooks and in `guard discover`. Install writes every key to the configuration file, `PUSH_KEY` empty, so an `ADS_TOKEN_COMMAND` or `PUSH_KEY` in the agent's environment can't change the mode. Hooks without a configuration file take machine identity from the command or the environment, with the checks in "Where the hooks get their values" above.
+- **Switching:** re-running `guard install` in the other mode rewrites the configuration file; the hook commands stay the same. Switching from a push key to machine identity does not revoke the old push key, because a machine identity install has no Snyk API token to revoke it with; install warns, and the key stays active until you revoke it in Snyk. `guard status` shows `[Machine identity]` for such hooks, and `guard uninstall` removes them without a push key to revoke.
 
 ## Environment variables
 

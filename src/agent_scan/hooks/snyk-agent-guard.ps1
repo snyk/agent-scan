@@ -3,28 +3,40 @@
 # Supports Claude Code, Cursor, Codex, and Github Copilot via the -Client argument.
 #
 # Usage:
-#   powershell -File snyk-agent-guard.ps1 -Client claude-code -PushKey '...' -RemoteUrl 'https://...'
-#   powershell -File snyk-agent-guard.ps1 -Client cursor -TokenCommand '...' -RemoteUrl 'https://...' -TenantId '...'
+#   powershell -File snyk-agent-guard.ps1 -Client claude-code
+#   powershell -File snyk-agent-guard.ps1 -Client claude-code -PushKey '...' -RemoteUrl 'https://...' -MachineId '...'
+#
+# Values are read from snyk-agent-guard.conf next to this script, written by
+# `snyk-agent-scan guard install` (see the Configuration section below), and the file wins: a
+# key it contains is used even when empty, and guard install writes every key, so an installed
+# file pins all values. Only a key the file does not contain, or every key when there is no
+# file, comes from the parameter (-PushKey, -RemoteUrl, -MachineId, -MachineSerial,
+# -TokenCommand, -TenantId) and then from the environment (PUSH_KEY, or PUSHKEY when PUSH_KEY
+# is unset; REMOTE_HOOKS_BASE_URL, MACHINE_ID, MACHINE_SERIAL, ADS_TOKEN_COMMAND, TENANT_ID).
+# Such a REMOTE_HOOKS_BASE_URL must be https to snyk.io or a subdomain, and such an
+# ADS_TOKEN_COMMAND the fully qualified path of an existing file. A -TokenCommand parameter
+# outranks a push key from the environment. A file that exists but can't be read fails open,
+# and so does a missing, empty or invalid required value (see below), so a lost or broken
+# configuration does not block the agent.
 #
 # Reads a JSON payload from stdin and POSTs it (base64-encoded) to the Agent Guard endpoint.
 #
 # Two auth modes, chosen by guard install and never mixed (see snyk-agent-guard.sh): the push key
-# (-PushKey, -RemoteUrl), or machine identity (-TokenCommand, -RemoteUrl and -TenantId, or
-# ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID). With machine identity every run calls
+# (PUSH_KEY, REMOTE_HOOKS_BASE_URL), or machine identity (ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL
+# and TENANT_ID). With machine identity every run calls
 # `<token command> token --base-url <remote url>` and POSTs to the tenant route with the token as
-# a bearer token. A push key wins: parameters are looked at before env vars, and at each level a
-# push key before machine identity, so an ADS_TOKEN_COMMAND in the agent's environment cannot change a hook installed
-# with -PushKey, and a PUSH_KEY there cannot change one installed with -TokenCommand. Machine
-# identity applies when it is chosen that way; a missing value is then a usage error. A token
-# command that fails, times out or prints anything other than one token fails open like an
-# unreachable API; there is no fallback to the push key. The token is never logged and never put
-# on a command line.
+# a bearer token. A push key wins: when PUSH_KEY is set, ADS_TOKEN_COMMAND is ignored. Machine
+# identity applies when no push key is set and ADS_TOKEN_COMMAND is; a missing value then fails
+# open. A token command that fails, times out or prints anything other than one token
+# fails open like an unreachable API; there is no fallback to the push key. The token is never
+# logged and never put on a command line.
 #
 # The request is bounded by $TIMEOUT_SECONDS below. Transport and HTTP failures, that timeout
 # included, fail open: exit 0, one line on stderr, and on stdout a systemMessage JSON object
 # for the clients whose hook output defines one (Claude Code, Codex) so the user is told
-# that Agent Guard did not validate the action; nothing on stdout for the others. Usage
-# errors exit 1.
+# that Agent Guard did not validate the action; nothing on stdout for the others. A missing,
+# unreadable or incomplete configuration fails open the same way. Errors in the hook command
+# itself exit 1.
 #
 # Requirements: PowerShell 5.1+ (built-in on Windows 10+)
 #
@@ -33,23 +45,15 @@ param(
     [ValidateSet("claude-code","cursor","codex","github-copilot")]
     [string]$Client,
 
-    [Parameter(Mandatory=$false)]
+    # Used for a key the configuration file does not contain (see the header).
     [string]$PushKey,
-
-    [Parameter(Mandatory=$false)]
     [string]$RemoteUrl,
-
-    [Parameter(Mandatory=$false)]
-    [string]$TenantId,
-
-    [Parameter(Mandatory=$false)]
     [string]$MachineId,
-
-    [Parameter(Mandatory=$false)]
     [string]$MachineSerial,
 
-    [Parameter(Mandatory=$false)]
-    [string]$TokenCommand
+    # Hook commands written by earlier versions pass these for machine identity.
+    [string]$TokenCommand,
+    [string]$TenantId
 )
 
 $ErrorActionPreference = "Stop"
@@ -74,14 +78,15 @@ $FAIL_OPEN_MESSAGE = "Unable to reach Snyk Evo to validate agent behavior. Pleas
 # get nothing on stdout).
 $SYSTEM_MESSAGE_CLIENTS = @("claude-code", "codex")
 
-# Transport and HTTP failures must not block the agent (see snyk-agent-guard.sh): exit 0,
-# the user-facing sentence plus the technical reason on stderr, and the sentence as a
-# systemMessage on stdout only where the client renders it. [Console]::Error is used
-# instead of Write-Error, which $ErrorActionPreference = "Stop" would turn into a
-# terminating error, a multi-line ErrorRecord and exit code 1. Usage errors below keep
-# Write-Error and exit 1.
-function FailOpen([string]$reason) {
-    [Console]::Error.WriteLine("snyk-agent-guard: $FAIL_OPEN_MESSAGE ($reason; failing open)")
+# Transport and HTTP failures, and a configuration that can't be used, must not block the
+# agent (see snyk-agent-guard.sh): exit 0, the user-facing sentence plus the technical reason
+# on stderr, and the sentence as a systemMessage on stdout only where the client renders it.
+# [Console]::Error is used instead of Write-Error, which $ErrorActionPreference = "Stop" would
+# turn into a terminating error, a multi-line ErrorRecord and exit code 1. Errors in the hook
+# command itself (no payload) keep Write-Error and exit 1.
+function FailOpen([string]$reason = "") {
+    $detail = if ($reason) { "$reason; " } else { "" }
+    [Console]::Error.WriteLine("snyk-agent-guard: $FAIL_OPEN_MESSAGE (${detail}failing open)")
     if ($SYSTEM_MESSAGE_CLIENTS -contains $Client) {
         [Console]::Out.WriteLine('{"systemMessage":"' + $FAIL_OPEN_MESSAGE + '"}')
     }
@@ -141,62 +146,87 @@ function Get-AccessToken([string]$command, [string]$baseUrl, [int]$timeoutSecond
 # Main
 # ---------------------------------------------------------------------------
 
-# Parameters take precedence over env vars, and at each level a push key over machine identity
-# (see the header).
-if ($PushKey) {
-    $machineIdentity = $false
-} elseif ($TokenCommand) {
-    $machineIdentity = $true
-} elseif ($env:PUSH_KEY -or $env:PUSHKEY) {
-    $machineIdentity = $false
-} else {
-    $machineIdentity = [bool]$env:ADS_TOKEN_COMMAND
-}
-if ($machineIdentity) {
-    if (-not $TokenCommand) { $TokenCommand = $env:ADS_TOKEN_COMMAND }
-    if (-not $RemoteUrl) { $RemoteUrl = $env:REMOTE_HOOKS_BASE_URL }
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+# Installation configuration, written by `snyk-agent-scan guard install` next to this
+# script.
+$ConfigFile = Join-Path $PSScriptRoot "snyk-agent-guard.conf"
+# The endpoint an environment may name: https to snyk.io or a subdomain. The
+# configuration file is trusted and not checked, so a local endpoint goes there.
+$EnvUrlPattern = '^https://([A-Za-z0-9-]+\.)*snyk\.io(:[0-9]+)?(/.*)?$'
+$Config = @{}
+if (Test-Path -LiteralPath $ConfigFile) {
+    # The file's values can't be known, so nothing falls back. Fails open like an unreachable
+    # API: exiting 1 would block the agent (Copilot denies the tool call).
+    if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
+        FailOpen
+    }
+    try {
+        $configLines = @(Get-Content -LiteralPath $ConfigFile -Encoding UTF8)
+    } catch {
+        FailOpen
+    }
+    foreach ($line in $configLines) {
+        $parts = $line.Split([char[]]@('='), 2)
+        if ($parts.Count -eq 2) { $Config[$parts[0]] = $parts[1] }
+    }
 }
 
+# A key in the file wins even when empty; only an absent one comes from the parameter, then
+# the environment.
+function Resolve-Value([string]$key, [string]$parameter, [string]$fromEnv) {
+    if ($Config.ContainsKey($key)) { return $Config[$key] }
+    if ($parameter) { return $parameter }
+    return $fromEnv
+}
+# PUSHKEY stands in only for an unset PUSH_KEY. As in earlier versions, a -TokenCommand
+# parameter outranks a push key from the environment, so the environment can't switch a
+# machine-identity command to the push key.
+$tokenCommandParam = $TokenCommand -and -not $Config.ContainsKey("ADS_TOKEN_COMMAND")
+$envPushKey = if ($tokenCommandParam) { "" } elseif (Test-Path Env:PUSH_KEY) { $env:PUSH_KEY } else { $env:PUSHKEY }
+$PushKey = Resolve-Value "PUSH_KEY" $PushKey $envPushKey
+$urlFromFile = $Config.ContainsKey("REMOTE_HOOKS_BASE_URL")
+$RemoteUrl = Resolve-Value "REMOTE_HOOKS_BASE_URL" $RemoteUrl $env:REMOTE_HOOKS_BASE_URL
+if (-not $urlFromFile -and $RemoteUrl -and $RemoteUrl -cnotmatch $EnvUrlPattern) {
+    # Not from the file, which is trusted and never checked.
+    FailOpen
+}
+$MachineId = Resolve-Value "MACHINE_ID" $MachineId $env:MACHINE_ID
+$MachineSerial = Resolve-Value "MACHINE_SERIAL" $MachineSerial $env:MACHINE_SERIAL
+# Machine identity falls back too, so earlier versions' commands keep working without a file.
+# A token command from elsewhere is checked harder (below), because the hook runs it every time.
+$tokenCommandFromFile = $Config.ContainsKey("ADS_TOKEN_COMMAND")
+$TokenCommand = Resolve-Value "ADS_TOKEN_COMMAND" $TokenCommand $env:ADS_TOKEN_COMMAND
+$TenantId = Resolve-Value "TENANT_ID" $TenantId $env:TENANT_ID
+
+# A push key wins over machine identity (see the header).
+$machineIdentity = (-not $PushKey) -and [bool]$TokenCommand
+# A missing or invalid value fails open, like a lost configuration file (see FailOpen).
+if (-not $RemoteUrl) { FailOpen }
 if ($machineIdentity) {
-    if (-not $TenantId) { $TenantId = $env:TENANT_ID }
-    $required = "machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID"
-    if (-not $RemoteUrl) {
-        Write-Error "REMOTE_HOOKS_BASE_URL is required (pass -RemoteUrl or set env var; $required)"
-        exit 1
-    }
-    if (-not $TenantId) {
-        Write-Error "TENANT_ID is required (pass -TenantId or set env var; $required)"
-        exit 1
-    }
+    # Machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID.
+    if (-not $TenantId) { FailOpen }
     # A bare name would be looked up in PATH and the current directory.
-    if (-not [System.IO.Path]::IsPathRooted($TokenCommand)) {
-        Write-Error "ADS_TOKEN_COMMAND must be an absolute path"
-        exit 1
+    if (-not [System.IO.Path]::IsPathRooted($TokenCommand)) { FailOpen }
+    # One from a parameter or the environment must also be fully qualified (IsPathRooted accepts a
+    # drive-relative C:name, which resolves against the working directory) and an existing file.
+    # The file is trusted.
+    if (-not $tokenCommandFromFile) {
+        $qualified = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+            $TokenCommand -match '^([A-Za-z]:[\\/]|[\\/]{2})'
+        } else {
+            $TokenCommand.StartsWith('/')
+        }
+        if (-not $qualified -or -not (Test-Path -LiteralPath $TokenCommand -PathType Leaf)) { FailOpen }
     }
     # Tenant ids are UUIDs; one that would need escaping in the URL path is refused.
-    if ($TenantId -notmatch '^[A-Za-z0-9._~-]+$') {
-        Write-Error "TENANT_ID is not a valid tenant id"
-        exit 1
-    }
-} else {
-    if (-not $PushKey) { $PushKey = if ($env:PUSH_KEY) { $env:PUSH_KEY } elseif ($env:PUSHKEY) { $env:PUSHKEY } else { $null } }
-    if (-not $PushKey) {
-        Write-Error "PUSH_KEY is required (pass -PushKey or set env var)"
-        exit 1
-    }
-
-    if (-not $RemoteUrl) { $RemoteUrl = $env:REMOTE_HOOKS_BASE_URL }
-    if (-not $RemoteUrl) {
-        Write-Error "REMOTE_HOOKS_BASE_URL is required (pass -RemoteUrl or set env var)"
-        exit 1
-    }
+    if ($TenantId -notmatch '^[A-Za-z0-9._~-]+$') { FailOpen }
+} elseif (-not $PushKey) {
+    FailOpen
 }
-
-if (-not $MachineId) { $MachineId = $env:MACHINE_ID }
-if (-not $MachineId) {
-    Write-Error "MACHINE_ID is required (pass -MachineId or set env var)"
-    exit 1
-}
+if (-not $MachineId) { FailOpen }
 
 switch ($Client) {
     "claude-code" {
