@@ -50,6 +50,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/signed-pe-fixtures
           key: windows-snyk-cli-1.1309.0-659f2bb5e86a2f72e0ec880eab57b841b251fe58ef18a50733ed86c705f14cf1
+      - name: Check cache-only Windows trust before other native tests
+        if: runner.os == 'Windows'
+        env:
+          AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures
+        run: uv run --frozen --extra test -m pytest -s -q -o addopts='' tests/e2e/test_windows_binary.py::test_clean_runner_cache_only_trust
       - name: Run tests
         env:
           AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures

@@ -28,7 +28,7 @@ from agent_scan.models import (
     UnknownMCPConfig,
     UserDeclinedError,
 )
-from agent_scan.signed_binary import check_server_signature
+from agent_scan.signed_binary import check_server_signature, run_signature_checks
 from agent_scan.skill_client import (
     SkillInspectionError,
     collect_skill_files,
@@ -177,7 +177,9 @@ async def get_mcp_config_per_home_directory(
             server_configs_by_name = mcp_config.get_servers()
             for server_config in server_configs_by_name.values():
                 if isinstance(server_config, StdioServer):
-                    server_config = check_server_signature(server_config)
+                    server_config = await run_signature_checks(
+                        check_server_signature, server_config, source=str(mcp_config_path_expanded)
+                    )
             mcp_configs[mcp_config_path_expanded.as_posix()] = [
                 (server_name, server) for server_name, server in server_configs_by_name.items()
             ]

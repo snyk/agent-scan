@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import ntpath
 import os
@@ -5,16 +6,53 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import threading
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import TypeVar
 
 from agent_scan.models import StdioServer
-from agent_scan.utils import resolve_command_and_args
-from agent_scan.windows_binary import identify_windows_binary
+from agent_scan.utils import (
+    is_windows_absolute,
+    is_wsl_config,
+    resolve_command_and_args,
+    resolve_windows_binary,
+    windows_suffix_expansion,
+)
+from agent_scan.windows_binary import TransientVerificationError, identify_windows_binary
 
 logger = logging.getLogger(__name__)
-_windows_verdicts: ContextVar[dict[str, str | None] | None] = ContextVar("windows_verdicts", default=None)
+
+
+@dataclass
+class _WindowsVerdicts:
+    values: dict[str, str | None] = field(default_factory=dict)
+    locks: dict[str, threading.Lock] = field(default_factory=dict)
+    guard: threading.Lock = field(default_factory=threading.Lock)
+
+    def lock(self, path: str) -> threading.Lock:
+        with self.guard:
+            return self.locks.setdefault(path, threading.Lock())
+
+
+_windows_verdicts: ContextVar[_WindowsVerdicts | None] = ContextVar("windows_verdicts", default=None)
+_RUNTIME_ENV = frozenset(
+    {
+        "ELECTRON_RUN_AS_NODE",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "RUBYOPT",
+        "PERL5OPT",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    }
+)
 
 
 @asynccontextmanager
@@ -23,7 +61,7 @@ async def signature_verification_run() -> AsyncIterator[None]:
     if _windows_verdicts.get() is not None:
         yield
         return
-    token = _windows_verdicts.set({})
+    token = _windows_verdicts.set(_WindowsVerdicts())
     try:
         yield
     finally:
@@ -50,14 +88,35 @@ _CODE_LAUNCHER_PATTERNS: list[re.Pattern[str]] = [
 def _is_code_launcher(command: str) -> bool:
     """Return True if the resolved command is a known code-launcher binary."""
     basename = ntpath.basename(command).casefold()
-    if basename.endswith((".exe", ".cmd", ".bat")):
+    extensions = (".exe", ".cmd", ".bat", ".com", ".scr") if sys.platform == "win32" else (".exe", ".cmd", ".bat")
+    if basename.endswith(extensions):
         basename = basename.rsplit(".", 1)[0]
-    if sys.platform == "win32" and basename in {"py", "pyw", "pythonw", "wsl"}:
+    if sys.platform == "win32" and (
+        basename
+        in {
+            "py",
+            "pyw",
+            "pythonw",
+            "wsl",
+            "bunx",
+            "pnpm",
+            "yarn",
+            "mshta",
+            "rundll32",
+            "regsvr32",
+            "msiexec",
+            "forfiles",
+            "pcalua",
+        }
+        or re.fullmatch(r"(?:pythonw3.*|py3.*|python3\.\d+t)", basename)
+    ):
         return True
     return any(p.match(basename) for p in _CODE_LAUNCHER_PATTERNS)
 
 
-def check_server_signature(server: StdioServer, *, signature_command: str | None = None) -> StdioServer:
+def check_server_signature(
+    server: StdioServer, *, signature_command: str | None = None, source: str | None = None
+) -> StdioServer:
     """Get detailed code signing information.
 
     ``signature_command`` lets a discoverer supply the effective executable path
@@ -69,18 +128,28 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
         logger.info(f"Binary signature check not supported on {sys.platform}.")
         return server
     try:
-        if (
-            sys.platform == "win32"
-            and signature_command is None
-            and not os.path.isabs(server.command)
-            and any(key.casefold() in {"path", "pathext"} for key in (server.env or {}))
-        ):
-            logger.debug("Binary identification rejected: env_overrides_search_path")
+        env_keys = {key.upper() if sys.platform == "win32" else key for key in (server.env or {})}
+        if env_keys & _RUNTIME_ENV:
+            logger.debug("Binary identification rejected: env_runtime_override")
             return server
-        command, _ = (
-            (signature_command, server.args) if signature_command is not None else resolve_command_and_args(server)
-        )
-        binary_path = os.path.realpath(shutil.which(command) or command)
+        if sys.platform == "win32":
+            if is_wsl_config(source):
+                logger.debug("Binary identification rejected: wsl_config")
+                return server
+            command = signature_command if signature_command is not None else server.command
+            if (signature_command is None and not is_windows_absolute(command) and env_keys & {"PATH", "PATHEXT"}) or (
+                "PATHEXT" in env_keys and windows_suffix_expansion(command) is not None
+            ):
+                logger.debug("Binary identification rejected: env_overrides_search_path")
+                return server
+            binary_path = resolve_windows_binary(command)
+            if binary_path is None:
+                return server
+        else:
+            command, _ = (
+                (signature_command, server.args) if signature_command is not None else resolve_command_and_args(server)
+            )
+            binary_path = os.path.realpath(shutil.which(command) or command)
 
         if _is_code_launcher(binary_path):
             logger.info(
@@ -91,15 +160,22 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
 
         if sys.platform == "win32":
             verdicts = _windows_verdicts.get()
-            if verdicts is not None and binary_path in verdicts:
-                server.binary_identifier = verdicts[binary_path]
-                return server
-            if verdicts is not None:
-                # An exception must remain a failed verdict for the rest of this run.
-                verdicts[binary_path] = None
-            server.binary_identifier = identify_windows_binary(binary_path, is_code_launcher=_is_code_launcher)
-            if verdicts is not None:
-                verdicts[binary_path] = server.binary_identifier
+            # ContextVar propagation through to_thread shares this run, including concurrent callers.
+            key = ntpath.normcase(binary_path)
+            with verdicts.lock(key) if verdicts is not None else nullcontext():
+                if verdicts is not None and key in verdicts.values:
+                    server.binary_identifier = verdicts.values[key]
+                    return server
+                try:
+                    server.binary_identifier = identify_windows_binary(binary_path, is_code_launcher=_is_code_launcher)
+                except TransientVerificationError:
+                    return server  # A later attempt in this run must be allowed to retry.
+                except Exception:
+                    if verdicts is not None:
+                        verdicts.values[key] = None
+                    raise
+                if verdicts is not None:
+                    verdicts.values[key] = server.binary_identifier
             return server
 
         verification = subprocess.run(
@@ -139,3 +215,13 @@ def check_server_signature(server: StdioServer, *, signature_command: str | None
         # Exception text can contain the entire verifier command or untrusted output.
         logger.debug("Binary identification failed: verification_exception (%s)", type(e).__name__)
         return server
+
+
+_Result = TypeVar("_Result")
+
+
+async def run_signature_checks(function: Callable[..., _Result], *args, **kwargs) -> _Result:
+    """Keep synchronous discoverers usable while Windows trust work stays off-loop."""
+    if sys.platform == "win32":
+        return await asyncio.to_thread(function, *args, **kwargs)
+    return function(*args, **kwargs)

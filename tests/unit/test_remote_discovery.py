@@ -191,7 +191,7 @@ def _stdio_found(raw: dict, roots: list[str]) -> dict:
 def test_stdio_roots_resolve_one_executable(tmp_path: Path, monkeypatch) -> None:
     signed: list[str | None] = []
 
-    def fake_sign(server, *, signature_command=None):
+    def fake_sign(server, *, signature_command=None, source=None):
         signed.append(signature_command)
         return server
 
@@ -213,7 +213,7 @@ def test_stdio_roots_resolve_one_executable(tmp_path: Path, monkeypatch) -> None
 def test_stdio_roots_ignored_when_ambiguous_or_escaping(tmp_path: Path, monkeypatch) -> None:
     signed: list[str | None] = []
 
-    def fake_sign(server, *, signature_command=None):
+    def fake_sign(server, *, signature_command=None, source=None):
         signed.append(signature_command)
         return server
 

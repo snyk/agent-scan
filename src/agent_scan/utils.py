@@ -5,6 +5,7 @@ import logging
 import ntpath
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,57 @@ from typing import Any
 from rapidfuzz.distance import Levenshtein
 
 from agent_scan.models import ControlServer, StdioServer
+
+
+def is_windows_absolute(path: str) -> bool:
+    """Accept drive-letter absolute paths, excluding UNC and device namespaces."""
+    return re.match(r"^[A-Za-z]:[\\/]", path) is not None
+
+
+def is_wsl_config(source: str | None) -> bool:
+    # Discoverers sometimes pass a diagnostic label containing the config path.
+    normalized = (source or "").replace("/", "\\").casefold()
+    normalized = normalized.replace("\\\\?\\unc\\", "\\\\")
+    return any(prefix in normalized for prefix in ("\\\\wsl.localhost\\", "\\\\wsl$\\"))
+
+
+def windows_suffix_expansion(command: str) -> list[str] | None:
+    """Return ordered PATHEXT suffixes, or None for an already executable name."""
+    extensions = [
+        ext
+        for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+        if ext.startswith(".") and not any(c in ext for c in "\\/:")
+    ]
+    if command.casefold().endswith(tuple(ext.casefold() for ext in extensions)):
+        return None
+    return extensions
+
+
+def resolve_windows_binary(command: str) -> str | None:
+    """Search only explicit absolute PATH entries, never Windows' implicit CWD.
+
+    Calling shutil.which, even with an explicit PATH, adds CWD on older Python.
+    Relative PATH entries and ambiguous drive-relative commands fail closed.
+    """
+    if is_windows_absolute(command):
+        candidates = [command]
+    elif ntpath.dirname(command) or ntpath.splitdrive(command)[0]:
+        return None
+    else:
+        candidates = []
+        for directory in os.environ.get("PATH", "").split(";"):
+            if len(directory) >= 2 and directory[0] == directory[-1] == '"':
+                directory = directory[1:-1]
+            if is_windows_absolute(directory) and '"' not in directory:
+                candidates.append(ntpath.join(directory, command))
+    extensions = windows_suffix_expansion(command)
+    for candidate in candidates:
+        # Match executable suffix expansion, but do not expand shell syntax.
+        choices = [candidate] if extensions is None else [candidate + ext for ext in extensions]
+        for choice in choices:
+            if os.path.isfile(choice):
+                return os.path.realpath(choice)
+    return None
 
 
 def get_environment() -> str | None:
