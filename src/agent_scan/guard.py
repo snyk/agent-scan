@@ -72,11 +72,26 @@ ALL_CLIENTS = ["claude", "cursor", "codex", "github-copilot"]
 DEFAULT_REMOTE_URL = "https://api.snyk.io"
 # A push-key hook carries PUSH_KEY / -PushKey, a machine identity hook ADS_TOKEN_COMMAND /
 # -TokenCommand, so re-running install in either mode replaces the other's hooks.
+#
+# Later versions keep the values in GUARD_CONFIG_NAME next to the scripts and write commands
+# without them: `bash '<dir>/snyk-agent-guard.sh' --client <client>` or
+# `powershell -File '<dir>\snyk-agent-guard.ps1' -Client <client>` (and the same for the discover
+# script). The last alternative matches that shape, so this version stays a safe rollback target:
+# install replaces those hooks instead of adding a second set, status reports them, and uninstall
+# removes them instead of deleting the scripts they run.
 _DETECTION_RE = re.compile(
     r"(?:PUSH_KEY|ADS_TOKEN_COMMAND)=.*snyk-agent-guard"
-    r"|snyk-agent-guard.*-(?:PushKey|TokenCommand)\b",
+    r"|snyk-agent-guard.*-(?:PushKey|TokenCommand)\b"
+    r"""|(?:^|[\s'"])(?:bash|powershell\s+-File)\s+"""
+    # The script path up to its last separator: single-quoted (with '"'"' or '' for a quote),
+    # double-quoted or unquoted; or only an opening quote; or nothing.
+    r"""(?:'(?:[^'\n]|'"'"'|'')*?[/\\]|"[^"\n]*?[/\\]|[^\s'"]*?[/\\]|['"])?"""
+    r"""snyk-agent-guard(?:-discover)?\.(?:sh|ps1)['"]?\s+(?:--client|-Client)(?:\s|$)""",
     re.DOTALL,
 )
+# Written next to the hook scripts by later versions, which read the hook values from it. This
+# version's scripts never read it; uninstall removes it so no push key is left on disk.
+GUARD_CONFIG_NAME = "snyk-agent-guard.conf"
 # Tenant ids are UUIDs. The hook scripts put the id in the URL path unescaped, so install refuses
 # one that would need escaping there.
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
@@ -804,90 +819,97 @@ def _install_hooks(
             "the session-start discovery hook will not be installed"
         )
     discover_script_path = _discover_script_path(config_path)
-    discover_script_existed = discover_script_path.exists()
 
-    main_script = _copy_hook_script(_forwarder_script_path(config_path))
-    discover_script = _copy_hook_script(discover_script_path) if install_discovery else None
+    # Nothing is live until the agent config is written. If the install fails before that (the
+    # test event is rejected, or anything raises), the previous scripts are put back: the hooks
+    # already installed keep running them. That includes hooks a later version wrote, whose
+    # commands carry no values and which this version's scripts would refuse to run.
+    main_script: _CopiedScript | None = None
+    discover_script: _CopiedScript | None = None
+    try:
+        main_script = _copy_hook_script(_forwarder_script_path(config_path))
+        discover_script = _copy_hook_script(discover_script_path) if install_discovery else None
 
-    dest_path = main_script.path
-    script_updated = main_script.updated or bool(discover_script and discover_script.updated)
-    command = _build_hook_command(
-        push_key,
-        url,
-        dest_path,
-        hook_client,
-        tenant_id=tenant_id,
-        machine_id=machine_id,
-        machine_serial=machine_serial,
-        machine_identity=machine_identity,
-    )
-    discover_command = None
-    if install_discovery:
-        assert agent_scan_command is not None
-        discover_command = _build_discover_hook_command(
+        dest_path = main_script.path
+        script_updated = main_script.updated or bool(discover_script and discover_script.updated)
+        command = _build_hook_command(
             push_key,
             url,
-            discover_script_path,
-            agent_scan_command=agent_scan_command,
+            dest_path,
+            hook_client,
             tenant_id=tenant_id,
             machine_id=machine_id,
             machine_serial=machine_serial,
-            hook_client=hook_client,
             machine_identity=machine_identity,
         )
-    prepared_config, prepared_content, hooks_diff, preserved = _prepare_client_config(
-        client,
-        command,
-        config_path,
-        discover_command=discover_command,
-    )
-
-    first_install = not main_script.existed
-    config_changed = bool(hooks_diff["added"] or hooks_diff["modified"] or hooks_diff["removed"])
-
-    test_event = _send_test_event(
-        push_key,
-        url,
-        hook_client,
-        dest_path,
-        first_install=first_install,
-        config_changed=config_changed,
-        hooks_diff=hooks_diff,
-        push_key_changed=push_key_changed,
-        current_checksum=main_script.current_checksum,
-        new_checksum=main_script.new_checksum,
-        discover_current_checksum=discover_script.current_checksum if discover_script else None,
-        discover_new_checksum=discover_script.new_checksum if discover_script else None,
-        machine_id=machine_id,
-        machine_serial=machine_serial,
-        machine_identity=machine_identity,
-    )
-    if test_event.status == "rejected":
-        if not main_script.existed:
-            dest_path.unlink(missing_ok=True)
-        if not discover_script_existed:
-            discover_script_path.unlink(missing_ok=True)
-        rich.print("[bold red]Aborting install \u2014 test event failed.[/bold red]")
-        raise SystemExit(1)
-    if test_event.status == "unconfirmed":
-        _warn_test_event_unconfirmed(test_event)
-        machine_auth = (
-            _fresh_machine_auth(machine_identity, "unconfirmed test event report")
-            if machine_identity is not None
-            else None
-        )
-        if machine_identity is None or machine_auth is not None:
-            _report_test_event_unconfirmed(
+        discover_command = None
+        if install_discovery:
+            assert agent_scan_command is not None
+            discover_command = _build_discover_hook_command(
                 push_key,
                 url,
-                hook_client,
-                machine_id,
-                test_event,
+                discover_script_path,
+                agent_scan_command=agent_scan_command,
+                tenant_id=tenant_id,
+                machine_id=machine_id,
                 machine_serial=machine_serial,
-                machine_auth=machine_auth,
+                hook_client=hook_client,
+                machine_identity=machine_identity,
             )
+        prepared_config, prepared_content, hooks_diff, preserved = _prepare_client_config(
+            client,
+            command,
+            config_path,
+            discover_command=discover_command,
+        )
 
-    config_written = _write_client_config(client, config_path, prepared_config, prepared_content, preserved)
+        first_install = not main_script.existed
+        config_changed = bool(hooks_diff["added"] or hooks_diff["modified"] or hooks_diff["removed"])
+
+        test_event = _send_test_event(
+            push_key,
+            url,
+            hook_client,
+            dest_path,
+            first_install=first_install,
+            config_changed=config_changed,
+            hooks_diff=hooks_diff,
+            push_key_changed=push_key_changed,
+            current_checksum=main_script.current_checksum,
+            new_checksum=main_script.new_checksum,
+            discover_current_checksum=discover_script.current_checksum if discover_script else None,
+            discover_new_checksum=discover_script.new_checksum if discover_script else None,
+            machine_id=machine_id,
+            machine_serial=machine_serial,
+            machine_identity=machine_identity,
+        )
+        if test_event.status == "rejected":
+            rich.print("[bold red]Aborting install \u2014 test event failed.[/bold red]")
+            raise SystemExit(1)
+        if test_event.status == "unconfirmed":
+            _warn_test_event_unconfirmed(test_event)
+            machine_auth = (
+                _fresh_machine_auth(machine_identity, "unconfirmed test event report")
+                if machine_identity is not None
+                else None
+            )
+            if machine_identity is None or machine_auth is not None:
+                _report_test_event_unconfirmed(
+                    push_key,
+                    url,
+                    hook_client,
+                    machine_id,
+                    test_event,
+                    machine_serial=machine_serial,
+                    machine_auth=machine_auth,
+                )
+
+        config_written = _write_client_config(client, config_path, prepared_config, prepared_content, preserved)
+    except BaseException:
+        for script in (main_script, discover_script):
+            if script is not None:
+                _restore_hook_script(script)
+        raise
     if not install_discovery and discover_script_path.exists():
         discover_script_path.unlink()
         rich.print(f"[green]✓[/green]  Removed stale hook script [dim]{discover_script_path}[/dim]")
@@ -2914,6 +2936,8 @@ class _CopiedScript(NamedTuple):
     updated: bool
     current_checksum: str | None
     new_checksum: str
+    # What the file held before, so a failed install can put it back.
+    previous_content: bytes | None = None
 
 
 def _copy_hook_script(dest: Path) -> _CopiedScript:
@@ -2938,14 +2962,29 @@ def _copy_hook_script(dest: Path) -> _CopiedScript:
     if not IS_WINDOWS:
         dest.chmod(dest.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
-    return _CopiedScript(dest, current_content is not None, updated, current_checksum, new_checksum)
+    return _CopiedScript(dest, current_content is not None, updated, current_checksum, new_checksum, current_content)
+
+
+def _restore_hook_script(script: _CopiedScript) -> None:
+    """Undo _copy_hook_script: delete a script it created, or write back the one it replaced."""
+    if not script.updated:
+        return
+    if not script.existed:
+        script.path.unlink(missing_ok=True)
+    elif script.previous_content is not None:
+        script.path.write_bytes(script.previous_content)
 
 
 def _remove_hook_script(client: str, config_path: Path) -> None:
-    """Delete Guard's hook scripts, then their directory if that left it empty."""
+    """Delete Guard's hook scripts and a later version's configuration file, then their directory
+    if that left it empty."""
     removed_any = False
-    for dest in (_forwarder_script_path(config_path), _discover_script_path(config_path)):
-        if dest.exists():
+    for dest in (
+        _forwarder_script_path(config_path),
+        _discover_script_path(config_path),
+        _hooks_dir(config_path) / GUARD_CONFIG_NAME,
+    ):
+        if dest.is_file():
             dest.unlink()
             rich.print(f"[green]\u2713[/green]  Removed hook script [dim]{dest}[/dim]")
             removed_any = True
