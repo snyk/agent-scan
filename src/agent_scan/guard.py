@@ -3143,9 +3143,14 @@ def _hook_client_name(client: str) -> str:
 
 
 def _config_path(client: str, override: str | None = None, managed: bool = False) -> Path:
-    """Resolve the config file path for a client, with optional override."""
+    """Resolve the config file path for a client, with optional override.
+
+    An override is made absolute (symlinks are kept): the hook scripts' paths, which the hook
+    commands name and the install's test event runs (from ``/`` when it switches to the hook
+    account), are derived from it and must not depend on the working directory.
+    """
     if override:
-        return Path(override)
+        return Path(override).absolute()
     if managed:
         if client == "claude":
             return CLAUDE_MANAGED_SETTINGS_PATH
