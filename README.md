@@ -177,7 +177,7 @@ Agent Scan auto-discovers agents and their capabilities (MCP servers or skills) 
 | Kiro | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | OpenCode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Antigravity | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Codex | ✓ | ✓ | ✓ | ✓ | — | — |
+| Codex | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Amazon Q | ✓ | ✗ | ✓ | ✗ | ✓ (WSL) | ✗ |
 
 ### Detection coverage by scope
@@ -304,6 +304,8 @@ The complete flag reference is in [docs/cli-reference.md](docs/cli-reference.md)
 ```text
 snyk-agent-scan scan [CONFIG_FILE...]       Scan MCP servers and skills (default)
 snyk-agent-scan inspect [CONFIG_FILE...]    Inspect components without analysis
+snyk-agent-scan evo [CONFIG_FILE...]        Mint a push key, scan, upload to Snyk Evo, and revoke the key
+snyk-agent-scan guard [COMMAND]             Install, uninstall, or show Agent Guard hook status
 snyk-agent-scan help                        Display help
 ```
 
@@ -312,7 +314,7 @@ snyk-agent-scan help                        Display help
 These options exist in both v0.5.x and v0.6 and later. Their command applicability is detailed in the full CLI reference.
 
 ```text
---storage-file FILE               Path to store scan state (default: ~/.mcp-scan)
+--storage-file FILE               Accepted compatibility no-op; does not change behavior
 --analysis-url URL                Analysis endpoint; the default API version depends on the CLI version
 --verification-H HEADER           Additional analysis request header (repeatable)
 --mcp-oauth-tokens-path PATH      OAuth tokens for protected remote MCP servers
@@ -323,14 +325,13 @@ These options exist in both v0.5.x and v0.6 and later. Their command applicabili
 --skip-ssl-verify                 Disable TLS certificate verification
 --skills / --no-skills            Include skills (default) or skip them
 --scan-all-users                  Scan all readable user home directories
---show-analysis-results           Force synchronous analysis so results display for push-key scans
 --ci                              Exit non-zero when findings or operational failures remain
 --server-timeout SECONDS          MCP connection timeout (default: 10)
 --suppress-mcpserver-io BOOL      Suppress stdio MCP server stderr
 --dangerously-run-mcp-servers     Skip consent and contact all configured MCP servers
---control-server URL              Upload destination (repeatable)
---control-server-H HEADER         Header for the current control-server block
---control-identifier ID           Identifier for the current control-server block
+--control-server URL              Deprecated control-server block marker (repeatable)
+--control-server-H HEADER         Deprecated header for the current control-server block (e.g. x-client-id)
+--control-identifier ID           Deprecated machine identifier for the current control-server block
 --no-bootstrap                    Accepted compatibility no-op; does not change behavior
 --checks-per-server NUM           Accepted compatibility no-op; does not change behavior
 ```
@@ -351,6 +352,12 @@ v0.5.x emits issue-code findings and path-keyed `ScanPathResult` JSON. See the [
 
 ```text
 --analysis-url URL                Defaults to the 2026-07-10 analysis API
+--show-analysis-results           Force synchronous analysis so results display for push-key scans
+--config-file FILE                Load options from a YAML configuration file
+--push-key KEY                    Push key for unattended enterprise analysis
+--machine-id ID                   Non-anonymous machine identifier
+--token-command PATH              Machine identity token command (pair with --tenant-id)
+--tenant-id ID                    Snyk tenant ID for machine identity scans
 --ignore-risks NAMES              Comma-separated risk names to omit from output and CI evaluation
 --ignore-failure-codes CODES      Comma-separated X codes to omit from CI evaluation
 --show-full-discovery             List every MCP entity and skill file instead of compact scan summaries
@@ -414,8 +421,8 @@ We welcome suggestions, bug reports, or feature requests as GitHub issues.
 To run Agent Scan from source, follow these steps:
 
 ```bash
-uv run pip install -e .
-uv run -m src.agent_scan.cli
+uv sync
+uv run -m src.agent_scan.run
 ```
 
 ## Including Agent Scan results in your own project / registry
@@ -430,7 +437,7 @@ If you want to include Agent Scan results in your own project or registry, pleas
 - [JSON output](docs/json-output.md) — The v0.5.x path-keyed output and the v0.6 response schema.
 - [Issue Codes](docs/issue-codes.md) — v0.5.x `E*` and `W*` security finding reference.
 - [Risk reference](docs/risks.md) — v0.6 security risk indicators, scores, and evidence fields.
-- [Failure codes](docs/failure-codes.md) — v0.6 operational discovery, inspection, and analysis failures.
+- [Failure codes](docs/failure-codes.md) — Operational discovery, inspection, and analysis failures.
 
 ## Further Reading
 
