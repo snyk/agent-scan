@@ -306,9 +306,11 @@ def test_clean_runner_cache_only_trust(signed_release, caplog):
 
 
 def test_locally_trusted_signer_cannot_claim_a_public_publisher(tmp_path, caplog):
-    # Disposable CI account only: install our own self-signed certificate in
-    # HKCU Root, verify that ordinary Windows trust succeeds, then require the
-    # provenance gate to reject it. Always remove our certificate and private key.
+    # Disposable CI machine only: install our own self-signed certificate as an
+    # admin-added HKLM Root, verify that ordinary Windows trust succeeds, then require
+    # the provenance gate to reject it. Always remove our certificate and private key.
+    # HKCU Root is not used: adding to it opens a modal confirmation dialog, which
+    # hangs a non-interactive runner. The gate treats both stores the same way.
     binary = tmp_path / "local-publisher.exe"
     thumbprint = tmp_path / "test-certificate-thumbprint.txt"
     powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -324,7 +326,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition 'public class LocalPublisher { public static void Main() {} }' -OutputAssembly $env:TEST_PE_PATH -OutputType ConsoleApplication
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Agent Scan isolated test,O=Snyk Limited,C=GB' -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256
 [IO.File]::WriteAllText($env:TEST_CERT_THUMBPRINT, $cert.Thumbprint)
-$store = [Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
+$store = [Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine')
 try { $store.Open('ReadWrite'); $store.Add($cert) } finally { $store.Close() }
 $result = Set-AuthenticodeSignature -LiteralPath $env:TEST_PE_PATH -Certificate $cert -HashAlgorithm SHA256
 if ($result.Status -ne 'Valid') { throw "Local fixture must be trusted before provenance rejection: $($result.Status)" }
@@ -333,13 +335,10 @@ if ($result.Status -ne 'Valid') { throw "Local fixture must be trusted before pr
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $env:TEST_CERT_THUMBPRINT) {
   $thumbprint = [IO.File]::ReadAllText($env:TEST_CERT_THUMBPRINT)
-  foreach ($store in @('Root','My')) {
-    $path = "Cert:\CurrentUser\$store\$thumbprint"
-    if (Test-Path -LiteralPath $path) {
-      if ($store -eq 'My') { Remove-Item -LiteralPath $path -DeleteKey -Force }
-      else { Remove-Item -LiteralPath $path -Force }
-    }
-  }
+  $root = "Cert:\LocalMachine\Root\$thumbprint"
+  if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Force }
+  $personal = "Cert:\CurrentUser\My\$thumbprint"
+  if (Test-Path -LiteralPath $personal) { Remove-Item -LiteralPath $personal -DeleteKey -Force }
 }
 """
 
@@ -364,7 +363,7 @@ if (Test-Path -LiteralPath $env:TEST_CERT_THUMBPRINT) {
         assert "trust_pass=chain status=0x00000000" in caplog.text, evidence
     finally:
         result = run(cleanup)
-        assert result.returncode == 0, f"Temporary HKCU certificate cleanup failed: {result.stderr}"
+        assert result.returncode == 0, f"Temporary root certificate cleanup failed: {result.stderr}"
 
 
 def test_native_trust_structure_sizes():

@@ -42,30 +42,46 @@ def windows_suffix_expansion(command: str) -> list[str] | None:
     return extensions
 
 
-def resolve_windows_binary(command: str) -> str | None:
-    """Search only explicit absolute PATH entries, never Windows' implicit CWD.
+def resolve_windows_binary(command: str, *, runtime_cwd: str | None = None) -> str | None:
+    """Identify a local executable only when earlier search locations are unambiguous."""
+    suffixes = windows_suffix_expansion(command)
 
-    Calling shutil.which, even with an explicit PATH, adds CWD on older Python.
-    Relative PATH entries and ambiguous drive-relative commands fail closed.
-    """
-    if is_windows_absolute(command):
-        candidates = [command]
-    elif ntpath.dirname(command) or ntpath.splitdrive(command)[0]:
+    def match(path: str) -> str | None:
+        for suffix in [""] if suffixes is None else suffixes:
+            if os.path.isfile(path + suffix):
+                return os.path.realpath(path + suffix)
         return None
-    else:
-        candidates = []
-        for directory in os.environ.get("PATH", "").split(";"):
-            if len(directory) >= 2 and directory[0] == directory[-1] == '"':
-                directory = directory[1:-1]
-            if is_windows_absolute(directory) and '"' not in directory:
-                candidates.append(ntpath.join(directory, command))
-    extensions = windows_suffix_expansion(command)
-    for candidate in candidates:
-        # Match executable suffix expansion, but do not expand shell syntax.
-        choices = [candidate] if extensions is None else [candidate + ext for ext in extensions]
-        for choice in choices:
-            if os.path.isfile(choice):
-                return os.path.realpath(choice)
+
+    if is_windows_absolute(command):
+        return match(command)
+    if ntpath.dirname(command) or ntpath.splitdrive(command)[0]:
+        return None
+
+    cwd = os.getcwd()
+    working_dirs = [cwd]
+    if runtime_cwd and ntpath.normcase(runtime_cwd) != ntpath.normcase(cwd):
+        working_dirs.append(runtime_cwd)
+    if not all(is_windows_absolute(wd) for wd in working_dirs):
+        return None
+
+    # The MCP SDK also tries these explicit extensions if its first lookup fails.
+    shadow_suffixes = [""]
+    if suffixes is not None:
+        known = {suffix.casefold() for suffix in suffixes}
+        shadow_suffixes = [*suffixes, *(ext for ext in (".cmd", ".bat", ".exe", ".ps1") if ext not in known)]
+    for wd in working_dirs:
+        if any(os.path.isfile(ntpath.join(wd, command + suffix)) for suffix in shadow_suffixes):
+            return None
+
+    for directory in os.environ.get("PATH", "").split(";"):
+        if not directory:
+            continue  # An empty segment refers to the working directory checked above.
+        # shutil.which (and so the MCP SDK) keeps quotes while cmd.exe strips them, so a quoted entry is ambiguous.
+        # An unexpanded %VAR% may name a different directory in a client that expands it.
+        if not is_windows_absolute(directory) or '"' in directory or re.search(r"%[^%]+%", directory):
+            return None
+        if found := match(ntpath.join(directory, command)):
+            return found
     return None
 
 

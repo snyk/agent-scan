@@ -412,6 +412,8 @@ def _attributes(
 
 def _state_signer(native: SimpleNamespace, state):
     """The one primary signer from this VERIFY state, before CLOSE."""
+    if not state:
+        raise _Rejected("signer_unavailable")
     provider = native.WTHelperProvDataFromStateData(state)
     if not provider or provider.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_DATA):
         raise _Rejected("signer_unavailable")
@@ -420,6 +422,8 @@ def _state_signer(native: SimpleNamespace, state):
         raise _Rejected("multiple_signers" if provider.contents.csSigners else "signer_unavailable")
     signer = native.WTHelperGetProvSignerFromChain(provider, 0, False, 0)
     if not signer or signer.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_SGNR):
+        raise _Rejected("signer_unavailable")
+    if not signer.contents.pChainContext:
         raise _Rejected("signer_unavailable")
     return signer
 
@@ -515,11 +519,15 @@ def _has_mui_configuration(native: SimpleNamespace, path: str) -> bool:
         native.FreeLibrary(module)
 
 
-def _query_version(native: SimpleNamespace, block, sub_block: str) -> tuple[int, int] | None:
+def _query_version(
+    native: SimpleNamespace, block, sub_block: str, *, allow_empty: bool = False
+) -> tuple[int, int] | None:
     pointer, length = wintypes.LPVOID(), wintypes.UINT()
     if not native.VerQueryValueW(block, sub_block, ctypes.byref(pointer), ctypes.byref(length)):
         return None
-    if not pointer.value or not length.value:
+    if not length.value and allow_empty:
+        return None
+    if not length.value or not pointer.value:
         raise _Rejected("version_info_unreadable")
     return pointer.value, length.value
 
@@ -556,7 +564,9 @@ def _original_filenames(native: SimpleNamespace, path: str) -> tuple[str, ...]:
         translations = [(words[2 * index], words[2 * index + 1]) for index in range(count)]
     names = []
     for language, code_page in dict.fromkeys([*translations, *_FALLBACK_TRANSLATIONS]):
-        value = _query_version(native, block, f"\\StringFileInfo\\{language:04x}{code_page:04x}\\OriginalFilename")
+        value = _query_version(
+            native, block, f"\\StringFileInfo\\{language:04x}{code_page:04x}\\OriginalFilename", allow_empty=True
+        )
         if value is None:
             continue
         pointer, length = value
