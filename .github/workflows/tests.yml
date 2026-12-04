@@ -79,3 +79,35 @@ jobs:
           name: agent-scan-${{ matrix.os }}.whl
           path: dist/*.whl
           if-no-files-found: error
+  test-windows-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Verify native Windows ARM64 Python runtime
+        shell: pwsh
+        run: |
+          @'
+          import ctypes, platform, sys
+          print(sys.platform, platform.machine(), ctypes.sizeof(ctypes.c_void_p))
+          assert sys.platform == "win32", sys.platform
+          assert platform.machine().lower() in {"arm64", "aarch64"}, platform.machine()
+          assert ctypes.sizeof(ctypes.c_void_p) == 8
+          '@ | uv run --frozen --extra test python -
+      - name: Cache pinned Windows signature fixture
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/signed-pe-fixtures
+          key: windows-snyk-cli-1.1309.0-659f2bb5e86a2f72e0ec880eab57b841b251fe58ef18a50733ed86c705f14cf1
+      - name: Check cache-only Windows trust before other native tests
+        env:
+          AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures
+        run: uv run --frozen --extra test -m pytest -s -q -o addopts='' tests/e2e/test_windows_binary.py::test_clean_runner_cache_only_trust
+      - name: Run Windows binary identification tests
+        env:
+          AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures
+        run: uv run --frozen --extra test -m pytest -vv -o addopts='' tests/unit/test_signed_binary.py tests/unit/test_windows_binary.py tests/unit/test_windows_binary_fixture.py tests/e2e/test_windows_binary.py
