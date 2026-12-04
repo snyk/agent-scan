@@ -1218,6 +1218,17 @@ def test_ambiguous_or_unsafe_publisher_is_rejected(case):
     assert _publisher_identity(_subject(*rdns)) is None
 
 
+def test_non_string_attribute_outside_publisher_is_ignored():
+    subject = _subject((("2.5.4.10", "Snyk Limited", "utf8_string"),), (("2.5.4.6", "GB", "utf8_string"),))
+    subject.chosen.append(
+        x509.RelativeDistinguishedName([x509.NameTypeAndValue({"type": "1.2.3.4", "value": core.Integer(5)})])
+    )
+    assert (
+        _publisher_identity(subject)
+        == "windows:5c80d53b7da13229b0271eeb67eddd4a1f9c893ebc987228a1096c098b9432f6:snyk%20cli"
+    )
+
+
 def test_malformed_publisher_string_fails_closed(windows):
     cert = certificate(publisher="XY")
     # Invalidate the UTF-8 value without corrupting any outer ASN.1 length.
