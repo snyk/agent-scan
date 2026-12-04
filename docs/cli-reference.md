@@ -420,12 +420,20 @@ The file holds the push key. A user install writes it private (mode 0600) to the
 when root runs a user install (e.g. an MDM script), the file is given to the owner of the agent's configuration or of the
 nearest existing directory above it (or else of the home directory), the first that isn't root's, so the hooks can
 still read it, and runs its install-time test event as that user (with the user's primary group and only the environment
-the hook needs: `PATH`, locale, proxy and CA settings), never as root. A managed install writes it
+the hook needs: `PATH`, locale, proxy and CA settings), never as root. If that owner has no account entry (a deleted
+account, an unreachable directory service), install stops before writing anything; install as that user or restore
+the account. A managed install writes it
 root-owned and exactly as readable as the managed agent configuration it sits next to: the same read permissions and
 group, so a 0640 or 0600 policy stays as narrow. On a fresh managed install it gets 0644 less the umask, as the agent
 configuration install creates then does. A managed install refuses a managed configuration that is a symlink into
 another directory, before anything is written: the file would sit next to the link, outside the access limits of the
-target's directory. Install with `--file <real path>` instead.
+target's directory. Install with `--file <real path>` instead. A managed install, and a user install run as root,
+also refuse, with or without `--no-config-file`, a `hooks` directory, `snyk-agent-guard.conf` or hook script that is a
+symlink outside the agent configuration's directory, before anything is written. In a managed install, the push key
+and the scripts the install-time test runs as root must stay behind that directory's access limits. A root-run user
+install writes into a directory the user controls, where such a link would have root replace the file it points to.
+A user's agent configuration may itself be a symlink: the hook files go next to the link. These checks run before
+install writes; they can't stop a user from swapping in a symlink while a root-run install is running.
 
 The scripts resolve each value on its own:
 

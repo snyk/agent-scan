@@ -492,10 +492,13 @@ def _run_install(args) -> None:
 
     scope = "managed" if managed else "user"
     snyk_token = ""
-    if managed and not IS_WINDOWS and env_placeholders is None:
-        # Before anything is minted or written (see _check_managed_config_not_redirected).
+    if not IS_WINDOWS and (managed or _install_runs_as_root()):
+        # Before anything is minted or written (see _check_install_not_redirected), env mode
+        # too: its scripts are still written, and run as root by a managed install.
         for c in clients:
-            _check_managed_config_not_redirected(_config_path(c, getattr(args, "file", None), managed=True))
+            _check_install_not_redirected(
+                _config_path(c, getattr(args, "file", None), managed=managed), managed=managed
+            )
 
     if machine_identity is not None:
         # Check the token command once before touching any config. A failure fails the install:
@@ -904,7 +907,11 @@ def _hook_account(config_path: Path) -> tuple[int, int] | None:
     walk goes up past those that don't exist yet (e.g. ``--file ~x/.copilot/hooks/...`` finds
     ``~x/.copilot`` or ``~x``). None when not running as root (what this process writes is
     already the user's), on Windows (the file inherits the profile's ACL), or when all of them
-    are root's.
+    are root's (the hooks directory is then root's to control too).
+
+    Raises GuardConfigBoundaryError when that owner has no account entry (a deleted account,
+    an unreachable directory service): the file and the test hook would have to stay root's,
+    in a directory that uid may still be able to change, so install stops before writing.
     """
     if IS_WINDOWS or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return None
@@ -916,15 +923,18 @@ def _hook_account(config_path: Path) -> tuple[int, int] | None:
             continue
         if st.st_uid != 0:
             # The account's own primary group, not the path's, which may be a shared one; the
-            # test hook runs with it too. A uid without a passwd entry (a deleted account, an
-            # unreachable directory service) has no group to use, so there is no hook account:
-            # the file stays root's and install warns.
+            # test hook runs with it too.
             import pwd
 
             try:
                 return st.st_uid, pwd.getpwuid(st.st_uid).pw_gid
             except KeyError:
-                return None
+                raise GuardConfigBoundaryError(
+                    f"Running as root, and {candidate} belongs to uid {st.st_uid}, which has no account "
+                    f"entry. Install can't give {GUARD_CONFIG_NAME} to that account or run the test hook "
+                    "as it, and won't run it as root from a directory that uid may control. Install as "
+                    "that user, or restore its account entry, and run install again."
+                ) from None
     return None
 
 
@@ -936,25 +946,59 @@ class GuardConfigBoundaryError(ValueError):
     """The guard configuration file can't be kept as private as the agent config. Nothing is written."""
 
 
-def _check_managed_config_not_redirected(config_path: Path) -> None:
-    """Refuse a managed agent config that is a symlink into another directory.
+def _install_runs_as_root() -> bool:
+    return not IS_WINDOWS and hasattr(os, "geteuid") and os.geteuid() == 0
 
-    The guard configuration file copies the agent config's read access, but is written next to
-    the link, in the hooks directory beside it. The directories above the target, which may be
-    what keeps the push key private, would not cover it, so it could be readable by users who
-    could not read the target. Installing with ``--file <real path>`` puts it behind them.
+
+def _check_install_not_redirected(config_path: Path, *, managed: bool) -> None:
+    """Refuse an install whose hook files would be written outside the agent config's directory.
+
+    Checked for a managed install, and for a user install run as root (e.g. by an MDM). The hooks
+    directory, the guard configuration file and the scripts must all resolve into the agent
+    config's directory:
+
+    - A managed install's guard configuration file copies the agent config's read access, and
+      the test hook runs the scripts as root. Both rely on that directory (and those above it)
+      to keep the push key private and the scripts root's. For the same reason the managed
+      agent config itself may not be a symlink into another directory.
+    - A root-run user install writes into a directory the user controls. A symlink there would
+      have root replace, and hand to the user, a file the link points to, or write the push key
+      wherever the user chose. The user's agent config may be a symlink (dotfiles often are);
+      the hooks directory is derived from the link, not its target.
+
+    A config inside a symlinked directory is fine, as everything then resolves into the same real
+    directory. Paths that don't exist yet resolve to themselves. This is checked before anything
+    is written; it does not stop a user who swaps in a symlink while a root-run install runs.
     """
     try:
-        target_dir = config_path.resolve().parent
-        link_dir = config_path.parent.resolve()
+        base = config_path.parent.resolve()
+        destinations = (
+            _hooks_dir(config_path),
+            _guard_config_path(config_path),
+            _forwarder_script_path(config_path),
+            _discover_script_path(config_path),
+        )
+        config_target = config_path.resolve()
+        resolved = [(path, path.resolve()) for path in destinations]
     except OSError:
         return
-    if target_dir != link_dir:
+    if managed and config_target.parent != base:
         raise GuardConfigBoundaryError(
-            f"{config_path} is a symlink into {target_dir}. Install can't keep that directory's access limits "
-            f"for {GUARD_CONFIG_NAME}, which holds the push key and would be written next to the link. "
-            f"Install with --file {config_path.resolve()} or replace the symlink with the file."
+            f"{config_path} is a symlink into {config_target.parent}. Install can't keep that directory's access "
+            f"limits for {GUARD_CONFIG_NAME}, which holds the push key and would be written next to the link. "
+            f"Install with --file {config_target} or replace the symlink with the file."
         )
+    for path, target in resolved:
+        if not target.is_relative_to(base):
+            what = (
+                "A managed install writes the push key and the scripts root runs"
+                if managed
+                else "Running as root, install writes the push key and the scripts"
+            )
+            raise GuardConfigBoundaryError(
+                f"{path} is a symlink to {target}, outside {base}. {what} only inside the agent "
+                "config's directory. Replace the symlink and run install again."
+            )
 
 
 def _guard_config_access(config_path: Path, *, managed: bool) -> tuple[int | None, tuple[int, int] | None]:
@@ -972,7 +1016,6 @@ def _guard_config_access(config_path: Path, *, managed: bool) -> tuple[int | Non
         return 0o600, _hook_account(config_path)
     if IS_WINDOWS:
         return None, None
-    _check_managed_config_not_redirected(config_path)
     try:
         st = config_path.stat()
     except OSError:
@@ -1085,6 +1128,17 @@ def _env_mode_test_environment(values: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
+def _undo_step(path: Path, undo: Callable[..., None], *args: Any) -> None:
+    """Run one rollback step of a failed install; a failure is reported, not raised, so the
+    other steps still run and the error that stopped the install is the one raised."""
+    try:
+        undo(*args)
+    except Exception as undo_error:
+        rich.print(
+            f"[yellow]Warning:[/yellow] Could not restore {path} after the failed install: {escape(str(undo_error))}"
+        )
+
+
 def _install_hooks(
     client: str,
     hook_client: str,
@@ -1170,6 +1224,9 @@ def _install_hooks(
     # Rendered (and validated) before any file is touched.
     guard_config = _render_guard_config(config_values)
     managed = scope == "managed"
+    if not IS_WINDOWS and (managed or _install_runs_as_root()):
+        # Before anything is touched, env mode too: its scripts are still written.
+        _check_install_not_redirected(config_path, managed=managed)
     # A user install run as root (e.g. by an MDM) hands the private file to the hooks' account.
     # Read before the agent config is rewritten: a managed file copies its read access.
     # A managed env-mode install writes no file, so there is nothing to keep private there.
@@ -1195,6 +1252,16 @@ def _install_hooks(
     # and scripts are put back so hooks that are already installed keep working, including
     # commands written by an earlier version, which need its scripts.
     previous_config = guard_config_path.read_bytes() if guard_config_path.is_file() else None
+    # A rollback puts that file back as it was: its own mode and, as root, its owner. Not the
+    # mode and owner this install writes with, which a managed env-mode install doesn't have
+    # (it writes no file): 0644 less the umask would widen a 0640 or 0600 push key.
+    previous_config_mode: int | None = None
+    previous_config_owner: tuple[int, int] | None = None
+    if previous_config is not None and not IS_WINDOWS:
+        previous_stat = guard_config_path.stat()
+        previous_config_mode = stat.S_IMODE(previous_stat.st_mode)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            previous_config_owner = (previous_stat.st_uid, previous_stat.st_gid)
     # Checksummed like the scripts: agent-monitor compares the current checksum with the
     # new one the previous install reported, so an edit made between installs is caught
     # while a value this install legitimately changes (e.g. a rotated push key) is not.
@@ -1283,13 +1350,21 @@ def _install_hooks(
         config_written = _write_client_config(client, config_path, prepared_config, prepared_content, preserved)
     except BaseException:
         # Nothing is live until the agent config is written: put back what was there before.
-        if previous_config is None:
-            guard_config_path.unlink(missing_ok=True)
-        else:
-            _write_guard_config(guard_config_path, previous_config, mode=guard_config_mode, owner=guard_config_owner)
+        # Each step is undone on its own, so one that fails (a full disk, permissions) neither
+        # skips the others nor replaces the error that stopped the install.
+        def restore_guard_config() -> None:
+            if previous_config is None:
+                guard_config_path.unlink(missing_ok=True)
+            else:
+                # The mode is None only on Windows, which has no modes here.
+                _write_guard_config(
+                    guard_config_path, previous_config, mode=previous_config_mode, owner=previous_config_owner
+                )
+
+        _undo_step(guard_config_path, restore_guard_config)
         for script in (main_script, discover_script):
             if script is not None:
-                _restore_hook_script(script)
+                _undo_step(script.path, _restore_hook_script, script)
         raise
     if not install_discovery and discover_script_path.exists():
         discover_script_path.unlink()

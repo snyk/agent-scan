@@ -5582,6 +5582,21 @@ class TestInstallHooksOrchestration:
             self._call(tmp_path)
         assert any("only root's agents can read it" in m for m in self._print_messages(ctx))
 
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_root_run_user_install_with_an_unresolvable_hook_account_writes_nothing(self, ctx, tmp_path):
+        """Root must not run the test hook from a directory that uid may control."""
+        refusal = guard_module.GuardConfigBoundaryError("uid 501 has no account entry")
+        with (
+            patch(f"{_G}._hook_account", side_effect=refusal),
+            patch(f"{_G}.os.geteuid", return_value=0),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="uid 501"),
+        ):
+            self._call(tmp_path)
+        ctx["write_guard_config"].assert_not_called()
+        ctx["copy"].assert_not_called()
+        ctx["test_event"].assert_not_called()
+        ctx["write"].assert_not_called()
+
     def test_user_install_not_run_as_root_does_not_warn_about_ownership(self, ctx, tmp_path):
         with patch(f"{_G}._hook_account", return_value=None), patch(f"{_G}.os.geteuid", return_value=1000, create=True):
             self._call(tmp_path)
@@ -7645,6 +7660,55 @@ class TestRunInstallSendsServersDiscovered:
         install.assert_not_called()
         mint.assert_not_called()
         assert not (tmp_path / "hooks").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    @pytest.mark.parametrize("env_mode", [False, True], ids=["config-file", "env-mode"])
+    def test_managed_install_refuses_a_hooks_directory_symlinked_elsewhere(self, tmp_path, monkeypatch, env_mode):
+        """The push key and the scripts root runs would land outside the managed directory. Env mode
+        writes no .conf but still copies the scripts and runs them as root."""
+        monkeypatch.setenv("PUSH_KEY", "headless-pk")
+        (tmp_path / "config.json").write_text("{}")
+        outside = tmp_path.parent / f"{tmp_path.name}-outside"
+        outside.mkdir()
+        (tmp_path / "hooks").symlink_to(outside, target_is_directory=True)
+        args = self._args(tmp_path, managed=True)
+        if env_mode:
+            args.no_config_file = True
+            args.env_placeholder = [f"{name}={name}" for name in guard_module._ENV_MODE_KEYS]
+        with (
+            patch(f"{_G}._install_hooks") as install,
+            patch(f"{_G}.mint_push_key") as mint,
+            pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside)),
+        ):
+            _run_install(args)
+        install.assert_not_called()
+        mint.assert_not_called()
+        assert list(outside.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    @pytest.mark.parametrize("euid,refused", [(0, True), (1000, False)], ids=["as-root", "as-the-user"])
+    def test_user_install_refuses_a_redirected_hooks_directory_only_as_root(self, tmp_path, monkeypatch, euid, refused):
+        """Run as root, a user's link would redirect root's writes. Run as the user, install can only
+        write where the user already can."""
+        monkeypatch.setenv("PUSH_KEY", "headless-pk")
+        (tmp_path / "config.json").write_text("{}")
+        outside = tmp_path.parent / f"{tmp_path.name}-outside"
+        outside.mkdir()
+        (tmp_path / "hooks").symlink_to(outside, target_is_directory=True)
+        with (
+            patch(f"{_G}.os.geteuid", return_value=euid),
+            patch(f"{_G}._install_hooks") as install,
+            patch(f"{_G}.mint_push_key") as mint,
+            patch(f"{_G}._send_servers_discovered_event", return_value=True),
+        ):
+            if refused:
+                with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside)):
+                    _run_install(self._args(tmp_path))
+            else:
+                _run_install(self._args(tmp_path))
+        assert install.called is not refused
+        mint.assert_not_called()
+        assert list(outside.iterdir()) == []
 
     @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
     def test_run_guard_reports_the_refusal_without_a_traceback(self, tmp_path, monkeypatch):
@@ -10927,7 +10991,70 @@ class TestGuardConfigAccess:
         link = tmp_path / "managed-settings.json"
         link.symlink_to(private / "managed-settings.json")
         with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(private)):
-            guard_module._guard_config_access(link, managed=True)
+            guard_module._check_install_not_redirected(link, managed=True)
+
+    @staticmethod
+    def _managed_dir(tmp_path):
+        managed = tmp_path / "managed"
+        managed.mkdir()
+        (managed / "managed-settings.json").write_text("{}")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        return managed / "managed-settings.json", outside
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_managed_hooks_directory_symlinked_elsewhere_is_refused(self, tmp_path):
+        config, outside = self._managed_dir(tmp_path)
+        (config.parent / "hooks").symlink_to(outside, target_is_directory=True)
+        with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside)):
+            guard_module._check_install_not_redirected(config, managed=True)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    @pytest.mark.parametrize(
+        "name", [guard_module.GUARD_CONFIG_NAME, "snyk-agent-guard.sh", "snyk-agent-guard-discover.sh"]
+    )
+    def test_managed_hooks_file_symlinked_elsewhere_is_refused(self, tmp_path, name):
+        config, outside = self._managed_dir(tmp_path)
+        (config.parent / "hooks").mkdir()
+        (config.parent / "hooks" / name).symlink_to(outside / name)
+        with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / name)):
+            guard_module._check_install_not_redirected(config, managed=True)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_managed_hooks_directory_symlinked_inside_the_directory_is_allowed(self, tmp_path):
+        config, _ = self._managed_dir(tmp_path)
+        (config.parent / "real-hooks").mkdir()
+        (config.parent / "hooks").symlink_to(config.parent / "real-hooks", target_is_directory=True)
+        guard_module._check_install_not_redirected(config, managed=True)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_user_hooks_directory_symlinked_elsewhere_is_refused(self, tmp_path):
+        """A root-run user install would write the push key wherever the user's link points."""
+        config, outside = self._managed_dir(tmp_path)
+        (config.parent / "hooks").symlink_to(outside, target_is_directory=True)
+        with pytest.raises(guard_module.GuardConfigBoundaryError, match="Running as root"):
+            guard_module._check_install_not_redirected(config, managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_user_guard_config_symlinked_to_a_root_file_is_refused(self, tmp_path):
+        """Root would replace the file the link points to and hand it to the user."""
+        config, outside = self._managed_dir(tmp_path)
+        (config.parent / "hooks").mkdir()
+        (config.parent / "hooks" / guard_module.GUARD_CONFIG_NAME).symlink_to(outside / "sudoers")
+        with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / "sudoers")):
+            guard_module._check_install_not_redirected(config, managed=False)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
+    def test_user_agent_config_symlinked_elsewhere_is_allowed(self, tmp_path):
+        """Dotfiles often link the agent config; the hooks directory sits next to the link."""
+        config, outside = self._managed_dir(tmp_path)
+        (outside / "settings.json").write_text("{}")
+        link = config.parent / "settings.json"
+        link.symlink_to(outside / "settings.json")
+        guard_module._check_install_not_redirected(link, managed=False)
+
+    def test_fresh_managed_install_passes_the_redirect_check(self, tmp_path):
+        guard_module._check_install_not_redirected(tmp_path / "missing" / "managed-settings.json", managed=True)
 
     @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
     def test_managed_config_in_a_symlinked_directory_is_allowed(self, tmp_path):
@@ -10937,8 +11064,10 @@ class TestGuardConfigAccess:
         (real / "managed-settings.json").write_text("{}")
         (real / "managed-settings.json").chmod(0o640)
         (tmp_path / "linked").symlink_to(real, target_is_directory=True)
+        config = tmp_path / "linked" / "managed-settings.json"
+        guard_module._check_install_not_redirected(config, managed=True)
         with patch(f"{_G}.os.geteuid", return_value=1000):
-            mode, _ = guard_module._guard_config_access(tmp_path / "linked" / "managed-settings.json", managed=True)
+            mode, _ = guard_module._guard_config_access(config, managed=True)
         assert mode == 0o640
 
     def test_fresh_managed_install_uses_the_umask(self, tmp_path):
@@ -10976,13 +11105,26 @@ class TestHookAccount:
             yield
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
-    def test_an_account_without_a_passwd_entry_is_no_hook_account(self, tmp_path):
-        """Its group would be a guess, so the file stays root's (install warns)."""
+    def test_an_account_without_a_passwd_entry_stops_the_install(self, tmp_path):
+        """Its group would be a guess, and root must not run the test from a directory that uid
+        may control, so install stops before writing anything."""
         config = tmp_path / "settings.json"
         with (
             patch(f"{_G}.os.geteuid", return_value=0),
             self._owners({config: 501, tmp_path: 502}, primary_gids={}),
             patch.object(Path, "home", return_value=Path("/home/u")),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="uid 501"),
+        ):
+            guard_module._hook_account(config)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_everything_owned_by_root_is_no_hook_account(self, tmp_path):
+        config = tmp_path / "settings.json"
+        home = Path("/home/u")
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            self._owners({config: 0, tmp_path: 0, home: 0}, primary_gids={}),
+            patch.object(Path, "home", return_value=home),
         ):
             assert guard_module._hook_account(config) is None
 
@@ -11259,6 +11401,33 @@ class TestHookConfigEndToEnd:
             self._install(config, success_hook_server, push_key="pk-2")
 
         assert tuple(f.read_bytes() for f in files) == before
+
+    def test_a_failed_guard_config_restore_still_restores_the_scripts(self, tmp_path, success_hook_server):
+        """Each rollback step runs on its own: a restore that fails neither skips the scripts nor
+        replaces the error that stopped the install."""
+        config = tmp_path / "settings.json"
+        self._install(config, success_hook_server)
+        script = guard_module._forwarder_script_path(config)
+        script.write_text("#!/usr/bin/env bash\n# previous version\n")
+        before = (config.read_bytes(), script.read_bytes())
+        real_write = guard_module._write_guard_config
+        calls = []
+
+        def write_guard_config(*args, **kwargs):
+            calls.append(args)
+            if len(calls) > 1:  # the rollback's restore
+                raise OSError("restore failed")
+            return real_write(*args, **kwargs)
+
+        with (
+            patch(f"{_G}._write_guard_config", side_effect=write_guard_config),
+            patch(f"{_G}._write_client_config", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            self._install(config, success_hook_server, push_key="pk-2")
+
+        assert len(calls) == 2
+        assert (config.read_bytes(), script.read_bytes()) == before
 
     def test_failed_script_copy_during_an_upgrade_restores_the_earlier_scripts(self, tmp_path, success_hook_server):
         """_copy_hook_script fails after writing the new script (here: its chmod), so the install
@@ -12557,6 +12726,40 @@ class TestEnvModeInstallEndToEnd:
             self._install(config, hook_server)
 
         assert (config.read_bytes(), guard_config.read_bytes()) == before
+
+    def test_failed_managed_switch_to_env_mode_restores_the_guard_config_mode(
+        self, tmp_path, success_hook_server, hook_server
+    ):
+        """A managed env-mode install writes no file, so has no mode of its own: the rollback
+        puts the previous one back as it was, never 0644 less the umask."""
+        config = tmp_path / "managed-settings.json"
+        TestHookConfigEndToEnd._install(config, success_hook_server, scope="managed")
+        guard_config = guard_module._guard_config_path(config)
+        guard_config.chmod(0o600)
+        before = guard_config.read_bytes()
+
+        with pytest.raises(SystemExit):
+            self._install_managed(config, hook_server)
+
+        assert guard_config.read_bytes() == before
+        assert stat.S_IMODE(guard_config.stat().st_mode) == 0o600
+
+    def _install_managed(self, config: Path, url: str) -> None:
+        _install_hooks(
+            "claude",
+            "claude-code",
+            "pk-1",
+            url,
+            config,
+            "managed",
+            "Claude Code",
+            False,
+            "tid-1",
+            "",
+            "machine-42",
+            machine_serial="",
+            env_placeholders=self._PLACEHOLDERS,
+        )
 
     def test_a_foreign_endpoint_is_refused_before_anything_is_written(self, tmp_path):
         config = tmp_path / "settings.json"
