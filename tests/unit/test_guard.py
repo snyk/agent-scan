@@ -10638,24 +10638,48 @@ class TestHookConfigFile:
         events: list[tuple] = []
         real_replace = os.replace
 
-        def chown(p, uid, gid):
-            events.append(("chown", Path(p).name, uid, gid))
+        def fchown(fd, uid, gid):
+            events.append(("fchown", type(fd), uid, gid))
 
         def replace(src, dst):
             events.append(("replace", Path(dst).name))
             real_replace(src, dst)
 
         with (
-            patch(f"{_G}.os.chown", side_effect=chown),
+            patch(f"{_G}.os.fchown", side_effect=fchown),
             patch(f"{_G}.os.replace", side_effect=replace),
+            patch(f"{_G}.os.chown") as chown,
+            patch(f"{_G}.os.chmod") as chmod,
             patch(f"{_G}.rich"),
         ):
             assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False, owner=(501, 20)) is True
-        # The temp file is handed over first, so the target never exists with another owner.
-        (kind, name, uid, gid), moved = events
-        assert (kind, uid, gid) == ("chown", 501, 20) and name != path.name
-        assert moved == ("replace", path.name)
+        # The temp file is handed over first, so the target never exists with another owner, and
+        # through its open descriptor: a path could be swapped for a symlink in a user's directory.
+        assert events == [("fchown", int, 501, 20), ("replace", path.name)]
+        chown.assert_not_called()
+        chmod.assert_not_called()
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
+    def test_a_symlink_swapped_in_for_the_temp_file_is_not_chmodded(self, tmp_path):
+        """The mode goes to the file that was created, not to whatever its name points to later."""
+        victim = tmp_path / "victim"
+        victim.write_text("x")
+        victim.chmod(0o640)
+        path = tmp_path / guard_module.GUARD_CONFIG_NAME
+        real_create = guard_module._create_sibling_temp_file
+
+        def create_then_swap(target, mode):
+            fd, tmp = real_create(target, mode)
+            # What another user who can write the directory could do right after creation.
+            tmp.unlink()
+            tmp.symlink_to(victim)
+            return fd, tmp
+
+        with patch(f"{_G}._create_sibling_temp_file", side_effect=create_then_swap), patch(f"{_G}.rich"):
+            guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False)
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o640
+        assert victim.read_text() == "x"
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
     def test_write_hands_over_an_unchanged_file_with_another_owner(self, tmp_path):
@@ -10667,14 +10691,14 @@ class TestHookConfigFile:
             guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False, owner=(st.st_uid, st.st_gid))
             is False
         )
-        with patch(f"{_G}.os.chown") as chown, patch(f"{_G}.rich"):
+        with patch(f"{_G}.os.fchown") as fchown, patch(f"{_G}.rich"):
             assert (
                 guard_module._write_guard_config(
                     path, b"PUSH_KEY=pk\n", managed=False, owner=(st.st_uid + 1, st.st_gid)
                 )
                 is True
             )
-        assert chown.call_args.args[1:] == (st.st_uid + 1, st.st_gid)
+        assert fchown.call_args.args[1:] == (st.st_uid + 1, st.st_gid)
 
 
 class TestHookAccount:
@@ -10702,6 +10726,19 @@ class TestHookAccount:
             patch(f"{_G}.os.geteuid", return_value=0),
             self._owners({config: 501, tmp_path: 502}),
             patch.object(Path, "home", return_value=Path("/home/u")),
+        ):
+            assert guard_module._hook_account(config) == (501, 1501)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_walks_up_past_directories_a_first_install_has_not_created_yet(self):
+        """`--file ~x/.copilot/hooks/snyk-agent-guard.json` as root with root's HOME: neither the
+        file nor hooks/ exists yet, so the owner comes from ~x/.copilot."""
+        user_home = Path("/Users/x")
+        config = user_home / ".copilot" / "hooks" / "snyk-agent-guard.json"
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            self._owners({user_home / ".copilot": 501, user_home: 501, Path("/Users"): 0, Path("/"): 0}),
+            patch.object(Path, "home", return_value=Path("/var/root")),
         ):
             assert guard_module._hook_account(config) == (501, 1501)
 

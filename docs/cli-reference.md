@@ -417,8 +417,9 @@ By default, `guard install` writes the hook values to `snyk-agent-guard.conf`, n
 evaluate it.
 
 The file holds the push key. A user install writes it private (mode 0600) to the user whose agent runs the hooks;
-when root runs a user install (e.g. an MDM script), the file is given to the owner of the agent's configuration, its
-directory or the home directory, so the hooks can still read it. A managed install writes it root-owned with mode
+when root runs a user install (e.g. an MDM script), the file is given to the owner of the agent's configuration or of the
+nearest existing directory above it (or else of the home directory), the first that isn't root's, so the hooks can
+still read it. A managed install writes it root-owned with mode
 0644, readable by every user whose agent runs the hooks.
 
 The scripts resolve each value on its own:
