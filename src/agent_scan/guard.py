@@ -890,14 +890,18 @@ def _read_guard_config(path: Path) -> dict[str, str]:
         return {}
 
 
-def _write_guard_config(path: Path, content: bytes, *, managed: bool) -> bool:
+def _write_guard_config(path: Path, content: bytes) -> bool:
     """Write the guard configuration file atomically. Returns True if it changed.
 
-    The file holds the push key. A user install writes it private (0600); a managed
-    install is root-owned and must be readable by every user whose agent runs the
-    hooks, hence 0644. A file that already has this content and mode is left alone.
+    Written 0644, writable only by its owner. The hooks must be able to read it whoever ran
+    the install: a managed install is root-owned and read by every user's agent, and a user
+    install may be run as root (e.g. by an MDM) into the user's home, where a 0600 file
+    would be unreadable and every hook would fail open. The file holds the push key, so it
+    is as readable as the agent config that held the values before it; the directories
+    around it decide who else can read it. A file that already has this content and mode
+    is left alone.
     """
-    mode = 0o644 if managed else 0o600
+    mode = 0o644
     try:
         unchanged = path.read_bytes() == content and (IS_WINDOWS or stat.S_IMODE(path.stat().st_mode) == mode)
     except OSError:
@@ -1081,7 +1085,7 @@ def _install_hooks(
             guard_config_updated = previous_config is not None
             guard_config_path.unlink(missing_ok=True)
         else:
-            guard_config_updated = _write_guard_config(guard_config_path, guard_config, managed=scope == "managed")
+            guard_config_updated = _write_guard_config(guard_config_path, guard_config)
         main_script = _copy_hook_script(forwarder_script_path)
         discover_script = _copy_hook_script(discover_script_path) if install_discovery else None
 
@@ -1152,7 +1156,7 @@ def _install_hooks(
         if previous_config is None:
             guard_config_path.unlink(missing_ok=True)
         else:
-            _write_guard_config(guard_config_path, previous_config, managed=scope == "managed")
+            _write_guard_config(guard_config_path, previous_config)
         for script in (main_script, discover_script):
             if script is not None:
                 _restore_hook_script(script)

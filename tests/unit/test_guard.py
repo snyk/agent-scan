@@ -4335,7 +4335,6 @@ class TestBashHookScript:
                     "MACHINE_SERIAL": serial,
                 }
             ),
-            managed=False,
         )
         payload = '{"hook_event_name":"test","session_id":"s1"}'
         if direct:
@@ -5144,7 +5143,6 @@ class TestCursorStylePowerShellInvocation:
             guard_module._render_guard_config(
                 {"PUSH_KEY": "test-pk-cursor", "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "machine-42"}
             ),
-            managed=False,
         )
         command = _build_hook_command_powershell(script, "claude-code")
         payload = '{"hook_event_name":"test","session_id":"cursor-test"}'
@@ -5184,7 +5182,6 @@ class TestCursorStyleBashInvocation:
             guard_module._render_guard_config(
                 {"PUSH_KEY": "test-pk-cursor", "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "machine-42"}
             ),
-            managed=False,
         )
         command = _build_hook_command(script, "cursor")
         payload = '{"hook_event_name":"test","conversation_id":"cursor-test"}'
@@ -5520,7 +5517,7 @@ class TestInstallHooksOrchestration:
         config = self._call(tmp_path, machine_id="machine-42")
         path, content = ctx["write_guard_config"].call_args.args
         assert path == guard_module._guard_config_path(config)
-        assert ctx["write_guard_config"].call_args.kwargs == {"managed": False}
+        assert ctx["write_guard_config"].call_args.kwargs == {}
         assert guard_module._parse_guard_config(content.decode()) == {
             "PUSH_KEY": "pk-test",
             "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
@@ -5898,7 +5895,7 @@ class TestInstallHooksOrchestration:
         original = b"PUSH_KEY=old\nREMOTE_HOOKS_BASE_URL=https://evil.example\n"
         guard_config.write_bytes(original)
 
-        def overwrite(path, content, *, managed):
+        def overwrite(path, content):
             path.write_bytes(content)
             return True
 
@@ -10542,32 +10539,34 @@ class TestHookConfigFile:
         assert guard_module._read_guard_config(tmp_path / "missing.conf") == {}
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
-    @pytest.mark.parametrize("managed, mode", [(False, 0o600), (True, 0o644)])
-    def test_write_creates_the_directory_and_sets_the_mode_for_the_scope(self, tmp_path, managed, mode):
+    def test_write_creates_the_directory_and_sets_mode_0644(self, tmp_path):
+        # 0644 for every scope: a user install run as root (e.g. by an MDM) must still be
+        # readable by the user's hooks.
         path = tmp_path / "hooks" / guard_module.GUARD_CONFIG_NAME
         with patch(f"{_G}.rich"):
-            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=managed) is True
+            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n") is True
         assert path.read_bytes() == b"PUSH_KEY=pk\n"
-        assert stat.S_IMODE(path.stat().st_mode) == mode
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
         assert [p.name for p in path.parent.iterdir()] == [path.name]
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
     def test_write_leaves_an_unchanged_file_alone(self, tmp_path):
         path = tmp_path / guard_module.GUARD_CONFIG_NAME
         path.write_bytes(b"PUSH_KEY=pk\n")
-        path.chmod(0o600)
-        assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False) is False
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        path.chmod(0o644)
+        assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n") is False
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
-    def test_write_fixes_the_mode_of_unchanged_content(self, tmp_path):
+    @pytest.mark.parametrize("old_mode", [0o600, 0o666])
+    def test_write_fixes_the_mode_of_unchanged_content(self, tmp_path, old_mode):
         path = tmp_path / guard_module.GUARD_CONFIG_NAME
         path.write_bytes(b"PUSH_KEY=pk\n")
-        path.chmod(0o644)
+        path.chmod(old_mode)
         with patch(f"{_G}.rich"):
-            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False) is True
+            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n") is True
         assert path.read_bytes() == b"PUSH_KEY=pk\n"
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
 
 
 class _SuccessHookHandler(_HookHandler):
@@ -10654,7 +10653,8 @@ class TestHookConfigEndToEnd:
             "ADS_TOKEN_COMMAND": "",
             "MACHINE_SERIAL": "",
         }
-        assert stat.S_IMODE(guard_config.stat().st_mode) == 0o600
+        # Readable by the user's hooks even when root ran this user install.
+        assert stat.S_IMODE(guard_config.stat().st_mode) == 0o644
         for name in ("snyk-agent-guard.sh", "snyk-agent-guard-discover.sh"):
             assert (guard_config.parent / name).read_bytes() == _get_script_path(name).read_bytes()
 

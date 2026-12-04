@@ -411,11 +411,15 @@ configuration file, set them again after installing or uninstalling.
 
 #### Where the hooks get their values
 
-By default, `guard install` writes the hook values to `snyk-agent-guard.conf`, next to the hook scripts: mode 0600
-for a user install, 0644 for a managed one. That's `PUSH_KEY`, or with [machine identity](#guard-machine-identity)
+By default, `guard install` writes the hook values to `snyk-agent-guard.conf`, next to the hook scripts. That's `PUSH_KEY`, or with [machine identity](#guard-machine-identity)
 `ADS_TOKEN_COMMAND`, plus `REMOTE_HOOKS_BASE_URL`, `TENANT_ID`, `MACHINE_ID`, `MACHINE_SERIAL` and
 `AGENT_SCAN_COMMAND`. The hook commands carry no values. The scripts parse the file line by line and never source or
 evaluate it.
+
+The file is written with mode 0644, writable only by its owner, for user and managed installs alike: the hooks must
+be able to read it whoever ran the install, including a user install run as root (e.g. by an MDM). It holds the
+push key, so it is as readable as the agent configuration that held the hook values before; the directories around
+it decide who else on the machine can read it.
 
 The scripts resolve each value on its own:
 
