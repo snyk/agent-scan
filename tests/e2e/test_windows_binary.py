@@ -313,6 +313,7 @@ def test_locally_trusted_signer_cannot_claim_a_public_publisher(tmp_path, caplog
     # hangs a non-interactive runner. The gate treats both stores the same way.
     binary = tmp_path / "local-publisher.exe"
     thumbprint = tmp_path / "test-certificate-thumbprint.txt"
+    progress = tmp_path / "fixture-progress.txt"
     powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     environment = {
         **os.environ,
@@ -320,16 +321,23 @@ def test_locally_trusted_signer_cannot_claim_a_public_publisher(tmp_path, caplog
         "PSModulePath": str(powershell.parent / "Modules"),
         "TEST_PE_PATH": str(binary),
         "TEST_CERT_THUMBPRINT": str(thumbprint),
+        "TEST_PROGRESS": str(progress),
     }
     create = r"""
 $ErrorActionPreference = 'Stop'
+function Mark($step) { Add-Content -LiteralPath $env:TEST_PROGRESS -Value "$([DateTime]::UtcNow.ToString('o')) $step" }
+Mark 'compile'
 Add-Type -TypeDefinition 'public class LocalPublisher { public static void Main() {} }' -OutputAssembly $env:TEST_PE_PATH -OutputType ConsoleApplication
+Mark 'create-certificate'
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Agent Scan isolated test,O=Snyk Limited,C=GB' -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256
 [IO.File]::WriteAllText($env:TEST_CERT_THUMBPRINT, $cert.Thumbprint)
+Mark 'add-root'
 $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine')
 try { $store.Open('ReadWrite'); $store.Add($cert) } finally { $store.Close() }
+Mark 'sign'
 $result = Set-AuthenticodeSignature -LiteralPath $env:TEST_PE_PATH -Certificate $cert -HashAlgorithm SHA256
 if ($result.Status -ne 'Valid') { throw "Local fixture must be trusted before provenance rejection: $($result.Status)" }
+Mark 'done'
 """
     cleanup = r"""
 $ErrorActionPreference = 'Stop'
@@ -343,16 +351,20 @@ if (Test-Path -LiteralPath $env:TEST_CERT_THUMBPRINT) {
 """
 
     def run(script):
-        return subprocess.run(
-            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
+        try:
+            return subprocess.run(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            steps = progress.read_text() if progress.exists() else "no step started"
+            pytest.fail(f"Windows PowerShell fixture timed out after 120 s. Steps reached:\n{steps}")
 
     try:
         result = run(create)
@@ -371,7 +383,7 @@ def test_native_trust_structure_sizes():
 
     from agent_scan import windows_trust as t
 
-    # LLP64 on x64/ARM64; Win32 on x86. ARM64 is not exercised by today's CI.
+    # LLP64 on x64/ARM64; Win32 on x86. CI runs this on x64 and native ARM64.
     wide = ctypes.sizeof(ctypes.c_void_p) == 8
     for structure, x64, x86 in [
         (t._CERT_CONTEXT, 40, 20),
