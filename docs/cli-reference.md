@@ -416,10 +416,10 @@ By default, `guard install` writes the hook values to `snyk-agent-guard.conf`, n
 `AGENT_SCAN_COMMAND`. The hook commands carry no values. The scripts parse the file line by line and never source or
 evaluate it.
 
-The file is written with mode 0644, writable only by its owner, for user and managed installs alike: the hooks must
-be able to read it whoever ran the install, including a user install run as root (e.g. by an MDM). It holds the
-push key, so it is as readable as the agent configuration that held the hook values before; the directories around
-it decide who else on the machine can read it.
+The file holds the push key. A user install writes it private (mode 0600) to the user whose agent runs the hooks;
+when root runs a user install (e.g. an MDM script), the file is given to the owner of the agent's configuration, its
+directory or the home directory, so the hooks can still read it. A managed install writes it root-owned with mode
+0644, readable by every user whose agent runs the hooks.
 
 The scripts resolve each value on its own:
 

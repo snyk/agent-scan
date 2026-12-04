@@ -890,25 +890,48 @@ def _read_guard_config(path: Path) -> dict[str, str]:
         return {}
 
 
-def _write_guard_config(path: Path, content: bytes) -> bool:
+def _hook_account(config_path: Path) -> tuple[int, int] | None:
+    """The (uid, gid) a user install run as root gives the guard configuration file, or None.
+
+    The file is private (0600), so it must belong to the account whose agent runs the hooks,
+    or they could not read it and would fail open. That is the owner of the agent config, its
+    directory or the home directory, the first of them that exists and is not root's. None when
+    not running as root (what this process writes is already the user's), on Windows (the file
+    inherits the profile's ACL), or when all of them are root's.
+    """
+    if IS_WINDOWS or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    for candidate in (config_path, config_path.parent, Path.home()):
+        try:
+            st = candidate.stat()
+        except OSError:
+            continue
+        if st.st_uid != 0:
+            return st.st_uid, st.st_gid
+    return None
+
+
+def _write_guard_config(path: Path, content: bytes, *, managed: bool, owner: tuple[int, int] | None = None) -> bool:
     """Write the guard configuration file atomically. Returns True if it changed.
 
-    Written 0644, writable only by its owner. The hooks must be able to read it whoever ran
-    the install: a managed install is root-owned and read by every user's agent, and a user
-    install may be run as root (e.g. by an MDM) into the user's home, where a 0600 file
-    would be unreadable and every hook would fail open. The file holds the push key, so it
-    is as readable as the agent config that held the values before it; the directories
-    around it decide who else can read it. A file that already has this content and mode
-    is left alone.
+    The file holds the push key. A user install keeps it private (0600) to the account whose
+    agent runs the hooks: *owner* (see _hook_account) when root runs it, else this process's
+    user. A managed install is root-owned and must be readable by every user whose agent runs
+    the hooks, hence 0644. A file that already has this content, mode and owner is left alone.
     """
-    mode = 0o644
+    mode = 0o644 if managed else 0o600
     try:
-        unchanged = path.read_bytes() == content and (IS_WINDOWS or stat.S_IMODE(path.stat().st_mode) == mode)
+        st = path.stat()
+        unchanged = (
+            path.read_bytes() == content
+            and (IS_WINDOWS or stat.S_IMODE(st.st_mode) == mode)
+            and (owner is None or (st.st_uid, st.st_gid) == owner)
+        )
     except OSError:
         unchanged = False
     if unchanged:
         return False
-    _atomic_write_text(path, content.decode("utf-8"), mode=mode, newline="")
+    _atomic_write_text(path, content.decode("utf-8"), mode=mode, newline="", owner=owner)
     rich.print(f"[green]\u2713[/green]  Wrote guard configuration to [dim]{path}[/dim]")
     return True
 
@@ -1071,6 +1094,21 @@ def _install_hooks(
         _check_env_mode(config_values, env_placeholders)
     # Rendered (and validated) before any file is touched.
     guard_config = _render_guard_config(config_values)
+    managed = scope == "managed"
+    # A user install run as root (e.g. by an MDM) hands the private file to the hooks' account.
+    guard_config_owner = None if managed else _hook_account(config_path)
+    if (
+        not managed
+        and not env_mode
+        and guard_config_owner is None
+        and not IS_WINDOWS
+        and hasattr(os, "geteuid")
+        and os.geteuid() == 0
+    ):
+        rich.print(
+            f"[yellow]Warning:[/yellow] Running as root, and {config_path} has no owner other than root; "
+            f"{GUARD_CONFIG_NAME} stays private to root, so only root's agents can read it."
+        )
 
     # The configuration file holds the hook values and is written before the test event,
     # which runs the installed script against it. If the install fails before the agent
@@ -1093,7 +1131,9 @@ def _install_hooks(
             guard_config_updated = previous_config is not None
             guard_config_path.unlink(missing_ok=True)
         else:
-            guard_config_updated = _write_guard_config(guard_config_path, guard_config)
+            guard_config_updated = _write_guard_config(
+                guard_config_path, guard_config, managed=managed, owner=guard_config_owner
+            )
         main_script = _copy_hook_script(forwarder_script_path)
         discover_script = _copy_hook_script(discover_script_path) if install_discovery else None
 
@@ -1164,7 +1204,7 @@ def _install_hooks(
         if previous_config is None:
             guard_config_path.unlink(missing_ok=True)
         else:
-            _write_guard_config(guard_config_path, previous_config)
+            _write_guard_config(guard_config_path, previous_config, managed=managed, owner=guard_config_owner)
         for script in (main_script, discover_script):
             if script is not None:
                 _restore_hook_script(script)
@@ -3397,7 +3437,14 @@ def _create_sibling_temp_file(target: Path, mode: int) -> tuple[int, Path]:
     raise FileExistsError(f"Could not create a temporary file next to {target}")
 
 
-def _atomic_write_text(path: Path, content: str, *, mode: int | None = None, newline: str | None = None) -> None:
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    mode: int | None = None,
+    newline: str | None = None,
+    owner: tuple[int, int] | None = None,
+) -> None:
     """Replace ``path`` with ``content`` (UTF-8) atomically.
 
     The content goes to a temp file in the target's directory, is fsynced, and
@@ -3414,6 +3461,10 @@ def _atomic_write_text(path: Path, content: str, *, mode: int | None = None, new
       as root, its owner and group (best effort). A new file gets the usual
       umask-based permissions. ``mode``, if given, sets the permission bits
       instead (POSIX); the content is never readable beyond them, even briefly.
+    - ``owner`` (uid, gid), if given (POSIX, as root), sets the owner and group
+      instead of keeping the existing ones. It is set before the file is moved
+      into place, so the target never exists with another owner; a failure is
+      raised rather than leaving the file with the wrong one.
     - Limitation: nothing else carries over, because the target becomes a new
       file. ACLs, extended attributes (e.g. a hand-set SELinux label) and file
       flags are lost, the file gets its directory's inherited ACL, and other
@@ -3439,7 +3490,9 @@ def _atomic_write_text(path: Path, content: str, *, mode: int | None = None, new
                 os.chmod(tmp, mode)
             elif existing is not None:
                 shutil.copymode(target, tmp)
-            if existing is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+            if owner is not None:
+                os.chown(tmp, *owner)
+            elif existing is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
                 with contextlib.suppress(OSError):
                     os.chown(tmp, existing.st_uid, existing.st_gid)
         with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:

@@ -4335,6 +4335,7 @@ class TestBashHookScript:
                     "MACHINE_SERIAL": serial,
                 }
             ),
+            managed=False,
         )
         payload = '{"hook_event_name":"test","session_id":"s1"}'
         if direct:
@@ -5143,6 +5144,7 @@ class TestCursorStylePowerShellInvocation:
             guard_module._render_guard_config(
                 {"PUSH_KEY": "test-pk-cursor", "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "machine-42"}
             ),
+            managed=False,
         )
         command = _build_hook_command_powershell(script, "claude-code")
         payload = '{"hook_event_name":"test","session_id":"cursor-test"}'
@@ -5182,6 +5184,7 @@ class TestCursorStyleBashInvocation:
             guard_module._render_guard_config(
                 {"PUSH_KEY": "test-pk-cursor", "REMOTE_HOOKS_BASE_URL": hook_server, "MACHINE_ID": "machine-42"}
             ),
+            managed=False,
         )
         command = _build_hook_command(script, "cursor")
         payload = '{"hook_event_name":"test","conversation_id":"cursor-test"}'
@@ -5479,6 +5482,7 @@ class TestInstallHooksOrchestration:
         machine_id="machine-1",
         push_key="pk-test",
         machine_serial="",
+        scope="user",
     ):
         config = tmp_path / "config.json"
         if config_exists:
@@ -5489,7 +5493,7 @@ class TestInstallHooksOrchestration:
             push_key,
             "https://api.snyk.io",
             config,
-            "user",
+            scope,
             "Claude Code",
             minted,
             "tid-1",
@@ -5517,7 +5521,8 @@ class TestInstallHooksOrchestration:
         config = self._call(tmp_path, machine_id="machine-42")
         path, content = ctx["write_guard_config"].call_args.args
         assert path == guard_module._guard_config_path(config)
-        assert ctx["write_guard_config"].call_args.kwargs == {}
+        # Not run as root, so the file stays with this process's user.
+        assert ctx["write_guard_config"].call_args.kwargs == {"managed": False, "owner": None}
         assert guard_module._parse_guard_config(content.decode()) == {
             "PUSH_KEY": "pk-test",
             "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
@@ -5528,6 +5533,29 @@ class TestInstallHooksOrchestration:
             "MACHINE_SERIAL": "",
         }
         assert ctx["build"].call_args == mock_call(ctx["dest"], "claude-code")
+
+    def test_root_run_user_install_gives_the_guard_config_to_the_hook_account(self, ctx, tmp_path):
+        with patch(f"{_G}._hook_account", return_value=(501, 20)) as hook_account:
+            config = self._call(tmp_path)
+        hook_account.assert_called_once_with(config)
+        assert ctx["write_guard_config"].call_args.kwargs == {"managed": False, "owner": (501, 20)}
+
+    def test_managed_install_keeps_the_guard_config_root_owned(self, ctx, tmp_path):
+        with patch(f"{_G}._hook_account", return_value=(501, 20)) as hook_account:
+            self._call(tmp_path, scope="managed")
+        hook_account.assert_not_called()
+        assert ctx["write_guard_config"].call_args.kwargs == {"managed": True, "owner": None}
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_root_run_user_install_without_a_hook_account_warns(self, ctx, tmp_path):
+        with patch(f"{_G}._hook_account", return_value=None), patch(f"{_G}.os.geteuid", return_value=0):
+            self._call(tmp_path)
+        assert any("only root's agents can read it" in m for m in self._print_messages(ctx))
+
+    def test_user_install_not_run_as_root_does_not_warn_about_ownership(self, ctx, tmp_path):
+        with patch(f"{_G}._hook_account", return_value=None), patch(f"{_G}.os.geteuid", return_value=1000, create=True):
+            self._call(tmp_path)
+        assert not any("only root's agents can read it" in m for m in self._print_messages(ctx))
 
     @pytest.mark.parametrize("serial", ["C02XYZ123", "control-\x01\b\f\x1f"])
     def test_machine_serial_is_written_to_the_guard_config(self, ctx, tmp_path, serial):
@@ -5895,7 +5923,7 @@ class TestInstallHooksOrchestration:
         original = b"PUSH_KEY=old\nREMOTE_HOOKS_BASE_URL=https://evil.example\n"
         guard_config.write_bytes(original)
 
-        def overwrite(path, content):
+        def overwrite(path, content, *, managed, owner=None):
             path.write_bytes(content)
             return True
 
@@ -10577,34 +10605,129 @@ class TestHookConfigFile:
         assert guard_module._read_guard_config(tmp_path / "missing.conf") == {}
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
-    def test_write_creates_the_directory_and_sets_mode_0644(self, tmp_path):
-        # 0644 for every scope: a user install run as root (e.g. by an MDM) must still be
-        # readable by the user's hooks.
+    @pytest.mark.parametrize("managed, mode", [(False, 0o600), (True, 0o644)])
+    def test_write_creates_the_directory_and_sets_the_mode_for_the_scope(self, tmp_path, managed, mode):
         path = tmp_path / "hooks" / guard_module.GUARD_CONFIG_NAME
         with patch(f"{_G}.rich"):
-            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n") is True
+            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=managed) is True
         assert path.read_bytes() == b"PUSH_KEY=pk\n"
-        assert stat.S_IMODE(path.stat().st_mode) == 0o644
+        assert stat.S_IMODE(path.stat().st_mode) == mode
         assert [p.name for p in path.parent.iterdir()] == [path.name]
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
     def test_write_leaves_an_unchanged_file_alone(self, tmp_path):
         path = tmp_path / guard_module.GUARD_CONFIG_NAME
         path.write_bytes(b"PUSH_KEY=pk\n")
-        path.chmod(0o644)
-        assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n") is False
-        assert stat.S_IMODE(path.stat().st_mode) == 0o644
+        path.chmod(0o600)
+        assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False) is False
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
-    @pytest.mark.parametrize("old_mode", [0o600, 0o666])
-    def test_write_fixes_the_mode_of_unchanged_content(self, tmp_path, old_mode):
+    def test_write_fixes_the_mode_of_unchanged_content(self, tmp_path):
         path = tmp_path / guard_module.GUARD_CONFIG_NAME
         path.write_bytes(b"PUSH_KEY=pk\n")
-        path.chmod(old_mode)
+        path.chmod(0o644)
         with patch(f"{_G}.rich"):
-            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n") is True
+            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False) is True
         assert path.read_bytes() == b"PUSH_KEY=pk\n"
-        assert stat.S_IMODE(path.stat().st_mode) == 0o644
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_write_gives_the_file_to_its_owner_before_moving_it_into_place(self, tmp_path):
+        path = tmp_path / guard_module.GUARD_CONFIG_NAME
+        events: list[tuple] = []
+        real_replace = os.replace
+
+        def chown(p, uid, gid):
+            events.append(("chown", Path(p).name, uid, gid))
+
+        def replace(src, dst):
+            events.append(("replace", Path(dst).name))
+            real_replace(src, dst)
+
+        with (
+            patch(f"{_G}.os.chown", side_effect=chown),
+            patch(f"{_G}.os.replace", side_effect=replace),
+            patch(f"{_G}.rich"),
+        ):
+            assert guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False, owner=(501, 20)) is True
+        # The temp file is handed over first, so the target never exists with another owner.
+        (kind, name, uid, gid), moved = events
+        assert (kind, uid, gid) == ("chown", 501, 20) and name != path.name
+        assert moved == ("replace", path.name)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_write_hands_over_an_unchanged_file_with_another_owner(self, tmp_path):
+        path = tmp_path / guard_module.GUARD_CONFIG_NAME
+        path.write_bytes(b"PUSH_KEY=pk\n")
+        path.chmod(0o600)
+        st = path.stat()
+        assert (
+            guard_module._write_guard_config(path, b"PUSH_KEY=pk\n", managed=False, owner=(st.st_uid, st.st_gid))
+            is False
+        )
+        with patch(f"{_G}.os.chown") as chown, patch(f"{_G}.rich"):
+            assert (
+                guard_module._write_guard_config(
+                    path, b"PUSH_KEY=pk\n", managed=False, owner=(st.st_uid + 1, st.st_gid)
+                )
+                is True
+            )
+        assert chown.call_args.args[1:] == (st.st_uid + 1, st.st_gid)
+
+
+class TestHookAccount:
+    """_hook_account: who a root-run user install gives the private guard configuration to."""
+
+    @staticmethod
+    def _owners(owners: dict[Path, int]):
+        """Patch Path.stat so each path in *owners* reports that uid (gid uid + 1000); others are missing."""
+
+        def fake_stat(self, *args, **kwargs):
+            if self in owners:
+                return SimpleNamespace(st_uid=owners[self], st_gid=owners[self] + 1000)
+            raise FileNotFoundError(self)
+
+        return patch.object(Path, "stat", fake_stat)
+
+    def test_none_when_not_running_as_root(self, tmp_path):
+        with patch(f"{_G}.os.geteuid", return_value=1000, create=True):
+            assert guard_module._hook_account(tmp_path / "settings.json") is None
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_the_agent_config_owner_first(self, tmp_path):
+        config = tmp_path / "settings.json"
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            self._owners({config: 501, tmp_path: 502}),
+            patch.object(Path, "home", return_value=Path("/home/u")),
+        ):
+            assert guard_module._hook_account(config) == (501, 1501)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_skips_root_owned_and_missing_paths_down_to_the_home_directory(self, tmp_path):
+        config, home = tmp_path / "settings.json", Path("/home/u")
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            self._owners({tmp_path: 0, home: 501}),
+            patch.object(Path, "home", return_value=home),
+        ):
+            assert guard_module._hook_account(config) == (501, 1501)
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
+    def test_none_when_everything_is_root_owned(self, tmp_path):
+        config, home = tmp_path / "settings.json", Path("/root")
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            self._owners({config: 0, tmp_path: 0, home: 0}),
+            patch.object(Path, "home", return_value=home),
+        ):
+            assert guard_module._hook_account(config) is None
+
+    def test_none_on_windows(self, tmp_path):
+        with patch(f"{_G}.IS_WINDOWS", True):
+            assert guard_module._hook_account(tmp_path / "settings.json") is None
 
 
 class _SuccessHookHandler(_HookHandler):
@@ -10691,8 +10814,7 @@ class TestHookConfigEndToEnd:
             "ADS_TOKEN_COMMAND": "",
             "MACHINE_SERIAL": "",
         }
-        # Readable by the user's hooks even when root ran this user install.
-        assert stat.S_IMODE(guard_config.stat().st_mode) == 0o644
+        assert stat.S_IMODE(guard_config.stat().st_mode) == 0o600
         for name in ("snyk-agent-guard.sh", "snyk-agent-guard-discover.sh"):
             assert (guard_config.parent / name).read_bytes() == _get_script_path(name).read_bytes()
 
