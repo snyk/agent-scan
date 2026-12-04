@@ -477,12 +477,11 @@ scripts limit the damage:
   value comes from. It never evaluates it as a shell command. A relative path, which would resolve against the
   agent's working directory (the repository), is refused.
 
-Without a configuration file there's no configuration checksum, so agent-monitor can't detect a change to the values
+Without a configuration file there's no configuration checksum, so Agent Guard can't detect a change to the values
 between installs.
 
 `guard uninstall` never revokes a push key that the hooks take from their environment: a `"$VAR"` placeholder, or an
-inherited variable. Install didn't mint it, and in cloud-agent or plugin setups every machine usually shares it.
-Revoke it in Snyk when nothing else uses it. A key in the configuration file, or one an earlier version wrote onto
+inherited variable. Revoke it in Snyk when nothing else uses it. A key in the configuration file, or one an earlier version wrote onto
 the command, is revoked as before.
 
 ### `guard discover`
