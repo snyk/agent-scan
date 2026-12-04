@@ -76,16 +76,16 @@ def resolve_relative_stdio(raw: Any, roots: list[str]) -> tuple[str, str] | None
     return str(executable), str(workdir)
 
 
-def _signed(server: StdioServer, raw: Any, roots: list[str] | None) -> StdioServer:
+def _signed(server: StdioServer, raw: Any, roots: list[str] | None, source: str | None) -> StdioServer:
     """The signature check, run on the resolved executable when there is one. The
     configured command and args are kept for the uploaded inventory."""
     resolved = resolve_relative_stdio(raw, roots) if roots else None
     if resolved is None:
-        return check_server_signature(server)
+        return check_server_signature(server, source=source)
     server.command = raw["command"]
     server.args = list(raw.get("args") or [])
     server.set_runtime_context(*resolved)
-    return check_server_signature(server, signature_command=resolved[0])
+    return check_server_signature(server, signature_command=resolved[0], source=source)
 
 
 def mcp_value(entry: dict[str, Any]) -> McpValue | None:
@@ -101,7 +101,9 @@ def mcp_value(entry: dict[str, Any]) -> McpValue | None:
         result = [
             (
                 name,
-                _signed(server, raw.get(name), stdio_roots.get(name)) if isinstance(server, StdioServer) else server,
+                _signed(server, raw.get(name), stdio_roots.get(name), entry.get("key"))
+                if isinstance(server, StdioServer)
+                else server,
             )
             for name, server in servers.items()
         ]

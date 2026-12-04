@@ -30,6 +30,7 @@ from agent_scan.redact import redact_inspected_path
 from agent_scan.remote_discovery.builder import build_clients
 from agent_scan.remote_discovery.client import RemoteDiscoveryError, run_remote_discovery
 from agent_scan.remote_discovery.parity import LocalPhaseKeys, client_keys, compare, counts, home_counts
+from agent_scan.signed_binary import run_signature_checks, signature_verification_run
 from agent_scan.utils import get_readable_home_directories
 from agent_scan.verify_api import AgentScanConfig, RemoteDiscoveryMode, analyze_machine
 from agent_scan.well_known_clients import get_well_known_clients
@@ -76,6 +77,7 @@ class PushArgs(BaseModel):
     version: str | None = None
 
 
+@signature_verification_run()
 async def discover_clients_to_inspect(
     inspect_args: InspectArgs,
     phase_keys: LocalPhaseKeys | None = None,
@@ -149,7 +151,7 @@ async def discover_clients_to_inspect(
         for home_directory, username in home_dirs_with_users:
             for discoverer in find_discoverers(home_directory, target_folders=target_folders):
                 try:
-                    cti = discoverer.discover(inspect_args.discovery_scope)
+                    cti = await run_signature_checks(discoverer.discover, inspect_args.discovery_scope)
                 except Exception:
                     logger.exception("Discoverer %s.discover() raised; skipping", type(discoverer).__name__)
                     continue
@@ -182,7 +184,7 @@ def _merge_client(clients_to_inspect: list[ClientToInspect], cti: ClientToInspec
     existing.skills_dirs = {**existing.skills_dirs, **cti.skills_dirs}
 
 
-def _merge_local_only(
+async def _merge_local_only(
     clients_to_inspect: list[ClientToInspect],
     home_dirs_with_users: list[tuple[Path, str]],
     scope: DiscoveryScope,
@@ -191,7 +193,7 @@ def _merge_local_only(
     for home_directory, username in home_dirs_with_users:
         for discoverer in find_discoverers(home_directory):
             try:
-                cti = discoverer.discover_local_only(scope)
+                cti = await run_signature_checks(discoverer.discover_local_only, scope)
             except Exception:
                 logger.exception("Discoverer %s.discover_local_only() raised; skipping", type(discoverer).__name__)
                 continue
@@ -232,6 +234,7 @@ class RemoteOutcome:
     partial: bool = False
 
 
+@signature_verification_run()
 async def discover_clients_remotely(
     inspect_args: InspectArgs,
     discovery_url: str,
@@ -260,7 +263,7 @@ async def discover_clients_remotely(
             machine_auth=machine_auth,
             home_dirs_with_users=home_dirs_with_users,
         )
-        clients_to_inspect = build_clients(remote.found)
+        clients_to_inspect = await run_signature_checks(build_clients, remote.found)
     except Exception as e:
         logger.warning("Remote discovery failed (%s: %s).", type(e).__name__, e)
         return RemoteOutcome(None, _fallback_reason(e))
@@ -276,7 +279,7 @@ async def discover_clients_remotely(
         remote.duration_s,
         remote.partial,
     )
-    _merge_local_only(clients_to_inspect, home_dirs_with_users, inspect_args.discovery_scope)
+    await _merge_local_only(clients_to_inspect, home_dirs_with_users, inspect_args.discovery_scope)
     all_usernames = [username for _path, username in home_dirs_with_users]
     discovered: DiscoveredClients = (
         clients_to_inspect,
@@ -290,6 +293,7 @@ async def discover_clients_remotely(
 SHADOW_TIMEOUT_S = 90.0
 
 
+@signature_verification_run()
 async def discover_clients(
     inspect_args: InspectArgs,
     mode: RemoteDiscoveryMode,
@@ -338,7 +342,7 @@ async def discover_clients(
         outcome = await run_remote
         if outcome.discovered is None:
             local_only: list[ClientToInspect] = []
-            _merge_local_only(local_only, homes, inspect_args.discovery_scope)
+            await _merge_local_only(local_only, homes, inspect_args.discovery_scope)
             usernames = _scanned_usernames(local_only, inspect_args, [u for _path, u in homes])
             return (local_only, [], usernames), {
                 "mode": "on",
