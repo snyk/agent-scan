@@ -1844,3 +1844,57 @@ async def test_concurrent_same_path_verifications_share_one_deterministic_verdic
         )
     assert all(server.binary_identifier for server in servers)
     assert windows[1].call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_merge_local_only_runs_signature_checks_off_event_loop(windows, tmp_path, monkeypatch):
+    import asyncio
+
+    from agent_scan import pipelines
+    from agent_scan.agents import DiscoveryScope
+    from agent_scan.models import ClientToInspect
+
+    entered, release = threading.Event(), threading.Event()
+
+    def verify(path):
+        entered.set()
+        assert release.wait(2), "event loop must be able to release local-only verification"
+        return verified()
+
+    class LocalOnlyDiscoverer:
+        def discover_local_only(self, scope: DiscoveryScope) -> ClientToInspect:
+            servers = [
+                ("one", check_server_signature(StdioServer(command=str(windows[0])))),
+                ("two", check_server_signature(StdioServer(command=str(windows[0])))),
+            ]
+            return ClientToInspect(
+                name="opencode",
+                client_path=str(tmp_path),
+                mcp_configs={str(tmp_path / "opencode.json"): servers},
+                skills_dirs={},
+            )
+
+    windows[1].side_effect = verify
+    monkeypatch.setattr(pipelines, "find_discoverers", lambda _home: [LocalOnlyDiscoverer()])
+    clients: list[ClientToInspect] = []
+
+    async def merge():
+        async with signed_binary.signature_verification_run():
+            await pipelines._merge_local_only(clients, [(tmp_path, "alice")], DiscoveryScope.ALL)
+
+    task = asyncio.create_task(merge())
+    try:
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        release.set()
+        await task
+        merged = clients[0].mcp_configs[str(tmp_path / "opencode.json")]
+        assert isinstance(merged, list)
+        assert all(server.binary_identifier for _, server in merged)
+        assert windows[1].call_count == 1
+    finally:
+        release.set()
+        await task
