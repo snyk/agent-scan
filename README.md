@@ -263,6 +263,10 @@ Agent Scan operates in two main modes which can be used jointly or separately:
 
 2. **Background Mode** (MDM). Agent Scan scans the machine in regular intervals in the background, and reports the results to a [Snyk Evo](https://evo.ai.snyk.io) instance. This can be used by security teams to monitor the company-wide agent supply chain in a central location. To set this up, please [contact us](https://evo.ai.snyk.io/#contact-us).
 
+## Skills for Snyk Evo
+
+[`skills/`](skills/README.md) holds agent skills that work with your Snyk Evo data through the Evo MCP server, such as `destructive-actions`. The [install guide](skills/README.md) covers Claude Code, Codex, GitHub Copilot and Cursor.
+
 ## How It Works
 
 ### Scanning
