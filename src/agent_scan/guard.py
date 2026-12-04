@@ -915,27 +915,59 @@ def _hook_account(config_path: Path) -> tuple[int, int] | None:
     return None
 
 
-def _write_guard_config(path: Path, content: bytes, *, managed: bool, owner: tuple[int, int] | None = None) -> bool:
+# The widest mode a guard configuration file gets: owner read/write, everyone else read only.
+_GUARD_CONFIG_MAX_MODE = 0o644
+
+
+def _guard_config_access(config_path: Path, *, managed: bool) -> tuple[int | None, tuple[int, int] | None]:
+    """The (mode, owner) the guard configuration file is written with; see _write_guard_config.
+
+    The file holds the push key, so nobody may read it who could not read the agent config
+    that held the hook values before. A user install keeps it private (0600) to the hook
+    account (_hook_account). A managed install copies the read access of the managed agent
+    config it sits next to (its read bits, never exec or write for others, and as root its
+    group), so a 0640 or 0600 policy stays as narrow. On a fresh managed install there is no
+    such config yet: mode None means 0644 less the umask, as install then creates the config.
+    Must be called before install rewrites the agent config. Windows has no modes here.
+    """
+    if not managed:
+        return 0o600, _hook_account(config_path)
+    if IS_WINDOWS:
+        return None, None
+    try:
+        st = config_path.stat()
+    except OSError:
+        return None, None
+    mode = stat.S_IMODE(st.st_mode) & _GUARD_CONFIG_MAX_MODE
+    owner = (os.geteuid(), st.st_gid) if hasattr(os, "geteuid") and os.geteuid() == 0 else None
+    return mode, owner
+
+
+def _write_guard_config(path: Path, content: bytes, *, mode: int | None, owner: tuple[int, int] | None = None) -> bool:
     """Write the guard configuration file atomically. Returns True if it changed.
 
-    The file holds the push key. A user install keeps it private (0600) to the account whose
-    agent runs the hooks: *owner* (see _hook_account) when root runs it, else this process's
-    user. A managed install is root-owned and must be readable by every user whose agent runs
-    the hooks, hence 0644. A file that already has this content, mode and owner is left alone.
+    *mode* and *owner* come from _guard_config_access. *mode* None writes 0644 less the umask
+    (a fresh managed install); *owner* None keeps this process as the owner. A file that
+    already has this content, mode and owner is left alone.
     """
-    mode = 0o644 if managed else 0o600
     try:
         st = path.stat()
+        current_mode = stat.S_IMODE(st.st_mode)
+        mode_ok = current_mode == mode if mode is not None else not current_mode & ~_GUARD_CONFIG_MAX_MODE
         unchanged = (
             path.read_bytes() == content
-            and (IS_WINDOWS or stat.S_IMODE(st.st_mode) == mode)
+            and (IS_WINDOWS or mode_ok)
             and (owner is None or (st.st_uid, st.st_gid) == owner)
         )
     except OSError:
         unchanged = False
     if unchanged:
         return False
-    _atomic_write_text(path, content.decode("utf-8"), mode=mode, newline="", owner=owner)
+    text = content.decode("utf-8")
+    if mode is not None:
+        _atomic_write_text(path, text, mode=mode, newline="", owner=owner)
+    else:
+        _atomic_write_text(path, text, create_mode=_GUARD_CONFIG_MAX_MODE, newline="", owner=owner)
     rich.print(f"[green]\u2713[/green]  Wrote guard configuration to [dim]{path}[/dim]")
     return True
 
@@ -1100,7 +1132,8 @@ def _install_hooks(
     guard_config = _render_guard_config(config_values)
     managed = scope == "managed"
     # A user install run as root (e.g. by an MDM) hands the private file to the hooks' account.
-    guard_config_owner = None if managed else _hook_account(config_path)
+    # Read before the agent config is rewritten: a managed file copies its read access.
+    guard_config_mode, guard_config_owner = _guard_config_access(config_path, managed=managed)
     if (
         not managed
         and not env_mode
@@ -1136,7 +1169,7 @@ def _install_hooks(
             guard_config_path.unlink(missing_ok=True)
         else:
             guard_config_updated = _write_guard_config(
-                guard_config_path, guard_config, managed=managed, owner=guard_config_owner
+                guard_config_path, guard_config, mode=guard_config_mode, owner=guard_config_owner
             )
         main_script = _copy_hook_script(forwarder_script_path)
         discover_script = _copy_hook_script(discover_script_path) if install_discovery else None
@@ -1180,6 +1213,9 @@ def _install_hooks(
             config_current_checksum=config_current_checksum,
             config_new_checksum=config_new_checksum,
             **({"env": _env_mode_test_environment(config_values)} if env_mode else {}),
+            # A root-run user install has handed the hooks' files to that account, which can now
+            # change them, so the test hook runs with its rights, never root's.
+            run_as=None if managed else guard_config_owner,
         )
         if test_event.status == "rejected":
             rich.print("[bold red]Aborting install \u2014 test event failed.[/bold red]")
@@ -1208,7 +1244,7 @@ def _install_hooks(
         if previous_config is None:
             guard_config_path.unlink(missing_ok=True)
         else:
-            _write_guard_config(guard_config_path, previous_config, managed=managed, owner=guard_config_owner)
+            _write_guard_config(guard_config_path, previous_config, mode=guard_config_mode, owner=guard_config_owner)
         for script in (main_script, discover_script):
             if script is not None:
                 _restore_hook_script(script)
@@ -2494,8 +2530,13 @@ def _invoke_hook_script(
     require_success_payload: bool = False,
     timeout: float = _HOOK_SCRIPT_TIMEOUT_SECONDS,
     env: Mapping[str, str] | None = None,
+    run_as: tuple[int, int] | None = None,
 ) -> tuple[bool, str]:
     """Run the hook script with ``payload`` on stdin. Returns ``(ok, detail)``.
+
+    With ``run_as`` (uid, gid), POSIX only, the script runs as that account with no other
+    groups, from ``/``: a root-run user install has handed the hooks' files to it, so they
+    must never be executed with root's rights. Failing to switch fails the check.
 
     By default a zero exit code is success. With ``require_success_payload`` the script's
     stdout must additionally be a JSON object containing ``"success": true``, because the
@@ -2513,6 +2554,8 @@ def _invoke_hook_script(
     for marker in SURFACE_MARKERS.get(hook_client, ()):
         run_env.pop(marker, None)
     env_kwargs: dict[str, Any] = {"env": run_env}
+    if run_as is not None and not IS_WINDOWS:
+        env_kwargs.update(user=run_as[0], group=run_as[1], extra_groups=[], cwd="/")
 
     try:
         result = subprocess.run(
@@ -2577,6 +2620,7 @@ def _send_test_event(
     config_current_checksum: str | None = None,
     config_new_checksum: str | None = None,
     env: Mapping[str, str] | None = None,
+    run_as: tuple[int, int] | None = None,
 ) -> _TestEventResult:
     """Send a test hooksConfigured event by invoking the hook script, retrying outages.
 
@@ -2629,6 +2673,7 @@ def _send_test_event(
             # so each attempt gets what is left of the install budget, not the 15 s default.
             timeout=max(policy.time_limit - (time.monotonic() - started), 0.0) + _HOOK_SCRIPT_OVERHEAD_SECONDS,
             **({} if env is None else {"env": env}),
+            run_as=run_as,
         )
         elapsed = time.monotonic() - started
         if ok:
@@ -3448,6 +3493,7 @@ def _atomic_write_text(
     mode: int | None = None,
     newline: str | None = None,
     owner: tuple[int, int] | None = None,
+    create_mode: int | None = None,
 ) -> None:
     """Replace ``path`` with ``content`` (UTF-8) atomically.
 
@@ -3465,6 +3511,9 @@ def _atomic_write_text(
       as root, its owner and group (best effort). A new file gets the usual
       umask-based permissions. ``mode``, if given, sets the permission bits
       instead (POSIX); the content is never readable beyond them, even briefly.
+    - ``create_mode``, if given instead of ``mode``, is the mode the file is
+      created with, less the umask, whether or not the target exists: an upper
+      bound the process's umask may narrow, never widen.
     - ``owner`` (uid, gid), if given (POSIX, as root), sets the owner and group
       instead of keeping the existing ones. It is set before the file is moved
       into place, so the target never exists with another owner; a failure is
@@ -3483,9 +3532,14 @@ def _atomic_write_text(
     except FileNotFoundError:
         existing = None
 
-    # Start private when replacing an existing file or setting a mode; the chmod below sets the bits.
-    private = existing is not None or mode is not None
-    fd, tmp = _create_sibling_temp_file(target, 0o600 if private else 0o666)
+    assert mode is None or create_mode is None, "mode and create_mode are exclusive"
+    if create_mode is not None:
+        # Final from the start: the umask applies, and nothing is chmodded afterwards.
+        fd, tmp = _create_sibling_temp_file(target, create_mode)
+    else:
+        # Start private when replacing an existing file or setting a mode; the chmod below sets the bits.
+        private = existing is not None or mode is not None
+        fd, tmp = _create_sibling_temp_file(target, 0o600 if private else 0o666)
     try:
         if not IS_WINDOWS:
             # On Windows chmod only toggles the read-only flag; copying it would
@@ -3496,7 +3550,7 @@ def _atomic_write_text(
             # symlink and have root chmod or chown the file it points to.
             if mode is not None:
                 os.fchmod(fd, mode)
-            elif existing is not None:
+            elif existing is not None and create_mode is None:
                 os.fchmod(fd, stat.S_IMODE(existing.st_mode))
             if owner is not None:
                 os.fchown(fd, *owner)
