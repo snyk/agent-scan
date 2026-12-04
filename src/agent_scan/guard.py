@@ -35,6 +35,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 lacks stdlib TOML
 
 from agent_scan.agents import DiscoveryScope
 from agent_scan.agents.claude_desktop import ClaudeDesktopDiscoverer
+from agent_scan.guard_platform import collect_platform
 from agent_scan.hook_events import (
     HOOK_CLIENTS,
     INSTALL_RETRY_POLICY,
@@ -87,6 +88,8 @@ _DETECTION_RE = re.compile(
 # Installation configuration read by the hook scripts, next to them in the hooks directory.
 # Not a .json file: Copilot loads every *.json file in ~/.copilot/hooks as a hook config.
 GUARD_CONFIG_NAME = "snyk-agent-guard.conf"
+_PLATFORM_KEYS = {"OS": "os", "ARCH": "arch"}
+_INSTALL_METADATA_KEYS = {"INSTALL_SOURCE": "install_source", "INSTALL_MODE": "install_mode", **_PLATFORM_KEYS}
 _GUARD_CONFIG_KEYS = (
     "PUSH_KEY",
     "ADS_TOKEN_COMMAND",
@@ -95,6 +98,7 @@ _GUARD_CONFIG_KEYS = (
     "MACHINE_ID",
     "MACHINE_SERIAL",
     "AGENT_SCAN_COMMAND",
+    *_INSTALL_METADATA_KEYS,
 )
 # Tenant ids are UUIDs. The hook scripts put the id in the URL path unescaped, so install refuses
 # one that would need escaping there.
@@ -122,6 +126,7 @@ _DISCOVERY_TIMEOUT_SECONDS = 60.0
 # guard discover runs inside an agent hook (about 60 s) that also covers discovery, so its token
 # fetch gets a short limit instead of the scan's TOKEN_COMMAND_TIMEOUT_S.
 _DISCOVER_TOKEN_TIMEOUT_SECONDS = 10.0
+_INSTALL_METADATA_READ_TIMEOUT_SECONDS = 1.0
 _HOOK_SCRIPT_TIMEOUT_SECONDS = 15.0
 # Extra time the forwarder subprocess gets beyond the install budget (interpreter startup, teardown).
 _HOOK_SCRIPT_OVERHEAD_SECONDS = 2.0
@@ -550,16 +555,19 @@ def _run_install(args) -> None:
     minted = not headless  # True if we minted the key in this run
 
     first_installed_client: str | None = None
+    first_install_metadata: dict[str, str] = {}
     failed_clients: list[str] = []
     try:
         for c in clients:
             try:
-                _install_hooks(
+                hook_client = _hook_client_name(c)
+                config_path = _config_path(c, getattr(args, "file", None), managed=managed)
+                install_metadata = _install_hooks(
                     c,
-                    _hook_client_name(c),
+                    hook_client,
                     push_key,
                     url,
-                    _config_path(c, getattr(args, "file", None), managed=managed),
+                    config_path,
                     scope,
                     _client_label(c),
                     minted,
@@ -580,7 +588,8 @@ def _run_install(args) -> None:
                 rich.print(f"[yellow]Warning:[/yellow] Installation failed for {_client_label(c)}; continuing.")
                 continue
             if first_installed_client is None:
-                first_installed_client = _hook_client_name(c)
+                first_install_metadata = install_metadata
+                first_installed_client = hook_client
     except BaseException:
         if minted:
             if first_installed_client is not None:
@@ -610,6 +619,7 @@ def _run_install(args) -> None:
                 retry_policy=INSTALL_RETRY_POLICY,
                 machine_serial=machine_serial,
                 machine_auth=machine_auth,
+                install_metadata=first_install_metadata,
             )
 
     if failed_clients:
@@ -702,6 +712,12 @@ def _run_discover(args) -> int:
     except Exception:
         pass
 
+    install_metadata: dict[str, str] = {}
+    if install_config := os.environ.get("SNYK_GUARD_INSTALL_CONFIG"):
+        with contextlib.suppress(TimeoutError):
+            install_metadata = _run_with_timeout(
+                lambda: _read_install_metadata(Path(install_config)), _INSTALL_METADATA_READ_TIMEOUT_SECONDS
+            )
     success = _send_servers_discovered_event(
         push_key,
         url,
@@ -713,6 +729,7 @@ def _run_discover(args) -> int:
         target_folders=target_folders,
         discovery_scope=getattr(args, "scope", DiscoveryScope.ALL),
         machine_auth=machine_auth,
+        install_metadata=install_metadata,
     )
     return 0 if success else 1
 
@@ -890,6 +907,33 @@ def _read_guard_config(path: Path) -> dict[str, str]:
         return {}
 
 
+def _install_metadata(config: Mapping[str, str]) -> dict[str, str]:
+    return {field: config[key] for key, field in _INSTALL_METADATA_KEYS.items() if config.get(key)}
+
+
+def _read_install_metadata(path: Path) -> dict[str, str]:
+    """Read the optional discovery snapshot from a small, regular Guard config."""
+    if not path.is_absolute() or path.name != GUARD_CONFIG_NAME:
+        return {}
+    max_bytes = 64 * 1024
+
+    def open_config(filename: str, flags: int) -> int:
+        return os.open(filename, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+    try:
+        if not path.is_file():
+            return {}
+        with open(path, "rb", opener=open_config) as config:
+            if not stat.S_ISREG(os.fstat(config.fileno()).st_mode):
+                return {}
+            data = config.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return {}
+        return _install_metadata(_parse_guard_config(data.decode("utf-8")))
+    except (OSError, UnicodeError):
+        return {}
+
+
 def _hook_account(config_path: Path) -> tuple[int, int] | None:
     """The (uid, gid) a user install run as root gives the guard configuration file, or None.
 
@@ -1062,8 +1106,8 @@ def _install_hooks(
     *,
     machine_identity: _MachineIdentity | None = None,
     env_placeholders: Mapping[str, str] | None = None,
-) -> None:
-    """Post-mint install steps.  Extracted so _run_install can revoke on failure.
+) -> dict[str, str]:
+    """Install hooks and return the recorded fleet metadata for install-time discovery.
 
     With ``machine_identity`` the configuration file holds it instead of the push key
     (``push_key`` is empty), and the events sent from here authenticate with a machine token.
@@ -1105,6 +1149,7 @@ def _install_hooks(
     forwarder_script_path = _forwarder_script_path(config_path)
     discover_script_path = _discover_script_path(config_path)
     guard_config_path = _guard_config_path(config_path)
+    env_mode = env_placeholders is not None
     config_values = {
         "PUSH_KEY": push_key,
         "REMOTE_HOOKS_BASE_URL": url,
@@ -1115,6 +1160,12 @@ def _install_hooks(
         "MACHINE_SERIAL": machine_serial,
         "AGENT_SCAN_COMMAND": agent_scan_command or "",
     }
+    if not env_mode:
+        platform = collect_platform()
+        config_values.update({key: platform[field] for key, field in _PLATFORM_KEYS.items() if field in platform})
+        config_values["INSTALL_SOURCE"] = "ads" if os.environ.get("SNYK_GUARD_INSTALL_SOURCE") == "ads" else "manual"
+        config_values["INSTALL_MODE"] = scope
+    install_metadata = _install_metadata(config_values)
     if machine_identity is not None:
         # The scripts use machine identity when the file holds ADS_TOKEN_COMMAND and no push key.
         config_values.update(
@@ -1125,7 +1176,6 @@ def _install_hooks(
                 "TENANT_ID": machine_identity.tenant_id,
             }
         )
-    env_mode = env_placeholders is not None
     if env_placeholders is not None:
         _check_env_mode(config_values, env_placeholders)
     # Rendered (and validated) before any file is touched.
@@ -1236,6 +1286,7 @@ def _install_hooks(
                     test_event,
                     machine_serial=machine_serial,
                     machine_auth=machine_auth,
+                    install_metadata=install_metadata,
                 )
 
         config_written = _write_client_config(client, config_path, prepared_config, prepared_content, preserved)
@@ -1290,6 +1341,7 @@ def _install_hooks(
                 "the hooks run; otherwise session-start discovery is skipped[/dim]"
             )
     rich.print()
+    return install_metadata
 
 
 def _warn_test_event_unconfirmed(result: _TestEventResult) -> None:
@@ -1310,6 +1362,7 @@ def _report_test_event_unconfirmed(
     *,
     machine_serial: str,
     machine_auth: MachineAuth | None = None,
+    install_metadata: Mapping[str, str] | None = None,
 ) -> None:
     """Best-effort telemetry: the install continued although the test event never got through."""
     payload_dict = {
@@ -1327,6 +1380,7 @@ def _report_test_event_unconfirmed(
         machine_id,
         machine_serial=machine_serial,
         machine_auth=machine_auth,
+        install_metadata=install_metadata,
     )
     if not ok:
         rich.print(f"[dim]Could not report the unconfirmed test event: {detail}[/dim]")
@@ -2705,6 +2759,7 @@ def _send_servers_discovered_event(
     retry_policy: RetryPolicy | None = None,
     machine_serial: str,
     machine_auth: MachineAuth | None = None,
+    install_metadata: Mapping[str, str] | None = None,
 ) -> bool:
     """Discover MCP servers and send an install- or session-scoped discovery event.
 
@@ -2747,6 +2802,7 @@ def _send_servers_discovered_event(
         machine_serial=machine_serial,
         machine_auth=machine_auth,
         surface=surface,
+        install_metadata=install_metadata,
     )
     if ok:
         server_count = sum(len(entry.get("servers", [])) for entry in servers)

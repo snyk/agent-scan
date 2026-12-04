@@ -281,7 +281,13 @@ $xUser = @{
     identifier = $MachineId
     cli_version = $cliVersion
     machine_serial = $serial
-} | ConvertTo-Json -Compress
+}
+foreach ($key in @("INSTALL_SOURCE", "INSTALL_MODE", "OS", "ARCH")) {
+    if ($Config[$key]) {
+        $xUser[$key.ToLowerInvariant()] = $Config[$key]
+    }
+}
+$xUser = ConvertTo-Json -InputObject $xUser -Compress
 
 # With machine identity the token command runs first, on every invocation, and its time comes
 # out of $TIMEOUT_SECONDS, so the hook as a whole stays within the budget.

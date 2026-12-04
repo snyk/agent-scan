@@ -5540,7 +5540,7 @@ class TestInstallHooksOrchestration:
         assert path == guard_module._guard_config_path(config)
         # Not run as root, so the file stays with this process's user.
         assert ctx["write_guard_config"].call_args.kwargs == {"mode": 0o600, "owner": None}
-        assert guard_module._parse_guard_config(content.decode()) == {
+        expected = {
             "PUSH_KEY": "pk-test",
             "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io",
             "TENANT_ID": "tid-1",
@@ -5548,7 +5548,10 @@ class TestInstallHooksOrchestration:
             "AGENT_SCAN_COMMAND": "/usr/local/bin/snyk-agent-scan",
             "ADS_TOKEN_COMMAND": "",
             "MACHINE_SERIAL": "",
+            "INSTALL_SOURCE": "manual",
+            "INSTALL_MODE": "user",
         }
+        assert guard_module._parse_guard_config(content.decode()).items() >= expected.items()
         assert ctx["build"].call_args == mock_call(ctx["dest"], "claude-code")
 
     def test_root_run_user_install_gives_the_guard_config_to_the_hook_account(self, ctx, tmp_path):
@@ -5703,7 +5706,9 @@ class TestInstallHooksOrchestration:
 
         assert discover_script.read_text() == "stale\n"
 
-    def test_install_hooks_returns_none(self, ctx, tmp_path):
+    def test_install_hooks_returns_captured_metadata(self, ctx, tmp_path, monkeypatch):
+        monkeypatch.delenv("SNYK_GUARD_INSTALL_SOURCE", raising=False)
+        monkeypatch.setattr(guard_module, "collect_platform", lambda: {"os": "Linux", "arch": "x64"})
         result = _install_hooks(
             "claude",
             "claude-code",
@@ -5718,7 +5723,7 @@ class TestInstallHooksOrchestration:
             "machine-1",
             machine_serial="",
         )
-        assert result is None
+        assert result == {"install_source": "manual", "install_mode": "user", "os": "Linux", "arch": "x64"}
 
     # ---------------------------------------------------------------
     # Client routing: each client calls its own prepare + the shared writer
@@ -7572,9 +7577,9 @@ class TestRunInstallSendsServersDiscovered:
         from agent_scan.agents import DiscoveryScope
 
         monkeypatch.setenv("PUSH_KEY", "headless-pk")
-        script = Path("/installed/claude/hook.sh")
+        metadata = {"os": "Linux", "arch": "x64"}
         with (
-            patch(f"{_G}._install_hooks", return_value=script) as install,
+            patch(f"{_G}._install_hooks", return_value=metadata) as install,
             patch(f"{_G}._send_servers_discovered_event", return_value=True) as send,
         ):
             _run_install(self._args(tmp_path, machine_id="machine-42"))
@@ -7589,6 +7594,7 @@ class TestRunInstallSendsServersDiscovered:
             retry_policy=guard_module.INSTALL_RETRY_POLICY,
             machine_serial="",
             machine_auth=None,
+            install_metadata=metadata,
         )
 
     def test_install_does_not_request_skills_discovery(self, tmp_path, monkeypatch):
@@ -10646,6 +10652,10 @@ class TestHookConfigFile:
             "MACHINE_ID=m",
             "MACHINE_SERIAL=",
             "AGENT_SCAN_COMMAND=",
+            "INSTALL_SOURCE=",
+            "INSTALL_MODE=",
+            "OS=",
+            "ARCH=",
         ]
 
     @pytest.mark.parametrize("bad", ["a\nPUSH_KEY=evil", "a\rb", "a\0b"])
@@ -10783,6 +10793,18 @@ class TestHookConfigFile:
                 is True
             )
         assert fchown.call_args.args[1:] == (st.st_uid + 1, st.st_gid)
+
+
+class TestInstallMetadataRead:
+    def test_reads_only_install_metadata(self, tmp_path):
+        config = tmp_path / guard_module.GUARD_CONFIG_NAME
+        config.write_text("ARCH=arm64\nPUSH_KEY=secret\nINSTALL_MODE=managed\n")
+        assert guard_module._read_install_metadata(config) == {"arch": "arm64", "install_mode": "managed"}
+
+    def test_ignores_overlong_config(self, tmp_path):
+        config = tmp_path / guard_module.GUARD_CONFIG_NAME
+        config.write_text("ARCH=arm64\n" + "#" * (64 * 1024))
+        assert guard_module._read_install_metadata(config) == {}
 
 
 class TestGuardConfigAccess:
@@ -10964,7 +10986,7 @@ class TestHookConfigEndToEnd:
             assert "pk-1" not in command and "machine-42" not in command and success_hook_server not in command
 
         guard_config = guard_module._guard_config_path(config)
-        assert guard_module._read_guard_config(guard_config) == {
+        expected = {
             "PUSH_KEY": "pk-1",
             "REMOTE_HOOKS_BASE_URL": success_hook_server,
             "TENANT_ID": "tid-1",
@@ -10972,7 +10994,10 @@ class TestHookConfigEndToEnd:
             "AGENT_SCAN_COMMAND": "/usr/local/bin/snyk-agent-scan",
             "ADS_TOKEN_COMMAND": "",
             "MACHINE_SERIAL": "",
+            "INSTALL_SOURCE": "manual",
+            "INSTALL_MODE": "user",
         }
+        assert guard_module._read_guard_config(guard_config).items() >= expected.items()
         assert stat.S_IMODE(guard_config.stat().st_mode) == 0o600
         for name in ("snyk-agent-guard.sh", "snyk-agent-guard-discover.sh"):
             assert (guard_config.parent / name).read_bytes() == _get_script_path(name).read_bytes()
@@ -12360,6 +12385,9 @@ class TestEnvModeInstallEndToEnd:
         # install's values in its environment.
         request = _SuccessHookHandler.requests[0]
         assert request["headers"]["X-Client-Id"] == "pk-1"
+        user = json.loads(request["headers"]["X-User"])
+        assert user["cli_version"]
+        assert {"install_source", "install_mode", "os", "arch"}.isdisjoint(user)
 
     def test_installed_commands_run_with_the_placeholders_set(self, tmp_path, success_hook_server):
         config = tmp_path / "settings.json"
