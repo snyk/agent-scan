@@ -702,12 +702,13 @@ def _identifier_from_verified_signer(signer: _VerifiedSigner) -> str | None:
     try:
         for rdn in certificate.subject.chosen:
             for attribute in rdn:
+                oid = attribute["type"].dotted
+                if oid not in values:
+                    continue  # Other subject attributes do not affect the publisher.
                 value = attribute["value"].native
                 if not isinstance(value, str):
                     return None
-                oid = attribute["type"].dotted
-                if oid in values:
-                    values[oid].append(value)
+                values[oid].append(value)
     except (ValueError, UnicodeError):
         return None
     if any(len(items) != 1 for items in values.values()):
