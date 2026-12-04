@@ -27,7 +27,7 @@ _SHA256 = "659f2bb5e86a2f72e0ec880eab57b841b251fe58ef18a50733ed86c705f14cf1"
 _MAX_RELEASE_BYTES = 256 * 1024 * 1024
 _DOWNLOAD_ATTEMPTS = 3
 _DOWNLOAD_TIMEOUT_SECONDS = 60
-_IDENTITY = "windows:873a08bbe267cf21a7fd892a2cf4565e903cbc3b68ed8505facc13baed6a4546:snyk%20cli"
+_IDENTITY = "windows:5c80d53b7da13229b0271eeb67eddd4a1f9c893ebc987228a1096c098b9432f6:snyk%20cli"
 
 
 def _verify_release(binary):
@@ -292,3 +292,90 @@ def test_mui_enabled_system_binaries_are_detected(tmp_path, signed_release):
     native = windows_binary._native()
     assert windows_binary._has_mui_configuration(native, str(copied))
     assert not windows_binary._has_mui_configuration(native, str(signed_release))
+
+
+def test_clean_runner_cache_only_trust(signed_release, caplog):
+    """Run first in the Windows job: do not warm AuthRoot with an online verifier.
+
+    A failure is evidence for the documented fallback decision, not permission
+    for the test or production code to retry with network access enabled.
+    """
+    server, evidence = _check_with_diagnostics(StdioServer(command=str(signed_release)), caplog)
+    print(f"Cache-only first verification: {evidence}")
+    assert server.binary_identifier == _IDENTITY, evidence
+
+
+def test_locally_trusted_signer_cannot_claim_a_public_publisher(tmp_path, caplog):
+    # Disposable CI account only: install our own self-signed certificate in
+    # HKCU Root, verify that ordinary Windows trust succeeds, then require the
+    # provenance gate to reject it. Always remove our certificate and private key.
+    binary = tmp_path / "local-publisher.exe"
+    thumbprint = tmp_path / "test-certificate-thumbprint.txt"
+    powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    environment = {**os.environ, "TEST_PE_PATH": str(binary), "TEST_CERT_THUMBPRINT": str(thumbprint)}
+    create = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition 'public class LocalPublisher { public static void Main() {} }' -OutputAssembly $env:TEST_PE_PATH -OutputType ConsoleApplication
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Agent Scan isolated test,O=Snyk Limited,C=GB' -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256
+[IO.File]::WriteAllText($env:TEST_CERT_THUMBPRINT, $cert.Thumbprint)
+$store = [Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
+try { $store.Open('ReadWrite'); $store.Add($cert) } finally { $store.Close() }
+$result = Set-AuthenticodeSignature -LiteralPath $env:TEST_PE_PATH -Certificate $cert -HashAlgorithm SHA256
+if ($result.Status -ne 'Valid') { throw "Local fixture must be trusted before provenance rejection: $($result.Status)" }
+"""
+    cleanup = r"""
+$ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath $env:TEST_CERT_THUMBPRINT) {
+  $thumbprint = [IO.File]::ReadAllText($env:TEST_CERT_THUMBPRINT)
+  foreach ($store in @('Root','My')) {
+    $path = "Cert:\CurrentUser\$store\$thumbprint"
+    if (Test-Path -LiteralPath $path) {
+      if ($store -eq 'My') { Remove-Item -LiteralPath $path -DeleteKey -Force }
+      else { Remove-Item -LiteralPath $path -Force }
+    }
+  }
+}
+"""
+
+    def run(script):
+        return subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    try:
+        result = run(create)
+        assert result.returncode == 0, result.stderr
+        server, evidence = _check_with_diagnostics(StdioServer(command=str(binary)), caplog)
+        assert server.binary_identifier is None, evidence
+        assert "untrusted_root_provenance" in caplog.text, evidence
+        assert "trust_pass=chain status=0x00000000" in caplog.text, evidence
+    finally:
+        result = run(cleanup)
+        assert result.returncode == 0, f"Temporary HKCU certificate cleanup failed: {result.stderr}"
+
+
+def test_native_trust_structure_sizes():
+    import ctypes
+
+    from agent_scan import windows_trust as t
+
+    # LLP64 on x64/ARM64; Win32 on x86. ARM64 is not exercised by today's CI.
+    wide = ctypes.sizeof(ctypes.c_void_p) == 8
+    for structure, x64, x86 in [
+        (t._CERT_CONTEXT, 40, 20),
+        (t._CERT_CHAIN_ELEMENT, 24, 16),
+        (t._CERT_SIMPLE_CHAIN, 24, 20),
+        (t._CERT_CHAIN_CONTEXT, 24, 20),
+        (t._CTL_CONTEXT, 64, 32),
+        (t._CTL_INFO, 128, 72),
+        (t._CERT_CHAIN_PARA, 32, 16),
+        (t._CRYPT_ATTRIBUTE, 24, 12),
+    ]:
+        assert ctypes.sizeof(structure) == (x64 if wide else x86), structure.__name__

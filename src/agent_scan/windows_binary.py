@@ -11,6 +11,7 @@ import ctypes
 import functools
 import hashlib
 import logging
+import re
 import threading
 import unicodedata
 from collections.abc import Callable
@@ -22,6 +23,18 @@ from typing import ClassVar
 from urllib.parse import quote
 
 from asn1crypto import core, parser, x509
+
+from agent_scan.windows_trust import (
+    _BLOB,
+    _CERT_CONTEXT,
+    _CRYPT_ALGORITHM_IDENTIFIER,
+    _CRYPT_ATTRIBUTES,
+    TrustRejected,
+    bind_trust_api,
+    copy_chain_der,
+    require_not_revoked,
+    require_public_root,
+)
 
 _MAX_SIGNATURE_BYTES = 256 * 1024
 _MAX_VERSION_INFO_BYTES = 1024 * 1024
@@ -46,9 +59,15 @@ _FILE_ATTRIBUTE_NORMAL = 0x00000080
 _FILE_BEGIN = 0
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
-# WINTRUST_DATA values. UI, revocation and provider flags match Get-AuthenticodeSignature.
+# WINTRUST_DATA values from wintrust.h. Both passes prohibit network retrieval.
 _WTD_UI_NONE = 2
 _WTD_REVOKE_NONE = 0
+_WTD_REVOKE_WHOLECHAIN = 1
+_WTD_CACHE_ONLY_URL_RETRIEVAL = 0x1000
+_WTD_REVOCATION_CHECK_NONE = 0x10
+_WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT = 0x80
+_REVOKED_STATUSES = frozenset({0x800B010C, 0x80092010})
+_OFFLINE_REVOCATION_STATUSES = frozenset({0x800B010E, 0x80092012, 0x80092013})
 _WTD_CHOICE_FILE = 1
 _WTD_STATEACTION_VERIFY = 1
 _WTD_STATEACTION_CLOSE = 2
@@ -124,26 +143,6 @@ class _WINTRUST_DATA(ctypes.Structure):
     ]
 
 
-class _BLOB(ctypes.Structure):
-    _fields_: ClassVar = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
-
-
-class _CRYPT_ALGORITHM_IDENTIFIER(ctypes.Structure):
-    _fields_: ClassVar = [("pszObjId", ctypes.c_char_p), ("Parameters", _BLOB)]
-
-
-class _CRYPT_ATTRIBUTE(ctypes.Structure):
-    _fields_: ClassVar = [
-        ("pszObjId", ctypes.c_char_p),
-        ("cValue", wintypes.DWORD),
-        ("rgValue", ctypes.POINTER(_BLOB)),
-    ]
-
-
-class _CRYPT_ATTRIBUTES(ctypes.Structure):
-    _fields_: ClassVar = [("cAttr", wintypes.DWORD), ("rgAttr", ctypes.POINTER(_CRYPT_ATTRIBUTE))]
-
-
 class _CMSG_SIGNER_INFO(ctypes.Structure):
     _fields_: ClassVar = [
         ("dwVersion", wintypes.DWORD),
@@ -154,16 +153,6 @@ class _CMSG_SIGNER_INFO(ctypes.Structure):
         ("EncryptedHash", _BLOB),
         ("AuthAttrs", _CRYPT_ATTRIBUTES),
         ("UnauthAttrs", _CRYPT_ATTRIBUTES),
-    ]
-
-
-class _CERT_CONTEXT(ctypes.Structure):
-    _fields_: ClassVar = [
-        ("dwCertEncodingType", wintypes.DWORD),
-        ("pbCertEncoded", ctypes.POINTER(ctypes.c_ubyte)),
-        ("cbCertEncoded", wintypes.DWORD),
-        ("pCertInfo", ctypes.c_void_p),
-        ("hCertStore", ctypes.c_void_p),
     ]
 
 
@@ -226,6 +215,10 @@ class _Rejected(Exception):
         self.reason = reason
 
 
+class TransientVerificationError(_Rejected):
+    """A busy or timed-out worker is not a cacheable verdict about the binary."""
+
+
 @dataclass(frozen=True)
 class _VerifiedSigner:
     """What Windows verified: the signer certificate and that signer's attributes."""
@@ -263,6 +256,7 @@ def _native() -> SimpleNamespace:
     sgnr_p = ctypes.POINTER(_CRYPT_PROVIDER_SGNR)
     provider_p = ctypes.POINTER(_CRYPT_PROVIDER_DATA)
     return SimpleNamespace(
+        **bind_trust_api(bind, load("crypt32.dll")),
         get_last_error=get_last_error,
         CreateFileW=bind(
             kernel32,
@@ -416,8 +410,8 @@ def _attributes(
     return tuple(result)
 
 
-def _read_verified_signer(native: SimpleNamespace, state) -> _VerifiedSigner:
-    """Read the primary signer and its certificate from WinVerifyTrust's own state."""
+def _state_signer(native: SimpleNamespace, state):
+    """The one primary signer from this VERIFY state, before CLOSE."""
     provider = native.WTHelperProvDataFromStateData(state)
     if not provider or provider.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_DATA):
         raise _Rejected("signer_unavailable")
@@ -425,10 +419,20 @@ def _read_verified_signer(native: SimpleNamespace, state) -> _VerifiedSigner:
     if provider.contents.csSigners != 1:
         raise _Rejected("multiple_signers" if provider.contents.csSigners else "signer_unavailable")
     signer = native.WTHelperGetProvSignerFromChain(provider, 0, False, 0)
-    if not signer:
+    if not signer or signer.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_SGNR):
         raise _Rejected("signer_unavailable")
+    return signer
+
+
+def _read_verified_signer(native: SimpleNamespace, signer) -> _VerifiedSigner:
+    require_public_root(native, signer.contents.pChainContext, signer.contents.sftVerifyAsOf)
     certificate = native.WTHelperGetProvCertFromChain(signer, 0)
-    if not certificate or not certificate.contents.pCert or not signer.contents.psSigner:
+    if (
+        not certificate
+        or certificate.contents.cbStruct < ctypes.sizeof(_CRYPT_PROVIDER_CERT)
+        or not certificate.contents.pCert
+        or not signer.contents.psSigner
+    ):
         raise _Rejected("signer_unavailable")
     context = certificate.contents.pCert.contents
     info = signer.contents.psSigner.contents
@@ -516,7 +520,7 @@ def _query_version(native: SimpleNamespace, block, sub_block: str) -> tuple[int,
     if not native.VerQueryValueW(block, sub_block, ctypes.byref(pointer), ctypes.byref(length)):
         return None
     if not pointer.value or not length.value:
-        return None
+        raise _Rejected("version_info_unreadable")
     return pointer.value, length.value
 
 
@@ -537,9 +541,13 @@ def _original_filenames(native: SimpleNamespace, path: str) -> tuple[str, ...]:
     block = ctypes.create_string_buffer(size)
     if not native.GetFileVersionInfoExW(_FILE_VER_GET_NEUTRAL, path, 0, size, block):
         raise _Rejected("version_info_unreadable")
+    block_addr = ctypes.addressof(block)
+    block_end = block_addr + size
     translations = []
     if table := _query_version(native, block, "\\VarFileInfo\\Translation"):
         pointer, length = table
+        if length % 4 or not block_addr <= pointer <= pointer + length <= block_end:
+            raise _Rejected("version_info_unreadable")
         words = ctypes.cast(pointer, ctypes.POINTER(wintypes.WORD))
         count = length // 4
         if count > _MAX_TRANSLATIONS:
@@ -552,9 +560,9 @@ def _original_filenames(native: SimpleNamespace, path: str) -> tuple[str, ...]:
         if value is None:
             continue
         pointer, length = value
-        if length > size:
+        if not block_addr <= pointer <= pointer + length * 2 <= block_end:
             raise _Rejected("version_info_unreadable")
-        if name := ctypes.wstring_at(pointer, length).split("\0", 1)[0]:
+        if name := ctypes.string_at(pointer, length * 2).decode("utf-16-le").split("\0", 1)[0]:
             names.append(name)
     return tuple(dict.fromkeys(names))
 
@@ -579,31 +587,48 @@ def _verify_with_windows(binary_path: str) -> _VerifiedSigner:
         # Signed scripts and catalogs are not PE images; their signer says nothing about this program.
         _require_pe(native, handle)
         file_info = _WINTRUST_FILE_INFO(ctypes.sizeof(_WINTRUST_FILE_INFO), binary_path, handle, None)
-        data = _WINTRUST_DATA(
-            cbStruct=ctypes.sizeof(_WINTRUST_DATA),
-            dwUIChoice=_WTD_UI_NONE,
-            fdwRevocationChecks=_WTD_REVOKE_NONE,
-            dwUnionChoice=_WTD_CHOICE_FILE,
-            pFile=ctypes.pointer(file_info),
-            dwStateAction=_WTD_STATEACTION_VERIFY,
-        )
         action = _GUID(*_GENERIC_VERIFY_V2[:3], (ctypes.c_ubyte * 8)(*_GENERIC_VERIFY_V2[3]))
-        try:
-            status = native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data)) & 0xFFFFFFFF
-            if status == _TRUST_E_NOSIGNATURE:
-                raise _Rejected("no_embedded_signature")
-            if status == _TRUST_E_SUBJECT_FORM_UNKNOWN:
-                raise _Rejected("unsupported_file_type")
-            if status:
-                raise _Rejected(f"signature_not_valid (0x{status:08x})")
-            signer = _read_verified_signer(native, data.hWVTStateData)
-            _require_single_unpadded_signature(native, handle)
-            # The file's own version info is covered by the verified hash and cannot change while locked.
-            return replace(signer, original_filenames=_original_filenames(native, binary_path))
-        finally:
-            # Also after an exception from VERIFY itself: CLOSE releases whatever state it allocated.
-            data.dwStateAction = _WTD_STATEACTION_CLOSE
-            native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data))
+        for revocation in (False, True):
+            data = _WINTRUST_DATA(
+                cbStruct=ctypes.sizeof(_WINTRUST_DATA),
+                dwUIChoice=_WTD_UI_NONE,
+                fdwRevocationChecks=_WTD_REVOKE_WHOLECHAIN if revocation else _WTD_REVOKE_NONE,
+                dwUnionChoice=_WTD_CHOICE_FILE,
+                pFile=ctypes.pointer(file_info),
+                dwStateAction=_WTD_STATEACTION_VERIFY,
+                dwProvFlags=_WTD_CACHE_ONLY_URL_RETRIEVAL
+                | (_WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT if revocation else _WTD_REVOCATION_CHECK_NONE),
+            )
+            try:
+                status = native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data)) & 0xFFFFFFFF
+                logger.debug("Windows trust_pass=%s status=0x%08x", "revocation" if revocation else "chain", status)
+                if not revocation:
+                    if status == _TRUST_E_NOSIGNATURE:
+                        raise _Rejected("no_embedded_signature")
+                    if status == _TRUST_E_SUBJECT_FORM_UNKNOWN:
+                        raise _Rejected("unsupported_file_type")
+                    if status:
+                        raise _Rejected(f"signature_not_valid (0x{status:08x})")
+                    primary = _state_signer(native, data.hWVTStateData)
+                    signer = _read_verified_signer(native, primary)
+                    verified_chain = copy_chain_der(primary.contents.pChainContext)
+                else:
+                    if status in _REVOKED_STATUSES:
+                        raise _Rejected("certificate_revoked")
+                    if status != 0 and status not in _OFFLINE_REVOCATION_STATUSES:
+                        raise _Rejected(f"revocation_check_failed (0x{status:08x})")
+                    checked_signer = _state_signer(native, data.hWVTStateData)
+                    if copy_chain_der(checked_signer.contents.pChainContext) != verified_chain:
+                        raise _Rejected("signer_chain_changed")
+                    require_not_revoked(checked_signer.contents.pChainContext)
+            finally:
+                data.dwStateAction = _WTD_STATEACTION_CLOSE
+                native.WinVerifyTrust(None, ctypes.byref(action), ctypes.byref(data))
+        _require_single_unpadded_signature(native, handle)
+        # All state-dependent data was copied before CLOSE; the file stays locked.
+        return replace(signer, original_filenames=_original_filenames(native, binary_path))
+    except TrustRejected as rejection:
+        raise _Rejected(str(rejection)) from None
     finally:
         native.CloseHandle(handle)
 
@@ -663,7 +688,32 @@ def _identifier_from_verified_signer(signer: _VerifiedSigner) -> str | None:
         return None
     # A certificate thumbprint changes on renewal. The publisher's subject and
     # signed product description are stable across versions and file renames.
-    publisher = hashlib.sha256(certificate.subject.dump()).hexdigest()
+    values: dict[str, list[str]] = {"2.5.4.10": [], "2.5.4.6": []}
+    try:
+        for rdn in certificate.subject.chosen:
+            for attribute in rdn:
+                value = attribute["value"].native
+                if not isinstance(value, str):
+                    return None
+                oid = attribute["type"].dotted
+                if oid in values:
+                    values[oid].append(value)
+    except (ValueError, UnicodeError):
+        return None
+    if any(len(items) != 1 for items in values.values()):
+        return None
+    organization, country = (values[oid][0].strip() for oid in ("2.5.4.10", "2.5.4.6"))
+    if not organization or any(
+        unicodedata.category(c) in {"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"} for c in organization
+    ):
+        return None
+    if re.fullmatch(r"[A-Za-z]{2}", country) is None:
+        return None
+    organization, country = (
+        unicodedata.normalize("NFC", unicodedata.normalize("NFC", value).casefold())
+        for value in (organization, country)
+    )
+    publisher = hashlib.sha256(f"v1\0{organization}\0{country}".encode()).hexdigest()
     return f"windows:{publisher}:{quote(name.casefold(), safe='')}"
 
 
@@ -691,6 +741,8 @@ def identify_windows_binary(binary_path: str, *, is_code_launcher: Callable[[str
         signer = _run_bounded(_verify_with_windows, binary_path)
     except _Rejected as rejection:
         _reject(rejection.reason)
+        if rejection.reason in {"verifier_busy", "verifier_timeout"}:
+            raise TransientVerificationError(rejection.reason) from None
         return None
     if any(is_code_launcher(name) for name in signer.original_filenames):
         _reject("code_launcher")

@@ -30,7 +30,7 @@ from agent_scan.redact import redact_inspected_path
 from agent_scan.remote_discovery.builder import build_clients
 from agent_scan.remote_discovery.client import RemoteDiscoveryError, run_remote_discovery
 from agent_scan.remote_discovery.parity import LocalPhaseKeys, client_keys, compare, counts, home_counts
-from agent_scan.signed_binary import signature_verification_run
+from agent_scan.signed_binary import run_signature_checks, signature_verification_run
 from agent_scan.utils import get_readable_home_directories
 from agent_scan.verify_api import AgentScanConfig, RemoteDiscoveryMode, analyze_machine
 from agent_scan.well_known_clients import get_well_known_clients
@@ -151,7 +151,7 @@ async def discover_clients_to_inspect(
         for home_directory, username in home_dirs_with_users:
             for discoverer in find_discoverers(home_directory, target_folders=target_folders):
                 try:
-                    cti = discoverer.discover(inspect_args.discovery_scope)
+                    cti = await run_signature_checks(discoverer.discover, inspect_args.discovery_scope)
                 except Exception:
                     logger.exception("Discoverer %s.discover() raised; skipping", type(discoverer).__name__)
                     continue
@@ -263,7 +263,7 @@ async def discover_clients_remotely(
             machine_auth=machine_auth,
             home_dirs_with_users=home_dirs_with_users,
         )
-        clients_to_inspect = build_clients(remote.found)
+        clients_to_inspect = await run_signature_checks(build_clients, remote.found)
     except Exception as e:
         logger.warning("Remote discovery failed (%s: %s).", type(e).__name__, e)
         return RemoteOutcome(None, _fallback_reason(e))
