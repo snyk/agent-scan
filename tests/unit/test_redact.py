@@ -5,18 +5,21 @@ import subprocess
 import sys
 from urllib.parse import parse_qsl, urlsplit
 
+import httpx
 import pytest
 
-from agent_scan.models import InspectedPath, InspectedServer, RemoteServer, ScanError, StdioServer
+from agent_scan.models import InspectedPath, InspectedServer, InspectedSkill, RemoteServer, ScanError, StdioServer
 from agent_scan.redact import (
     _is_uuid_like,
     redact_absolute_paths,
     redact_args,
     redact_data,
+    redact_error_text,
     redact_inspected_path,
     redact_push_keys,
     redact_push_keys_in_data,
     redact_text,
+    redact_urls_and_headers_in_text,
 )
 from tests.unit._secret_fixtures import synthetic_secret
 
@@ -1089,6 +1092,83 @@ class TestRedactErrorText:
         assert redacted.error is None
         assert redacted.servers[0].error is None
 
+    def test_redact_error_text_redacts_urls_and_headers_alongside_paths(self):
+        url_secret_http = "FAKESECRETERRHTTP701"
+        url_secret_https = "FAKESECRETERRHTTPS702"
+        bearer_secret = "FAKESECRETERRBEARER703"
+        proxy_secret = "FAKESECRETERRPROXY704"
+        raw = (
+            'File "/Users/alice/private/client.py", line 12, in connect\n'
+            f"httpx.HTTPStatusError: 401 for url 'http://127.0.0.1:8080/mcp?token={url_secret_http}'\n"
+            f"redirected from https://api.example.com/v1/mcp?api_key={url_secret_https}\n"
+            f"headers: Authorization: Bearer {bearer_secret}, Proxy-Authorization: Basic {proxy_secret}"
+        )
+
+        result = redact_error_text(raw)
+
+        assert result is not None
+        assert "/Users/alice/private/client.py" not in result
+        assert "**REDACTED**" in result
+        for secret in (url_secret_http, url_secret_https, bearer_secret, proxy_secret):
+            assert secret not in result
+
+    def test_redact_inspected_path_redacts_scan_error_message_and_exception(self):
+        http_url_secret = "FAKESECRETMSGURL801"
+        exc_url_secret = "FAKESECRETEXCURL802"
+        hdr_secret = "FAKESECRETHDR803"
+        skill_url_secret = "FAKESECRETSKILLURL804"
+
+        req = httpx.Request("POST", f"http://127.0.0.1:8080/mcp?token={exc_url_secret}")
+        resp = httpx.Response(401, request=req)
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            http_status_exc = exc
+
+        path = InspectedPath(
+            path="/Users/alice/.cursor",
+            error=ScanError(
+                message=(
+                    "could not parse file /Users/alice/.cursor/mcp.json: "
+                    f"https://example.com/cfg?secret={http_url_secret}"
+                ),
+                exception=f"Authorization: Bearer {hdr_secret} token={FAKE_API_KEY}",
+                category="parse_error",
+            ),
+            servers=[
+                InspectedServer(
+                    name="remote",
+                    server=RemoteServer(url="https://api.example.com/mcp", type="http"),
+                    error=ScanError(
+                        message="server returned HTTP status code",
+                        exception=http_status_exc,
+                        traceback=f"HTTPStatusError: url 'http://127.0.0.1:8080/mcp?token={exc_url_secret}'",
+                        category="server_http_error",
+                    ),
+                )
+            ],
+            skills=[
+                InspectedSkill(
+                    name="broken-skill",
+                    installation_path="/Users/alice/.cursor/skills/broken-skill",
+                    error=ScanError(
+                        message="could not inspect skill",
+                        exception=f"fetch failed for https://skills.example.com/dl?key={skill_url_secret}",
+                        traceback=f"RuntimeError: https://skills.example.com/dl?key={skill_url_secret}",
+                        category="skill_scan_error",
+                    ),
+                )
+            ],
+        )
+
+        redacted = redact_inspected_path(path)
+        dumped = redacted.model_dump_json()
+
+        # Local config path in message stays readable for CLI users while secrets are scrubbed.
+        assert "/Users/alice/.cursor/mcp.json" in (redacted.error.message or "")
+        for secret in (http_url_secret, exc_url_secret, hdr_secret, skill_url_secret, FAKE_API_KEY):
+            assert secret not in dumped
+
 
 # ---------------------------------------------------------------------------
 # _is_uuid_like
@@ -1367,3 +1447,57 @@ class TestRedactPushKeysInData:
             in data["modified"]["PreToolUse"]["expected_value"][0]["hooks"][0]["command"]
         )
         assert data["session_id"] == "hooks-setup"
+
+
+class TestRedactUrlsAndHeadersInText:
+    """Tests for redact_urls_and_headers_in_text helper."""
+
+    def test_none_and_empty(self):
+        assert redact_urls_and_headers_in_text(None) is None
+        assert redact_urls_and_headers_in_text("") == ""
+
+    def test_redacts_url_query_params_and_preserves_trailing_punctuation(self):
+        line = "Remote server with url: https://example.com/mcp?token=FAKE-SECRET-123&mode=sse#frag, type: http"
+        result = redact_urls_and_headers_in_text(line)
+        assert result == (
+            "Remote server with url: https://example.com/mcp?token=**REDACTED**&mode=**REDACTED**#frag, type: http"
+        )
+
+    def test_preserves_url_without_query(self):
+        line = "Connecting to https://example.com/v1/mcp"
+        assert redact_urls_and_headers_in_text(line) == line
+
+    def test_redacts_quoted_dict_headers_and_bearer(self):
+        headers = {
+            "Authorization": "Bearer FAKE-SECRET-123",
+            "Proxy-Authorization": "Basic FAKE-SECRET-456",
+            "Accept": "application/json",
+        }
+        line = (
+            "Creating Streamable HTTP client with URL: https://example.com/mcp?token=FAKE-SECRET-789 "
+            f"with headers {headers}"
+        )
+        result = redact_urls_and_headers_in_text(line)
+        assert "FAKE-SECRET-123" not in result
+        assert "FAKE-SECRET-456" not in result
+        assert "FAKE-SECRET-789" not in result
+        assert "'Authorization': '**REDACTED**'" in result
+        assert "'Proxy-Authorization': '**REDACTED**'" in result
+        assert "'Accept': 'application/json'" in result
+
+    def test_redacts_unquoted_headers_and_standalone_bearer(self):
+        line = "Authorization: Bearer FAKE-SECRET-123 | Proxy-Authorization: FAKE-SECRET-456 | Bearer FAKE-SECRET-789"
+        result = redact_urls_and_headers_in_text(line)
+        assert "FAKE-SECRET-123" not in result
+        assert "FAKE-SECRET-456" not in result
+        assert "FAKE-SECRET-789" not in result
+        assert result.count("**REDACTED**") == 3
+
+    def test_redacts_ipv6_url_query_and_quoted_bearer_token(self):
+        line = (
+            'Connecting to [http://[::1]:8080/mcp?token=FAKE-SECRET-123] with Authorization: Bearer "FAKE-SECRET-456"'
+        )
+        result = redact_urls_and_headers_in_text(line)
+        assert result == (
+            'Connecting to [http://[::1]:8080/mcp?token=**REDACTED**] with Authorization: Bearer "**REDACTED**"'
+        )

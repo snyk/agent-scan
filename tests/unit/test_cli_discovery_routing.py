@@ -31,7 +31,10 @@ async def _run(args, config: AgentScanConfig, remote_result: RemoteOutcome | Non
     remote_result = remote_result or RemoteOutcome(_REMOTE, supported_agents=["remote", "local"])
     with (
         patch("agent_scan.cli.fetch_agent_scan_config", new=AsyncMock(return_value=config)) as fetch,
-        patch("agent_scan.pipelines.get_readable_home_directories", return_value=homes),
+        patch("agent_scan.cli.get_readable_home_directories", return_value=homes),
+        patch(
+            "agent_scan.pipelines.get_readable_home_directories", side_effect=AssertionError("homes looked up twice")
+        ),
         patch("agent_scan.pipelines.discover_clients_remotely", new=AsyncMock(return_value=remote_result)) as remote,
         patch("agent_scan.pipelines.discover_clients_to_inspect", new=AsyncMock(return_value=_LOCAL)) as local,
         patch("agent_scan.pipelines.inspect_pipeline", new=AsyncMock(return_value=([], []))) as inspect,
