@@ -23,6 +23,7 @@ from agent_scan.machine_auth import (
     refresh_after_401,
     resolve_machine_auth,
 )
+from agent_scan.models.api import v20261127
 from agent_scan.models.api.common import ScanUserInfo
 from agent_scan.models.api.v20260710 import (
     McpServerRequest,
@@ -36,6 +37,7 @@ from agent_scan.models.errors import ErrorCategory, ScanError
 from agent_scan.models.inspect import InspectedPath, InspectedServer, InspectedSkill
 from agent_scan.models.mcp import RemoteServer, ServerSignature, StdioServer
 from agent_scan.models.skill import SkillFile
+from agent_scan.skills_upload import SkillsUploadResult
 from agent_scan.verify_api import (
     AgentScanConfig,
     _firewall_block_error_id,
@@ -68,6 +70,12 @@ def _mock_session(response_json: dict) -> MagicMock:
 
 class TestProxySupport:
     """Test cases for HTTP proxy support in verify_api."""
+
+    @pytest.fixture(autouse=True)
+    def _old_cli_route(self):
+        # With SNYK_TOKEN set (as in CI), keep the tenant lookup's session out of these checks.
+        with patch("agent_scan.verify_api._cli_tenant_scan", new_callable=AsyncMock, return_value=None):
+            yield
 
     @pytest.mark.asyncio
     async def test_analyze_machine_honors_http_proxy_env(self):
@@ -1171,6 +1179,11 @@ class TestFetchAgentScanConfig:
         config = AgentScanConfig.model_validate({"async_analysis_enabled": True, "remote_discovery_mode": mode})
         assert config == AgentScanConfig(async_analysis_enabled=True, remote_discovery_mode="off")
 
+    def test_skills_upload_revision_is_read_and_defaults_off(self):
+        assert AgentScanConfig().skills_upload_revision_enabled is False
+        config = AgentScanConfig.model_validate({"skills_upload_revision_enabled": True})
+        assert config.skills_upload_revision_enabled is True
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("json_data", [[], {"async_analysis_enabled": "maybe"}], ids=["list", "bad_type"])
     async def test_invalid_payload_returns_defaults(self, json_data):
@@ -1917,6 +1930,7 @@ class TestAnalyzeMachineAsyncRouting:
                 return_value=AgentScanConfig(async_analysis_enabled=True),
             ) as mock_enabled,
             patch("agent_scan.verify_api._submit_async_analysis", new_callable=AsyncMock) as mock_submit,
+            patch("agent_scan.verify_api._cli_tenant_scan", new_callable=AsyncMock, return_value=None),
             patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_session_class,
             patch.dict(os.environ, {"SNYK_TOKEN": "snyk-tok-123"}, clear=False),
         ):
@@ -1950,13 +1964,18 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api.fetch_agent_scan_config",
                 new_callable=AsyncMock,
-                return_value=AgentScanConfig(async_analysis_enabled=True),
+                return_value=AgentScanConfig(async_analysis_enabled=True, skills_upload_revision_enabled=True),
             ) as mock_fetch,
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
                 return_value=(True, None, None),
             ) as mock_submit,
+            patch(
+                "agent_scan.verify_api.upload_skills",
+                new_callable=AsyncMock,
+                return_value=SkillsUploadResult(status="skipped"),
+            ) as mock_upload,
             patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_session_class,
         ):
             await analyze_machine(
@@ -1965,15 +1984,54 @@ class TestAnalyzeMachineAsyncRouting:
                 identifier="id-1",
                 push_key=push_key,
                 machine_auth=self._MACHINE_AUTH,
+                home_dirs=[Path("/home/u")],
             )
 
         assert mock_fetch.await_args.kwargs["machine_auth"] == self._MACHINE_AUTH
-        mock_session_class.assert_not_called()
-        url, _payload, headers = mock_submit.await_args.args[:3]
-        assert url == "https://api.example.io/hidden/tenants/tenant-1/agent-scan/async/analysis?version=2024-10-15"
+        assert mock_upload.await_args.args[3] == [Path("/home/u")]
+        # Only the upload session; no synchronous analysis call.
+        mock_session_class.return_value.post.assert_not_called()
+        url, body, headers = mock_submit.await_args.args[:3]
+        assert url == "https://api.example.io/hidden/tenants/tenant-1/agent-scan/async/analysis?version=2026-11-27"
+        assert isinstance(body, v20261127.ScanRequest)
+        assert body.skills_upload.status == "skipped"
         assert headers["Authorization"] == "Bearer machine-token"
         assert "X-Push-Key" not in headers
         assert "machine credential" in mock_submit.await_args.kwargs["unauthorized_text"]
+
+    @pytest.mark.asyncio
+    async def test_machine_auth_without_revision_flag_sends_skills_inline(self):
+        inspected_paths = [InspectedPath(client="cursor", path="/test/path")]
+
+        with (
+            patch(
+                "agent_scan.verify_api.fetch_agent_scan_config",
+                new_callable=AsyncMock,
+                return_value=AgentScanConfig(async_analysis_enabled=True),
+            ),
+            patch(
+                "agent_scan.verify_api._submit_async_analysis",
+                new_callable=AsyncMock,
+                return_value=(True, None, None),
+            ) as mock_submit,
+            patch("agent_scan.verify_api.upload_skills", new_callable=AsyncMock) as mock_upload,
+            patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_session_class,
+        ):
+            await analyze_machine(
+                inspected_paths=inspected_paths,
+                analysis_url=self._ANALYSIS_URL,
+                identifier="id-1",
+                push_key=None,
+                machine_auth=self._MACHINE_AUTH,
+                home_dirs=[Path("/home/u")],
+            )
+
+        mock_upload.assert_not_awaited()
+        mock_session_class.assert_not_called()
+        url, body, headers = mock_submit.await_args.args[:3]
+        assert url == "https://api.example.io/hidden/tenants/tenant-1/agent-scan/async/analysis?version=2024-10-15"
+        assert not isinstance(body, v20261127.ScanRequest)
+        assert headers["Authorization"] == "Bearer machine-token"
 
     @pytest.mark.asyncio
     async def test_machine_auth_refreshes_the_token_before_the_async_submit(self):

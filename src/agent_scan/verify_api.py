@@ -7,6 +7,7 @@ import os
 import ssl
 import sys
 import traceback
+from pathlib import Path
 from typing import Any, Literal, get_args
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -33,6 +34,8 @@ from agent_scan.models.api.v20260710 import (
 from agent_scan.models.errors import ScanError
 from agent_scan.models.inspect import InspectedPath
 from agent_scan.models.mcp import Entity
+from agent_scan.skills_upload import revision_scan_request, upload_skills
+from agent_scan.snyk_token_auth import SnykTokenCredential, resolve_cli_tenant
 from agent_scan.utils import get_environment, get_relative_path
 from agent_scan.well_known_clients import get_client_from_path
 
@@ -77,6 +80,35 @@ _ANALYSIS_API_VERSION = "2026-07-10"
 # The same routes under /hidden/tenants/{tenant_id}, for machine auth.
 _TENANT_ASYNC_ANALYSIS_PATH = "/agent-scan/async/analysis"
 _TENANT_AGENT_SCAN_CONFIG_PATH = "/agent-scan/config"
+# SNYK_TOKEN scans under the user's tenant; synchronous.
+_TENANT_CLI_ANALYSIS_PATH = "/agent-scan/cli/analysis-machine"
+_REVISION_ANALYSIS_API_VERSION = "2026-11-27"
+
+
+async def _cli_tenant_scan(
+    payload: ScanRequest,
+    analysis_url: str,
+    snyk_token: str,
+    trace_configs: list | None,
+    skip_ssl_verify: bool,
+    home_dirs: list[Path] | None,
+) -> tuple[str, BaseModel] | None:
+    """URL and v2026-11-27 body for a SNYK_TOKEN scan, or None to use the older CLI route.
+
+    Picks the tenant and uploads skills to a sealed revision in it. The route requires
+    the revision even with no skills.
+    """
+    base_url = discovery_base_url(analysis_url)
+    async with backend_client_session(trace_configs, skip_ssl_verify) as session:
+        tenant_id = await resolve_cli_tenant(session, base_url, snyk_token)
+        if tenant_id is None:
+            return None
+        credential = SnykTokenCredential(base_url=base_url, tenant_id=tenant_id, token=snyk_token)
+        upload = await upload_skills(payload, credential, session, home_dirs, always_create_revision=True)
+    if upload.revision_id is None:
+        return None
+    url = f"{credential.tenant_path(_TENANT_CLI_ANALYSIS_PATH)}?version={_REVISION_ANALYSIS_API_VERSION}"
+    return url, revision_scan_request(payload, upload)
 
 
 def _force_analysis_api_version(analysis_url: str) -> str:
@@ -141,6 +173,8 @@ class AgentScanConfig(BaseModel):
     async_analysis_enabled: bool = False
     # off: local discovery. shadow: local, plus remote for comparison. on: remote only.
     remote_discovery_mode: RemoteDiscoveryMode = "off"
+    # Machine-auth async scans upload skill files to a revision and send v2026-11-27.
+    skills_upload_revision_enabled: bool = False
 
     @field_validator("remote_discovery_mode", mode="before")
     @classmethod
@@ -279,7 +313,7 @@ async def _firewall_block_from_response(response: aiohttp.ClientResponse) -> str
 
 async def _submit_async_analysis(
     async_url: str,
-    payload: ScanRequest,
+    payload: BaseModel,
     base_headers: dict[str, str],
     identifier: str | None,
     trace_configs: list | None,
@@ -622,6 +656,7 @@ async def analyze_machine(
     show_analysis_results: bool = False,
     agent_scan_config: AgentScanConfig | None = None,
     machine_auth: MachineCredential | None = None,
+    home_dirs: list[Path] | None = None,
 ) -> ScanResponse:
     """
     Analyze the scan paths with the analysis server.
@@ -644,6 +679,9 @@ async def analyze_machine(
             A failed async submit raises MachineAuthError, so the scan exits 1.
             Synchronous analysis (the tenant config disables async, or results are shown) has
             no tenant route, so machine mode always fails it
+        home_dirs: Scanned homes. Skill files are uploaded relative to these (default: the
+            current user's home) for SNYK_TOKEN scans, and for machine-auth scans when the
+            config sets ``skills_upload_revision_enabled``
     """
     analysis_url = _force_analysis_api_version(analysis_url)
     logger.debug(f"Analyzing scan path with URL: {analysis_url}")
@@ -683,10 +721,20 @@ async def analyze_machine(
                 analysis_url, push_key, trace_configs, skip_ssl_verify, machine_auth=machine_auth
             )
         if agent_scan_config.async_analysis_enabled:
+            body: BaseModel = payload
             if machine_auth is not None:
                 # The token from the start of the scan may have expired by now.
                 await machine_auth.refresh()
-                async_url = machine_auth.tenant_url(_TENANT_ASYNC_ANALYSIS_PATH)
+                if agent_scan_config.skills_upload_revision_enabled:
+                    async with backend_client_session(trace_configs, skip_ssl_verify) as session:
+                        upload = await upload_skills(payload, machine_auth, session, home_dirs)
+                    body = revision_scan_request(payload, upload)
+                    async_url = (
+                        f"{machine_auth.tenant_path(_TENANT_ASYNC_ANALYSIS_PATH)}"
+                        f"?version={_REVISION_ANALYSIS_API_VERSION}"
+                    )
+                else:
+                    async_url = machine_auth.tenant_url(_TENANT_ASYNC_ANALYSIS_PATH)
                 async_headers = {**headers, **machine_auth.headers}
                 unauthorized_text = "Unauthorized. Please check the machine credential of this installation."
             else:
@@ -695,7 +743,7 @@ async def analyze_machine(
                 unauthorized_text = "Unauthorized. Please check your push key."
             success, error_text, exc = await _submit_async_analysis(
                 async_url,
-                payload,
+                body,
                 async_headers,
                 identifier,
                 trace_configs,
@@ -725,15 +773,22 @@ async def analyze_machine(
             raise RuntimeError(error_text)
         return _analysis_error_response(payload, error_text)
 
+    sync_body: BaseModel = payload
+    cli_tenant_route = False
     if push_key:
         # Enterprise MDM mode with push key
         # The analysis_url in this case has authentication through push_key (not on api-gateway)
         headers["X-Push-Key"] = push_key
     elif snyk_token:
         # CLI mode with SNYK_TOKEN environment variable for authentication
-        analysis_url = analysis_url.replace(
-            "/hidden/mcp-scan/analysis-machine", "/hidden/mcp-scan/cli/analysis-machine"
-        )
+        cli_scan = await _cli_tenant_scan(payload, analysis_url, snyk_token, trace_configs, skip_ssl_verify, home_dirs)
+        if cli_scan is not None:
+            analysis_url, sync_body = cli_scan
+            cli_tenant_route = True
+        else:
+            analysis_url = analysis_url.replace(
+                "/hidden/mcp-scan/analysis-machine", "/hidden/mcp-scan/cli/analysis-machine"
+            )
         headers["Authorization"] = f"token {snyk_token}"
     elif os.getenv("SNYK_CLI_USE", "false").lower() == "true":
         # Snyk CLI mode with authentication through the proxy
@@ -753,7 +808,7 @@ async def analyze_machine(
             async with backend_client_session(trace_configs, skip_ssl_verify) as session:
                 async with session.post(
                     analysis_url,
-                    data=payload.model_dump_json(),
+                    data=sync_body.model_dump_json(),
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=180),
                 ) as response:
@@ -772,6 +827,11 @@ async def analyze_machine(
         except aiohttp.ClientResponseError as e:
             if e.status == 401:
                 error_text = "Unauthorized. Please check your SNYK_TOKEN environment variable or your push key."
+            elif e.status == 403 and cli_tenant_route:
+                error_text = (
+                    "Forbidden. Your SNYK_TOKEN needs the data.upload permission on the tenant, "
+                    "and the upload revision must belong to you and that tenant."
+                )
             elif e.status == 413:
                 error_text = "Analysis scope too large (e.g. too many or very large MCP servers/skills). Please consider scanning individual MCP servers or skill directories."
             elif e.status == 429:

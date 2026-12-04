@@ -51,7 +51,14 @@ from agent_scan.pipelines import (
 )
 from agent_scan.printer import print_inspected_machine, print_scan_response
 from agent_scan.redact import redact_text, redact_urls_and_headers_in_text
-from agent_scan.utils import ensure_unicode_console, get_hostname, get_push_key, parse_headers, suppress_stdout
+from agent_scan.utils import (
+    ensure_unicode_console,
+    get_hostname,
+    get_push_key,
+    get_readable_home_directories,
+    parse_headers,
+    suppress_stdout,
+)
 from agent_scan.verify_api import AgentScanConfig, discovery_base_url, fetch_agent_scan_config
 from agent_scan.version import version_info
 
@@ -1380,6 +1387,10 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
         # so fail before discovering or inspecting anything.
         raise MachineAuthError(SYNC_ANALYSIS_ERROR)
 
+    # Looked up once: on Windows with all users the lookup can stall, and the skill upload
+    # must use the same homes discovery scanned.
+    homes = get_readable_home_directories(all_users=inspect_args.all_users)
+
     # Step 1: Discover everything we would inspect without starting any server.
     discovered, discovery_metadata = await discover_clients(
         inspect_args,
@@ -1390,6 +1401,7 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
         identifier=identifier,
         skip_ssl_verify=skip_ssl_verify,
         machine_auth=machine_auth,
+        home_dirs_with_users=homes,
     )
     clients_to_inspect, unresolved_paths, scanned_usernames = discovered
 
@@ -1434,6 +1446,7 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
             stream_stderr=stream_stderr,
             declined_servers=declined_servers,
             do_stdio_handshake=decision.do_stdio_handshake,
+            home_dirs=[home for home, _user in homes],
         )
     elif mode == "inspect":
         inspected_paths, _scanned_usernames = await inspect_pipeline(
