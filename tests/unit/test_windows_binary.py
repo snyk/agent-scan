@@ -109,7 +109,9 @@ def windows(tmp_path, monkeypatch):
     binary = tmp_path / "snyk-cli-windows-x86_64.exe"
     binary.write_bytes(b"MZtest placeholder")
     # Resolution is shared with all platforms and already tested separately.
-    monkeypatch.setattr(signed_binary, "resolve_windows_binary", lambda command: os.path.realpath(command))
+    monkeypatch.setattr(
+        signed_binary, "resolve_windows_binary", lambda command, *, runtime_cwd: os.path.realpath(command)
+    )
     monkeypatch.setattr(
         signed_binary,
         "is_windows_absolute",
@@ -381,7 +383,7 @@ def test_unambiguous_windows_commands_still_verify(windows, monkeypatch, kind):
         server = StdioServer(command="snyk", env={"PATHEXT": "override"})
         check_server_signature(server, signature_command=str(windows[0]))
     else:
-        monkeypatch.setattr(signed_binary, "resolve_windows_binary", lambda command: str(windows[0]))
+        monkeypatch.setattr(signed_binary, "resolve_windows_binary", lambda command, *, runtime_cwd: str(windows[0]))
         server = StdioServer(command="snyk", env={"SNYK_API": "https://example.test"})
         check_server_signature(server)
     assert server.binary_identifier is not None
@@ -390,7 +392,7 @@ def test_unambiguous_windows_commands_still_verify(windows, monkeypatch, kind):
 
 @pytest.mark.asyncio
 async def test_environment_exclusion_is_checked_before_cached_verdict(windows, tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(signed_binary, "resolve_windows_binary", lambda command: str(windows[0]))
+    monkeypatch.setattr(signed_binary, "resolve_windows_binary", lambda command, *, runtime_cwd: str(windows[0]))
     with caplog.at_level("DEBUG"):
         servers = await _discover_test_configs(
             tmp_path,
@@ -804,7 +806,9 @@ class FakeWindows:
 @pytest.fixture
 def fake_windows(tmp_path, monkeypatch):
     monkeypatch.setattr(signed_binary, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(signed_binary, "resolve_windows_binary", lambda command: os.path.realpath(command))
+    monkeypatch.setattr(
+        signed_binary, "resolve_windows_binary", lambda command, *, runtime_cwd: os.path.realpath(command)
+    )
     monkeypatch.setattr(
         signed_binary,
         "is_windows_absolute",
@@ -1252,6 +1256,35 @@ def test_cached_revocation_rejects_revoked_and_unexpected_errors(fake_windows, c
     assert fake.calls[-1] == ("CloseHandle", FakeWindows.HANDLE)
 
 
+@pytest.mark.parametrize("status", [0x800B010E, 0x80092013])
+@pytest.mark.parametrize("missing", ["state", "provider", "signer", "chain"])
+def test_offline_pass_requires_readable_signer_state(fake_windows, caplog, status, missing):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.revocation_status = status
+
+    def verify(hwnd, action, data):
+        result = fake.win_verify_trust(hwnd, action, data)
+        if data._obj.dwStateAction == 1 and data._obj.fdwRevocationChecks == 1:
+            if missing == "state":
+                data._obj.hWVTStateData = None
+                fake.namespace.WTHelperProvDataFromStateData = Mock(side_effect=AssertionError("null state"))
+            elif missing == "provider":
+                fake.namespace.WTHelperProvDataFromStateData = lambda state: None
+            elif missing == "signer":
+                fake.namespace.WTHelperGetProvSignerFromChain = lambda *args: None
+            else:
+                fake.signer.pChainContext = None
+        return result
+
+    fake.namespace.WinVerifyTrust = verify
+    assert _native_identity(binary, caplog) is None
+    assert "rejected: signer_unavailable" in caplog.text
+    assert [call["state_action"] for call in fake.verify_calls()] == [1, 2, 1, 2]
+    if missing == "state":
+        fake.namespace.WTHelperProvDataFromStateData.assert_not_called()
+
+
 @pytest.mark.parametrize("position", [0, 1], ids=["leaf", "intermediate"])
 def test_offline_leaf_cannot_hide_a_known_revoked_chain_element(fake_windows, caplog, position):
     binary, install, _ = fake_windows
@@ -1323,6 +1356,29 @@ def test_only_authenticated_public_root_provenance_is_accepted(fake_windows, mon
         assert ("free_ctl_signer",) in fake.calls
         assert ("free_ctl_chain",) in fake.calls
         assert ("close_ctl_store",) in fake.calls
+
+
+@pytest.mark.parametrize(
+    "errors,microsoft,reason",
+    [(1, True, "authroot_ctl_stale"), (0x21, True, "authroot_ctl_invalid"), (1, False, "authroot_ctl_invalid")],
+)
+def test_ctl_signer_time_error_is_distinguished(fake_windows, monkeypatch, caplog, errors, microsoft, reason):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.microsoft_root = False
+    fake.ctl_microsoft_root = microsoft
+    fake.ctl_chain.TrustStatus.dwErrorStatus = errors
+    monkeypatch.setattr(windows_trust, "_read_authroot_ctl", lambda: b"encoded CTL")
+    assert _native_identity(binary, caplog) is None
+    assert reason in caplog.text
+
+
+def test_missing_cached_ctl_is_unavailable(fake_windows, monkeypatch, caplog):
+    binary, install, _ = fake_windows
+    install().microsoft_root = False
+    monkeypatch.setattr(windows_trust, "_read_authroot_ctl", Mock(side_effect=FileNotFoundError))
+    assert _native_identity(binary, caplog) is None
+    assert "authroot_ctl_unavailable" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1401,6 +1457,28 @@ def test_truncated_native_structures_are_rejected(fake_windows, caplog, kind):
     assert fake.verify_calls()[-1]["state_action"] == 2
 
 
+@pytest.mark.parametrize("null_pointer", [False, True])
+@pytest.mark.parametrize("second_launcher", [False, True])
+def test_zero_length_original_filename_skips_only_that_translation(fake_windows, caplog, null_pointer, second_launcher):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.set_original_filenames(
+        ((0x409, 1200), (0x411, 1200)), {"041104b0": "cmd.exe" if second_launcher else "app.exe"}
+    )
+
+    def query(block, sub_block, pointer, length):
+        if sub_block == r"\StringFileInfo\040904b0\OriginalFilename":
+            pointer._obj.value = None if null_pointer else ctypes.addressof(block)
+            length._obj.value = 0
+            return 1
+        return fake.query_value(block, sub_block, pointer, length)
+
+    fake.namespace.VerQueryValueW = query
+    assert (_native_identity(binary, caplog) is None) == second_launcher
+    if second_launcher:
+        assert "launcher" in caplog.text
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -1408,6 +1486,7 @@ def test_truncated_native_structures_are_rejected(fake_windows, caplog, kind):
         "translation-before",
         "translation-past",
         "translation-misaligned",
+        "translation-empty",
         "string-null",
         "string-before",
         "string-past",
@@ -1426,6 +1505,8 @@ def test_version_pointers_are_bounded_by_the_owned_buffer(fake_windows, caplog, 
         length._obj.value = (
             3 if case.endswith("misaligned") else (fake.version_size + 4 if translation else fake.version_size // 2 + 1)
         )
+        if case == "translation-empty":
+            length._obj.value = 0
         return 1
 
     fake.namespace.VerQueryValueW = query
@@ -1456,35 +1537,140 @@ def test_windows_lookup_rejects_remote_commands_and_path_entries_before_probing(
     monkeypatch.setenv("PATH", f'"{ntpath.dirname(command)}"')
     monkeypatch.setattr(utils.os.path, "isfile", lambda path: pytest.fail(f"unexpected filesystem probe: {path}"))
     assert utils.resolve_windows_binary(command) is None
-    assert utils.resolve_windows_binary("x.exe") is None
 
 
-@pytest.mark.parametrize(
-    "path,expected",
-    [
-        (r';.\tools;"C:\Program Files\Snyk"', r"C:\Program Files\Snyk\snyk.EXE"),
-        (r'C:\repo;"C:\Program Files\Snyk"', r"C:\repo\snyk.EXE"),
-        (r'"C:\Program Files\Snyk";C:\repo', r"C:\Program Files\Snyk\snyk.EXE"),
-    ],
-)
-def test_windows_lookup_preserves_explicit_path_order(monkeypatch, path, expected):
+@pytest.fixture
+def windows_search(monkeypatch):
     from agent_scan import utils
 
-    monkeypatch.setenv("PATH", path)
+    files = set()
+    probes = []
+    monkeypatch.setenv("PATH", r"C:\installed")
     monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
-    monkeypatch.setattr(utils.os, "getcwd", lambda: r"C:\repo")
-    checked = []
-    monkeypatch.setattr(
-        utils.os.path,
-        "isfile",
-        lambda path: checked.append(path) or path in {r"C:\repo\snyk.EXE", r"C:\Program Files\Snyk\snyk.EXE"},
-    )
+    monkeypatch.setattr(utils.os, "getcwd", lambda: r"C:\project")
     monkeypatch.setattr(utils.os.path, "realpath", lambda path: path)
-    monkeypatch.setattr(
-        utils.shutil, "which", lambda *args, **kwargs: pytest.fail("which reintroduces CWD on Python 3.10-3.12")
-    )
-    assert utils.resolve_windows_binary("snyk") == expected
-    assert checked == [expected]
+
+    def isfile(path):
+        probes.append(path)
+        return ntpath.normcase(path) in files
+
+    monkeypatch.setattr(utils.os.path, "isfile", isfile)
+    files.add(ntpath.normcase(r"C:\installed\snyk.exe"))
+    return files, probes
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+@pytest.mark.parametrize("suffix", [".exe", ".bat", ".ps1"])
+def test_working_directory_shadow_prevents_identity(windows_search, monkeypatch, runtime, suffix):
+    files, _ = windows_search
+    server = StdioServer(command="snyk", binary_identifier="forged")
+    if runtime:
+        server.set_runtime_context("snyk", r"D:\client")
+    files.add(ntpath.normcase(ntpath.join(server.runtime_cwd or os.getcwd(), "snyk" + suffix)))
+    monkeypatch.setattr(signed_binary, "sys", SimpleNamespace(platform="win32"))
+    verify = Mock(return_value="unexpected")
+    monkeypatch.setattr(signed_binary, "identify_windows_binary", verify)
+    assert check_server_signature(server).binary_identifier is None
+    verify.assert_not_called()
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+def test_unc_working_directory_prevents_any_probe(windows_search, monkeypatch, runtime):
+    from agent_scan import utils
+
+    remote = r"\\server\share"
+    if not runtime:
+        monkeypatch.setattr(utils.os, "getcwd", lambda: remote)
+    assert utils.resolve_windows_binary("snyk", runtime_cwd=remote if runtime else None) is None
+    assert not windows_search[1]
+
+
+@pytest.mark.parametrize("entry", [r".\tools", r"\\server\share", r'C:\bad"path', '""', r'"C:\quoted"'])
+@pytest.mark.parametrize("first", [True, False])
+def test_first_matching_or_ambiguous_path_entry_decides(windows_search, monkeypatch, entry, first):
+    from agent_scan import utils
+
+    installed = r"C:\installed"
+    order = [entry, installed] if first else [installed, entry]
+    monkeypatch.setenv("PATH", ";" + ";;".join(order) + ";")
+    assert utils.resolve_windows_binary("snyk") == (None if first else r"C:\installed\snyk.EXE")
+    dirs = {ntpath.dirname(path) for path in windows_search[1]}
+    assert dirs == ({r"C:\project"} if first else {r"C:\project", r"C:\installed"})
+
+
+@pytest.mark.parametrize("relative", [False, True], ids=["cwd-shadow", "relative-path-shadow"])
+def test_bare_command_with_ambiguous_sdk_launch_stays_unidentified(windows_search, monkeypatch, relative):
+    from mcp.client.stdio import get_windows_executable_command
+
+    from agent_scan import utils
+
+    files, _ = windows_search
+    cwd = os.getcwd()
+    search_path = [r".\tools", r"C:\installed"] if relative else [r"C:\installed"]
+    monkeypatch.setenv("PATH", ";".join(search_path))
+    shadow = ntpath.normpath(ntpath.join(cwd, r"tools\snyk.exe" if relative else "snyk.exe"))
+    files.add(ntpath.normcase(shadow))
+
+    def which(name):
+        # Model the SDK's Windows search, with implicit CWD disabled in the relative case.
+        for directory in search_path if relative else [cwd, *search_path]:
+            path = ntpath.normpath(ntpath.join(cwd, directory, name))
+            if ntpath.normcase(path) in files:
+                return path
+        return None
+
+    monkeypatch.setattr(utils.shutil, "which", which)
+    assert get_windows_executable_command("snyk.exe") == shadow
+    assert utils.resolve_windows_binary("snyk.exe") is None
+
+
+def _which_keeping_quotes(cwd, search_path, files):
+    """Model shutil.which on Windows: PATH entries are joined verbatim, quotes included."""
+
+    def which(name):
+        for directory in [cwd, *search_path]:
+            path = ntpath.normpath(ntpath.join(cwd, directory, name))
+            if ntpath.normcase(path) in files:
+                return path
+        return None
+
+    return which
+
+
+def test_quoted_path_entry_before_match_stays_unidentified(windows_search, monkeypatch):
+    from mcp.client.stdio import get_windows_executable_command
+
+    from agent_scan import utils
+
+    files, _ = windows_search
+    search_path = [r'"C:\trusted"', r"C:\other"]
+    monkeypatch.setenv("PATH", ";".join(search_path))
+    files.update(ntpath.normcase(path) for path in (r"C:\trusted\snyk.EXE", r"C:\other\snyk.EXE"))
+    monkeypatch.setattr(utils.shutil, "which", _which_keeping_quotes(os.getcwd(), search_path, files))
+    # The SDK skips the quoted entry and launches C:\other, so identifying C:\trusted would be wrong.
+    assert get_windows_executable_command("snyk.exe") == r"C:\other\snyk.exe"
+    assert utils.resolve_windows_binary("snyk.exe") is None
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_unexpanded_variable_path_entry_decides_by_order(windows_search, monkeypatch, first):
+    from agent_scan import utils
+
+    files, probes = windows_search
+    order = [r"C:\%TOOLS%\bin", r"C:\trusted"] if first else [r"C:\trusted", r"C:\%TOOLS%\bin"]
+    monkeypatch.setenv("PATH", ";".join(order))
+    files.add(ntpath.normcase(r"C:\trusted\snyk.EXE"))
+    assert utils.resolve_windows_binary("snyk.exe") == (None if first else r"C:\trusted\snyk.exe")
+    assert not any("%TOOLS%" in path for path in probes)
+
+
+def test_absolute_match_before_quoted_path_entry_is_identified(windows_search, monkeypatch):
+    from agent_scan import utils
+
+    files, _ = windows_search
+    monkeypatch.setenv("PATH", r'C:\trusted;"C:\later"')
+    files.update(ntpath.normcase(path) for path in (r"C:\trusted\snyk.EXE", r"C:\later\snyk.EXE"))
+    assert utils.resolve_windows_binary("snyk.exe") == r"C:\trusted\snyk.exe"
 
 
 @pytest.mark.parametrize("name,expected", [("my.tool", "my.tool.ExE"), ("my.tool.eXe", "my.tool.eXe")])

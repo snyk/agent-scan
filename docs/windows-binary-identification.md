@@ -18,6 +18,10 @@ The format is `windows:<publisher hash>:<signed program name>`:
   case-fold and URL-encode it. Reject unsafe Unicode, empty names and names over
   256 characters. Product names are not Unicode-normalized.
 
+Distinct publicly trusted signers with the same normalized organization, country,
+and signed program name produce the same identity. The `v1` prefix separates
+this publisher hash input from future formats.
+
 For Snyk CLI 1.1309.0 (`O=Snyk Limited`, `C=GB`, `program_name=Snyk CLI`):
 
 ```text
@@ -57,6 +61,11 @@ AuthRoot or intermediates on a clean runner, record that evidence before
 changing Pass 1. Pass 2 remains cache-only; any fallback to no revocation check
 requires a separate decision.
 
+On disconnected machines or fleets where Group Policy disables AuthRoot updates,
+identification that needs the CTL fails if the cached list is missing
+(`authroot_ctl_unavailable`) or its Microsoft signer chain has expired
+(`authroot_ctl_stale`). Windows evaluates that chain at the current time.
+
 Windows handles certificate expiry and verified timestamps. AuthRoot's
 Disallowed restriction uses the verification time; NotBefore restrictions use
 leaf issuance time. Unsupported CA-issuance restrictions fail closed.
@@ -69,7 +78,12 @@ Version-resource pointers are bounded by their owned buffer before reading.
 - Config-supplied identities are cleared on every platform.
 - Windows identification skips WSL configs, UNC and device paths, and
   drive-relative paths. Lookup uses only explicit drive-qualified PATH entries
-  in order. A PATHEXT override prevents identification when suffix expansion
+  in order. A bare command stays unidentified if a matching executable exists
+  in the scanner or runtime working directory, either working directory is
+  ambiguous, or a quoted, relative, UNC, or malformed PATH entry precedes the
+  match. Python's `shutil.which`, which the MCP SDK uses, keeps quotes in PATH
+  entries while `cmd.exe` strips them, so a quoted entry is ambiguous.
+  A PATHEXT override prevents identification when suffix expansion
   is needed, including for dotted names such as `my.tool`.
 - Configured runtime-injection variables disable identification, including
   `NODE_OPTIONS`, `ELECTRON_RUN_AS_NODE`, Python/Ruby/Perl/Java startup options,
@@ -94,5 +108,8 @@ Unit tests cover publisher normalization, CTL provenance/restrictions, both
 trust passes, native buffer bounds, path/environment exclusions, and discovery
 concurrency through a FakeWindows API boundary. Native Windows CI checks the
 pinned Snyk identity, rename/tamper rejection, renamed Node, DLL search safety,
-local HKCU-root rejection and cache-only behavior. The pinned release is
-hash-checked and never executed by these tests.
+LocalMachine-root rejection and cache-only behavior. The pinned release is
+hash-checked and never executed by these tests. The root test uses
+`LocalMachine\Root` because adding to `CurrentUser\Root` opens a modal
+confirmation dialog that blocks unattended CI; the provenance gate treats both
+stores the same.

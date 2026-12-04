@@ -142,7 +142,7 @@ def check_server_signature(
             ):
                 logger.debug("Binary identification rejected: env_overrides_search_path")
                 return server
-            binary_path = resolve_windows_binary(command)
+            binary_path = resolve_windows_binary(command, runtime_cwd=server.runtime_cwd)
             if binary_path is None:
                 return server
         else:

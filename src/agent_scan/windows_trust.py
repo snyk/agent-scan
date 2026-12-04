@@ -20,6 +20,7 @@ _ANY_USAGE = "2.5.29.37.0"
 _PROPERTY_PREFIX = "1.3.6.1.4.1.311.10.11."
 _MAX_CTL_BYTES = 4 * 1024 * 1024
 _MAX_CHAIN_ELEMENTS = 64
+_CERT_TRUST_IS_NOT_TIME_VALID = 0x1
 
 
 class TrustRejected(Exception):
@@ -328,8 +329,11 @@ def _authenticate_ctl(native, ctl) -> None:
         ):
             raise TrustRejected("authroot_ctl_invalid")
         chain_elements(chain)
-        if chain.contents.TrustStatus.dwErrorStatus or not _microsoft_root(native, chain):
+        errors = chain.contents.TrustStatus.dwErrorStatus
+        if errors & ~_CERT_TRUST_IS_NOT_TIME_VALID or not _microsoft_root(native, chain):
             raise TrustRejected("authroot_ctl_invalid")
+        if errors & _CERT_TRUST_IS_NOT_TIME_VALID:
+            raise TrustRejected("authroot_ctl_stale")
     finally:
         if chain:
             native.CertFreeCertificateChain(chain)
@@ -415,6 +419,8 @@ def require_public_root(native, pointer, verified_time: wintypes.FILETIME) -> No
         return
     try:
         encoded = _read_authroot_ctl()
+    except FileNotFoundError:
+        raise TrustRejected("authroot_ctl_unavailable") from None
     except OSError:
         raise TrustRejected("untrusted_root_provenance") from None
     ctl = native.CertCreateCTLContext(_ENCODING, encoded, len(encoded))
