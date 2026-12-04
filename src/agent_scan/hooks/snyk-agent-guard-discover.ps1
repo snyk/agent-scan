@@ -45,9 +45,12 @@ $env:MACHINE_SERIAL = $MachineSerial
 # Machine identity for `guard discover` (see snyk-agent-guard.ps1).
 if ($TenantId)     { $env:TENANT_ID = $TenantId }
 if ($TokenCommand) { $env:ADS_TOKEN_COMMAND = $TokenCommand }
-# `guard discover` lets a push key win over machine identity, so a PUSH_KEY in the agent's
-# environment must not reach it from a machine identity hook.
-if ($TokenCommand -and -not $PushKey) {
+# `guard discover` lets machine identity win over a push key, so an ADS_TOKEN_COMMAND in the
+# agent's environment must not reach it from a hook installed with -PushKey. Parameters win
+# here, as in snyk-agent-guard.ps1.
+if ($PushKey) {
+    Remove-Item Env:ADS_TOKEN_COMMAND -ErrorAction SilentlyContinue
+} elseif ($TokenCommand) {
     Remove-Item Env:PUSH_KEY -ErrorAction SilentlyContinue
     Remove-Item Env:PUSHKEY -ErrorAction SilentlyContinue
 }
