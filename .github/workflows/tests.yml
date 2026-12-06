@@ -61,7 +61,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/signed-pe-fixtures
-          key: windows-snyk-cli-1.1309.0-659f2bb5e86a2f72e0ec880eab57b841b251fe58ef18a50733ed86c705f14cf1
+          key: windows-signed-pe-fixtures-snyk-1.1309.0-azmcp-3.0.1-fabmcp-1.9.0-v1
       - name: Check cache-only Windows trust before other native tests
         if: runner.os == 'Windows'
         env:

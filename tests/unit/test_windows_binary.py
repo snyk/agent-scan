@@ -22,9 +22,9 @@ from agent_scan.models import StdioServer
 from agent_scan.signed_binary import check_server_signature
 
 
-def certificate(*, publisher="Example Publisher", serial=1):
+def certificate(*, publisher="Example Publisher", country="GB", serial=1):
     """Synthetic ASN.1 fixture: trust is supplied only by the mocked Windows call."""
-    subject = x509.Name.build({"country_name": "GB", "organization_name": publisher, "common_name": publisher})
+    subject = x509.Name.build({"country_name": country, "organization_name": publisher, "common_name": publisher})
     return x509.Certificate(
         {
             "tbs_certificate": {
@@ -1074,7 +1074,8 @@ def test_version_resource_without_launcher_names_is_identified(fake_windows):
     binary, install, _ = fake_windows
     fake = install()
     fake.set_original_filenames([(0x0409, 0x04B0)], {"040904b0": "snyk-win.exe"})
-    assert _native_identity(binary) is not None
+    expected_publisher = hashlib.sha256(b"v1\x00example publisher\x00gb").hexdigest()
+    assert _native_identity(binary) == f"windows:{expected_publisher}:example%20mcp:snyk-win.exe"
 
 
 @pytest.mark.parametrize("error,identified", [(1813, True), (1812, True), (5, False), (32, False)])
@@ -1898,3 +1899,103 @@ async def test_merge_local_only_runs_signature_checks_off_event_loop(windows, tm
     finally:
         release.set()
         await task
+
+
+def test_shared_program_name_is_disambiguated_by_original_filename(windows):
+    ms_cert = certificate(publisher="Microsoft Corporation", country="US")
+    ms_data = signed_data(ms_cert, "Microsoft")
+    ms_publisher = hashlib.sha256(b"v1\x00microsoft corporation\x00us").hexdigest()
+
+    identities = {}
+    for ofn in ("azmcp.dll", "fabmcp.dll", "powerbi-modeling-mcp.dll"):
+        windows[1].return_value = verified(ms_cert, ms_data, original_filenames=(ofn,))
+        identities[ofn] = identify(windows).binary_identifier
+
+    assert identities == {
+        "azmcp.dll": f"windows:{ms_publisher}:microsoft:azmcp.dll",
+        "fabmcp.dll": f"windows:{ms_publisher}:microsoft:fabmcp.dll",
+        "powerbi-modeling-mcp.dll": f"windows:{ms_publisher}:microsoft:powerbi-modeling-mcp.dll",
+    }
+    assert len(set(identities.values())) == 3
+
+
+def test_missing_original_filename_preserves_three_segment_snyk_identity(windows):
+    snyk_cert = certificate(publisher="Snyk Limited", country="GB")
+    snyk_data = signed_data(snyk_cert, "Snyk CLI")
+    windows[1].return_value = verified(snyk_cert, snyk_data, original_filenames=())
+    assert (
+        identify(windows).binary_identifier
+        == "windows:5c80d53b7da13229b0271eeb67eddd4a1f9c893ebc987228a1096c098b9432f6:snyk%20cli"
+    )
+
+
+def test_original_filename_normalization_encoding_and_whitespace_translations(windows):
+    publisher = hashlib.sha256(b"v1\x00example publisher\x00gb").hexdigest()
+
+    windows[1].return_value = verified(original_filenames=("AzMCP.dll", "  azmcp.dll  ", "   "))
+    assert identify(windows).binary_identifier == f"windows:{publisher}:example%20mcp:azmcp.dll"
+
+    windows[1].return_value = verified(original_filenames=("   ", ""))
+    assert identify(windows).binary_identifier == f"windows:{publisher}:example%20mcp"
+
+    windows[1].return_value = verified(original_filenames=("My:Tool%20 1.exe",))
+    assert identify(windows).binary_identifier == f"windows:{publisher}:example%20mcp:my%3Atool%2520%201.exe"
+
+
+def test_disagreeing_original_filenames_fail_closed(windows, caplog):
+    windows[1].return_value = verified(original_filenames=("azmcp.dll", "fabmcp.dll"))
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert "ambiguous_original_filename" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "filenames,reason",
+    [
+        (("azmcp.dll\x00evil",), "unsafe_original_filename"),
+        (("azmcp\u202e.dll",), "unsafe_original_filename"),
+        (("azmcp\t.dll",), "unsafe_original_filename"),
+        (("azmcp.dll", "bad\u202e.dll"), "unsafe_original_filename"),
+        ((" " * 250 + "azmcp.dll",), "invalid_original_filename"),
+        (("a" * 257,), "invalid_original_filename"),
+        (("azmcp.dll", "a" * 257), "invalid_original_filename"),
+    ],
+)
+def test_unsafe_or_overlong_original_filename_fails_closed(windows, caplog, filenames, reason):
+    windows[1].return_value = verified(original_filenames=filenames)
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert reason in caplog.text
+
+
+@pytest.mark.parametrize("filenames", [("  node.exe  ",), ("a" * 257, "  node.exe  ")])
+def test_whitespace_padded_launcher_original_filename_is_rejected_before_identity_checks(windows, caplog, filenames):
+    windows[1].return_value = verified(original_filenames=filenames)
+    with caplog.at_level("DEBUG"):
+        assert identify(windows).binary_identifier is None
+    assert "rejected: code_launcher" in caplog.text
+
+
+def test_version_resource_nul_padding_and_embedded_nul_handling(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    publisher = hashlib.sha256(b"v1\x00example publisher\x00gb").hexdigest()
+
+    fake = install()
+    fake.set_original_filenames([(0x0409, 0x04B0)], {"040904b0": "azmcp.dll\x00"})
+    assert _native_identity(binary, caplog) == f"windows:{publisher}:example%20mcp:azmcp.dll"
+
+    caplog.clear()
+    fake = install()
+    fake.set_original_filenames([(0x0409, 0x04B0)], {"040904b0": "azmcp.dll\x00evil"})
+    assert _native_identity(binary, caplog) is None
+    assert "unsafe_original_filename" in caplog.text
+
+
+def test_invalid_utf16_original_filename_fails_closed(fake_windows, caplog):
+    binary, install, _ = fake_windows
+    fake = install()
+    fake.set_original_filenames([(0x0409, 0x04B0)], {})
+    bad_utf16 = b"\x00\xd8\x00\x00"  # Unpaired UTF-16 surrogate + NUL
+    fake.version_raw[r"\StringFileInfo\040904b0\OriginalFilename"] = (bad_utf16, len(bad_utf16) // 2)
+    assert _native_identity(binary, caplog) is None
+    assert "version_info_unreadable" in caplog.text

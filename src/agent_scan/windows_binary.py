@@ -572,7 +572,11 @@ def _original_filenames(native: SimpleNamespace, path: str) -> tuple[str, ...]:
         pointer, length = value
         if not block_addr <= pointer <= pointer + length * 2 <= block_end:
             raise _Rejected("version_info_unreadable")
-        if name := ctypes.string_at(pointer, length * 2).decode("utf-16-le").split("\0", 1)[0]:
+        try:
+            name = ctypes.string_at(pointer, length * 2).decode("utf-16-le").rstrip("\0")
+        except UnicodeDecodeError:
+            raise _Rejected("version_info_unreadable") from None
+        if name:
             names.append(name)
     return tuple(dict.fromkeys(names))
 
@@ -679,6 +683,13 @@ def _run_bounded(function: Callable[[str], _VerifiedSigner], binary_path: str) -
     return outcome["signer"]  # type: ignore[return-value]
 
 
+_UNSAFE_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"})
+
+
+def _has_unsafe_unicode(value: str) -> bool:
+    return any(unicodedata.category(char) in _UNSAFE_UNICODE_CATEGORIES for char in value)
+
+
 def _identifier_from_verified_signer(signer: _VerifiedSigner) -> str | None:
     """Build the identity from the signer Windows verified; this function does not establish trust."""
     certificate = x509.Certificate.load(signer.certificate, strict=True)
@@ -693,7 +704,7 @@ def _identifier_from_verified_signer(signer: _VerifiedSigner) -> str | None:
     if not isinstance(name, str) or len(name) > _MAX_PROGRAM_NAME_LENGTH:
         return None
     name = name.strip()
-    if not name or any(unicodedata.category(char) in {"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"} for char in name):
+    if not name or _has_unsafe_unicode(name):
         _reject("unsafe_program_name")
         return None
     # A certificate thumbprint changes on renewal. The publisher's subject and
@@ -714,9 +725,7 @@ def _identifier_from_verified_signer(signer: _VerifiedSigner) -> str | None:
     if any(len(items) != 1 for items in values.values()):
         return None
     organization, country = (values[oid][0].strip() for oid in ("2.5.4.10", "2.5.4.6"))
-    if not organization or any(
-        unicodedata.category(c) in {"Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp"} for c in organization
-    ):
+    if not organization or _has_unsafe_unicode(organization):
         return None
     if re.fullmatch(r"[A-Za-z]{2}", country) is None:
         return None
@@ -724,8 +733,25 @@ def _identifier_from_verified_signer(signer: _VerifiedSigner) -> str | None:
         unicodedata.normalize("NFC", unicodedata.normalize("NFC", value).casefold())
         for value in (organization, country)
     )
+    normalized_filenames: set[str] = set()
+    for raw_filename in signer.original_filenames:
+        if not isinstance(raw_filename, str) or len(raw_filename) > _MAX_PROGRAM_NAME_LENGTH:
+            _reject("invalid_original_filename")
+            return None
+        if _has_unsafe_unicode(raw_filename):
+            _reject("unsafe_original_filename")
+            return None
+        stripped = raw_filename.strip()
+        if stripped:
+            normalized_filenames.add(stripped.casefold())
+    if len(normalized_filenames) > 1:
+        _reject("ambiguous_original_filename")
+        return None
     publisher = hashlib.sha256(f"v1\0{organization}\0{country}".encode()).hexdigest()
-    return f"windows:{publisher}:{quote(name.casefold(), safe='')}"
+    base = f"windows:{publisher}:{quote(name.casefold(), safe='')}"
+    if not normalized_filenames:
+        return base
+    return f"{base}:{quote(next(iter(normalized_filenames)), safe='')}"
 
 
 def _reject(reason: str) -> None:
@@ -755,7 +781,7 @@ def identify_windows_binary(binary_path: str, *, is_code_launcher: Callable[[str
         if rejection.reason in {"verifier_busy", "verifier_timeout"}:
             raise TransientVerificationError(rejection.reason) from None
         return None
-    if any(is_code_launcher(name) for name in signer.original_filenames):
+    if any(is_code_launcher(name.strip()) for name in signer.original_filenames):
         _reject("code_launcher")
         return None
     identifier = _identifier_from_verified_signer(signer)

@@ -7,7 +7,9 @@ about the code their arguments ask them to run.
 
 ## Identity contract
 
-The format is `windows:<publisher hash>:<signed program name>`:
+The format is `windows:<publisher hash>:<signed program name>` when no PE
+`OriginalFilename` is present, and
+`windows:<publisher hash>:<signed program name>:<original filename>` when it is:
 
 - Read exactly one Organization (`O`) and Country (`C`) from the verified leaf
   certificate, walking every attribute in every RDN. Reject missing, duplicate,
@@ -17,12 +19,19 @@ The format is `windows:<publisher hash>:<signed program name>`:
 - Read the single signed `SpcSpOpusInfo.program_name`, strip whitespace,
   case-fold and URL-encode it. Reject unsafe Unicode, empty names and names over
   256 characters. Product names are not Unicode-normalized.
+- Read every `OriginalFilename` translation from the signed PE version resource
+  (stripping trailing NULs, rejecting embedded NULs, unsafe Unicode, or values
+  over 256 characters before stripping in any translation). Ignore empty or
+  space-only translations, strip and case-fold the rest, and URL-encode with
+  `safe=""`. More than one distinct value fails closed; one value is appended as
+  the fourth segment; none omits the fourth segment.
 
 Distinct publicly trusted signers with the same normalized organization, country,
-and signed program name produce the same identity. The `v1` prefix separates
-this publisher hash input from future formats.
+signed program name, and (when present) `OriginalFilename` produce the same
+identity. The `v1` prefix separates this publisher hash input from future formats.
 
-For Snyk CLI 1.1309.0 (`O=Snyk Limited`, `C=GB`, `program_name=Snyk CLI`):
+For Snyk CLI 1.1309.0 (`O=Snyk Limited`, `C=GB`, `program_name=Snyk CLI`, no
+`OriginalFilename`):
 
 ```text
 binary_identifier: windows:5c80d53b7da13229b0271eeb67eddd4a1f9c893ebc987228a1096c098b9432f6:snyk%20cli
@@ -32,9 +41,13 @@ object_id: 5bcbe59a-cb0b-5c40-99e9-a8c2963276c3
 
 That release has no top-level PE `OriginalFilename`, which is why the signed
 program description supplies the product name. Where present, every
-`OriginalFilename` translation is checked to reject renamed launchers.
+`OriginalFilename` translation is checked (after trimming) to reject renamed
+launchers, and the single verified `OriginalFilename` disambiguates products
+that share a generic signing description (for example Microsoft-signed MCP
+binaries that all set `program_name=Microsoft`).
 `windows:` is intentionally architecture-neutral: x64 and ARM64 share product
-identity.
+identity when their normalized signed metadata matches (an architecture-specific
+`OriginalFilename` produces a distinct identity).
 
 ## Trust boundary
 
@@ -96,10 +109,16 @@ Version-resource pointers are bounded by their owned buffer before reading.
   where Group Policy disables AuthRoot updates, non-Microsoft-root binaries fail
   closed if the cached CTL is missing (`authroot_ctl_unavailable`) or its
   Microsoft signer chain has expired at current time (`authroot_ctl_stale`).
-- **Windows ARM64 not CI-verified:** `sys.platform` is `"win32"` on ARM64 and
-  `windows:` is architecture-neutral, but current Windows CI runs on x64 only.
-  Native ARM64 ABI and runner verification is required before claiming ARM64
-  support.
+- **Windows ARM64 runs natively in CI, not the release binary:** `sys.platform`
+  is `"win32"` on ARM64 and `windows:` is architecture-neutral. The
+  `test (windows-11-arm)` job runs the identification tests on native ARM64
+  Python. The released binary in `mcp-scan-release` is built for `windows-amd64`
+  only, so on ARM64 it runs under x64 emulation, which CI does not test.
+- **OriginalFilename stability and generic names:** Adding, removing, or
+  changing a binary's embedded `OriginalFilename` across releases changes its
+  identity (requiring a matching catalog entry). Conversely, distinct binaries
+  that share a generic signing `program_name` and have no `OriginalFilename`
+  still share an identity.
 - **Unsupported binary shapes:** Nested or dual Authenticode signatures and MUI
   version resources are not identified.
 - **Fail-closed lookup cases:** SYSTEM PATH under `--scan-all-users`, executable

@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -29,29 +30,46 @@ _DOWNLOAD_ATTEMPTS = 3
 _DOWNLOAD_TIMEOUT_SECONDS = 60
 _IDENTITY = "windows:5c80d53b7da13229b0271eeb67eddd4a1f9c893ebc987228a1096c098b9432f6:snyk%20cli"
 
+_MICROSOFT_PUBLISHER = "219855b35dddeff05012fc692d2f6f4401f04620d0fbce27af72fed415d321bc"
+_AZURE_MCP_RELEASE = {
+    "filename": "azmcp-3.0.1.exe",
+    "url": "https://github.com/microsoft/mcp/releases/download/Azure.Mcp.Server-3.0.1/Azure.Mcp.Server-win-x64.zip",
+    "archive_sha256": "96ed3cc144b3d895e7d07a759e408c75650dcf25514bc915a0b62d23b823120e",
+    "member": "azmcp.exe",
+    "binary_sha256": "f0e06575d530ff0b65612abffe6ad45e9cea5af0c58462b9dd0786b0b05868f7",
+    "identity": f"windows:{_MICROSOFT_PUBLISHER}:microsoft:azmcp.dll",
+}
+_FABRIC_MCP_RELEASE = {
+    "filename": "fabmcp-1.9.0.exe",
+    "url": "https://github.com/microsoft/mcp/releases/download/Fabric.Mcp.Server-1.9.0/Fabric.Mcp.Server-win-x64.zip",
+    "archive_sha256": "8cbdfb9b346a39c4b5885a0bef485724489402d29ed796abdc7a85d9d5081565",
+    "member": "fabmcp.exe",
+    "binary_sha256": "52f90c40e557557a5825eef78defeb8f72b83fa91916bda65429f0528be854cd",
+    "identity": f"windows:{_MICROSOFT_PUBLISHER}:microsoft:fabmcp.dll",
+}
 
-def _verify_release(binary):
+
+def _verify_file(binary: Path, expected_sha256: str) -> None:
     assert binary.stat().st_size <= _MAX_RELEASE_BYTES
     digest = hashlib.sha256()
     with binary.open("rb") as source:
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
-    assert digest.hexdigest() == _SHA256, "downloaded or cached fixture does not match the pinned release"
+    assert digest.hexdigest() == expected_sha256, "downloaded or cached fixture does not match the pinned release"
 
 
-def _cached_signed_release(directory):
-    directory.mkdir(parents=True, exist_ok=True)
-    binary = directory / "snyk-win-1.1309.0.exe"
-    if binary.exists():
-        _verify_release(binary)
-        return binary
-    download = binary.with_suffix(".download")
+def _download_verified_file(url: str, destination: Path, expected_sha256: str) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        _verify_file(destination, expected_sha256)
+        return destination
+    download = destination.with_suffix(".download")
     try:
         for attempt in range(_DOWNLOAD_ATTEMPTS):
             try:
                 size = 0
                 with (
-                    urllib.request.urlopen(_URL, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response,
+                    urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response,
                     download.open("wb") as target,
                 ):
                     while chunk := response.read(1024 * 1024):
@@ -64,18 +82,62 @@ def _cached_signed_release(directory):
                     raise
                 time.sleep(attempt + 1)
         # An integrity failure is not retried or published to the cache.
-        _verify_release(download)
-        download.replace(binary)
+        _verify_file(download, expected_sha256)
+        download.replace(destination)
     finally:
         download.unlink(missing_ok=True)
+    return destination
+
+
+def _cached_signed_release(directory):
+    return _download_verified_file(_URL, directory / "snyk-win-1.1309.0.exe", _SHA256)
+
+
+def _cached_zipped_release(directory: Path, release: dict[str, str]) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    binary = directory / release["filename"]
+    if binary.exists():
+        _verify_file(binary, release["binary_sha256"])
+        return binary
+    archive = binary.with_suffix(".zip")
+    extracted = binary.with_suffix(".extract")
+    try:
+        _download_verified_file(release["url"], archive, release["archive_sha256"])
+        size = 0
+        with (
+            zipfile.ZipFile(archive) as bundle,
+            bundle.open(release["member"]) as source,
+            extracted.open("wb") as target,
+        ):
+            while chunk := source.read(1024 * 1024):
+                size += len(chunk)
+                assert size <= _MAX_RELEASE_BYTES, "signed test release exceeds the download limit"
+                target.write(chunk)
+        _verify_file(extracted, release["binary_sha256"])
+        extracted.replace(binary)
+    finally:
+        archive.unlink(missing_ok=True)
+        extracted.unlink(missing_ok=True)
     return binary
+
+
+def _fixture_cache_dir(tmp_path_factory, name: str) -> Path:
+    cache_dir = os.environ.get("AGENT_SCAN_WINDOWS_TEST_CACHE")
+    return Path(cache_dir) if cache_dir else tmp_path_factory.mktemp(name)
 
 
 @pytest.fixture(scope="module")
 def signed_release(tmp_path_factory):
-    cache_dir = os.environ.get("AGENT_SCAN_WINDOWS_TEST_CACHE")
-    directory = Path(cache_dir) if cache_dir else tmp_path_factory.mktemp("signed-release")
-    return _cached_signed_release(directory)
+    return _cached_signed_release(_fixture_cache_dir(tmp_path_factory, "signed-release"))
+
+
+@pytest.fixture(scope="module")
+def microsoft_signed_releases(tmp_path_factory):
+    directory = _fixture_cache_dir(tmp_path_factory, "microsoft-signed-releases")
+    return (
+        _cached_zipped_release(directory, _AZURE_MCP_RELEASE),
+        _cached_zipped_release(directory, _FABRIC_MCP_RELEASE),
+    )
 
 
 def _check_with_diagnostics(server, caplog):
@@ -108,6 +170,27 @@ def test_signed_windows_release_is_identified_after_rename_but_not_after_tamperi
     result, evidence = _check_with_diagnostics(server, caplog)
     assert result.binary_identifier is None, evidence
     assert "signature_not_valid" in caplog.text, evidence
+
+
+def test_same_program_name_microsoft_binaries_are_disambiguated_by_original_filename(
+    tmp_path, microsoft_signed_releases, caplog
+):
+    azure_source, fabric_source = microsoft_signed_releases
+    azure_copy = tmp_path / "azmcp.exe"
+    fabric_copy = tmp_path / "fabmcp.exe"
+    shutil.copyfile(azure_source, azure_copy)
+    shutil.copyfile(fabric_source, fabric_copy)
+
+    azure_result, azure_evidence = _check_with_diagnostics(StdioServer(command=str(azure_copy)), caplog)
+    fabric_result, fabric_evidence = _check_with_diagnostics(StdioServer(command=str(fabric_copy)), caplog)
+
+    assert azure_result.binary_identifier == _AZURE_MCP_RELEASE["identity"], azure_evidence
+    assert fabric_result.binary_identifier == _FABRIC_MCP_RELEASE["identity"], fabric_evidence
+    assert azure_result.binary_identifier != fabric_result.binary_identifier
+
+    renamed = azure_copy.rename(tmp_path / "renamed-microsoft-mcp.exe")
+    renamed_result, renamed_evidence = _check_with_diagnostics(StdioServer(command=str(renamed)), caplog)
+    assert renamed_result.binary_identifier == _AZURE_MCP_RELEASE["identity"], renamed_evidence
 
 
 def _certificate_directory(binary):

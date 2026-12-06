@@ -95,3 +95,32 @@ def test_oversized_download_is_not_retried_or_cached(fixture_download):
     request.assert_called_once()
     sleep.assert_not_called()
     assert list(directory.iterdir()) == []
+
+
+def test_zipped_fixture_extracts_verifies_caches_and_cleans_archive(tmp_path, monkeypatch):
+    import zipfile
+
+    binary_payload = b"MZ-signed-binary-bytes"
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as bundle:
+        bundle.writestr("azmcp.exe", binary_payload)
+    zip_bytes = zip_buffer.getvalue()
+    release = {
+        "filename": "azmcp-3.0.1.exe",
+        "url": "https://example.invalid/azmcp.zip",
+        "archive_sha256": hashlib.sha256(zip_bytes).hexdigest(),
+        "member": "azmcp.exe",
+        "binary_sha256": hashlib.sha256(binary_payload).hexdigest(),
+    }
+    request = Mock(return_value=io.BytesIO(zip_bytes))
+    monkeypatch.setattr(native.urllib.request, "urlopen", request)
+
+    cache = tmp_path / "cache"
+    path = native._cached_zipped_release(cache, release)
+    assert path.read_bytes() == binary_payload
+    assert list(cache.iterdir()) == [path]
+    request.assert_called_once_with(release["url"], timeout=60)
+
+    request.reset_mock()
+    assert native._cached_zipped_release(cache, release) == path
+    request.assert_not_called()
