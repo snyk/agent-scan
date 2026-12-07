@@ -297,7 +297,7 @@ class TestExtractEnvFromCmd:
         (
             "main",
             True,
-            "powershell -File 'C:\\hooks\\snyk-agent-guard.ps1' -Client claude-code -PushKey 'pk' "
+            "powershell -NoProfile -File 'C:\\hooks\\snyk-agent-guard.ps1' -Client claude-code -PushKey 'pk' "
             "-RemoteUrl 'https://api.snyk.io' -TenantId 'tenant' -MachineId 'machine'",
         ),
         (
@@ -310,7 +310,7 @@ class TestExtractEnvFromCmd:
         (
             "discover",
             True,
-            "powershell -File 'C:\\hooks\\snyk-agent-guard-discover.ps1' -Client claude-code -PushKey 'pk' "
+            "powershell -NoProfile -File 'C:\\hooks\\snyk-agent-guard-discover.ps1' -Client claude-code -PushKey 'pk' "
             "-RemoteUrl 'https://api.snyk.io' -MachineId 'machine' "
             "-AgentScanCommand 'C:\\Program Files\\Snyk\\snyk-agent-scan.exe' -Scope servers",
         ),
@@ -438,7 +438,7 @@ class TestBuildHookCommand:
         cmd = _build_hook_command("pk", "https://api.snyk.io", Path("/x/hook.ps1"), "claude-code", machine_serial="")
         assert "-PushKey 'pk'" in cmd
         assert "-RemoteUrl 'https://api.snyk.io'" in cmd
-        assert "powershell -File" in cmd
+        assert "powershell -NoProfile -File" in cmd
         assert "-Client claude-code" in cmd
 
     @pytest.mark.skipif(sys.platform != "win32", reason="powershell command format")
@@ -588,7 +588,7 @@ class TestBuildDiscoverHookCommand:
             )
 
         assert command == (
-            rf"powershell -File 'C:\hooks\snyk-agent-guard-discover.ps1' -Client {client} "
+            rf"powershell -NoProfile -File 'C:\hooks\snyk-agent-guard-discover.ps1' -Client {client} "
             "-PushKey 'pk' -RemoteUrl 'https://api.snyk.io' -MachineId 'machine''s-id' "
             r"-AgentScanCommand 'C:\Program Files\Snyk\snyk-agent-scan.exe' -Scope servers"
         )
@@ -672,6 +672,7 @@ class TestHookInvocationRenderers:
 
         assert argv == [
             "powershell",
+            "-NoProfile",
             "-File",
             str(Path(r"C:\hooks\snyk-agent-guard.ps1")),
             "-Client",
@@ -743,6 +744,7 @@ class TestHookInvocationRenderers:
 
         assert argv == [
             "powershell",
+            "-NoProfile",
             "-File",
             str(Path(r"C:\hooks\snyk-agent-guard-discover.ps1")),
             "-Client",
@@ -4241,7 +4243,7 @@ def test_hook_forwarder_sends_local_surface(hook_server, forwarder, client, runt
         if ps is None:
             pytest.skip("PowerShell is unavailable")
         result = subprocess.run(
-            [ps, "-File", str(_get_script_path("snyk-agent-guard.ps1")), "-Client", client], **options
+            [ps, "-NoProfile", "-File", str(_get_script_path("snyk-agent-guard.ps1")), "-Client", client], **options
         )
     assert result.returncode == 0, result.stderr
     request = _HookHandler.last_request
@@ -4653,7 +4655,7 @@ class TestPowerShellDiscoveryHookScript:
 
     def _run(self, script: Path, extra_args: list[str], env: dict, payload: str = "{}"):
         return subprocess.run(
-            [self._ps_cmd(), "-File", str(script), "-Client", "claude-code", *extra_args],
+            [self._ps_cmd(), "-NoProfile", "-File", str(script), "-Client", "claude-code", *extra_args],
             input=payload,
             capture_output=True,
             text=True,
@@ -4676,6 +4678,31 @@ class TestPowerShellDiscoveryHookScript:
         )
 
         assert result.returncode == 0, result.stderr
+        recorded = marker.read_text().splitlines()
+        assert recorded[0] == "guard discover --client claude-code --scope servers"
+        assert json.loads("\n".join(recorded[1:])) == json.loads(payload)
+
+    def test_stderr_from_the_command_does_not_abort_discovery(self, tmp_path):
+        """Windows PowerShell 5.1 under "Stop" turns redirected stderr into a terminating error.
+
+        A launcher warning (e.g. uv's "Failed to set cwd to temp dir") must not stop discovery.
+        """
+        script = _get_script_path("snyk-agent-guard-discover.ps1")
+        marker = tmp_path / "invoked"
+        recorder = self._recording_stub(tmp_path, marker)
+        stub = tmp_path / "noisy-snyk-agent-scan.cmd"
+        stub.write_text(f'@echo off\r\necho warning: noisy launcher 1>&2\r\ncall "{recorder}" %*\r\n')
+        payload = '{"session_id":"s1"}'
+
+        result = self._run(
+            script,
+            ["-AgentScanCommand", str(stub), "-MachineId", "machine-42"],
+            {**os.environ, "MARKER": str(marker)},
+            payload=payload,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
         recorded = marker.read_text().splitlines()
         assert recorded[0] == "guard discover --client claude-code --scope servers"
         assert json.loads("\n".join(recorded[1:])) == json.loads(payload)
@@ -4785,6 +4812,7 @@ class TestPowerShellHookScript:
         result = subprocess.run(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4817,6 +4845,7 @@ class TestPowerShellHookScript:
         result = subprocess.run(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4843,6 +4872,7 @@ class TestPowerShellHookScript:
         result = subprocess.run(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4871,6 +4901,7 @@ class TestPowerShellHookScript:
         result = subprocess.run(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4900,6 +4931,7 @@ class TestPowerShellHookScript:
         result = subprocess.run(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4929,6 +4961,7 @@ class TestPowerShellHookScript:
         result = subprocess.run(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4953,7 +4986,7 @@ class TestPowerShellHookScript:
         env.pop("PUSH_KEY", None)
         env.pop("PUSHKEY", None)
         result = subprocess.run(
-            [self._ps_cmd(), "-File", str(script), "-Client", "claude-code", "-RemoteUrl", hook_server],
+            [self._ps_cmd(), "-NoProfile", "-File", str(script), "-Client", "claude-code", "-RemoteUrl", hook_server],
             input="{}",
             capture_output=True,
             text=True,
@@ -4967,6 +5000,7 @@ class TestPowerShellHookScript:
     def _failure_argv(self, url: str, script: Path | None = None, client: str = "claude-code") -> list[str]:
         return [
             self._ps_cmd(),
+            "-NoProfile",
             "-File",
             str(script or _get_script_path("snyk-agent-guard.ps1")),
             "-Client",
@@ -6363,6 +6397,7 @@ class TestInvokeHookScript:
         assert result == (True, "")
         assert run.call_args.args[0] == [
             "powershell",
+            "-NoProfile",
             "-File",
             str(Path("C:/hook.ps1")),
             "-Client",
@@ -9310,7 +9345,7 @@ class TestMachineIdentityCommands:
             (
                 "main",
                 True,
-                "powershell -File 'C:\\hooks\\snyk-agent-guard.ps1' -Client claude-code "
+                "powershell -NoProfile -File 'C:\\hooks\\snyk-agent-guard.ps1' -Client claude-code "
                 "-TokenCommand '/Users/me/.local/bin/ads-installer' -RemoteUrl 'https://api.eu.snyk.io' "
                 "-TenantId 'tenant' -MachineId 'machine'",
             ),
@@ -9326,7 +9361,7 @@ class TestMachineIdentityCommands:
             (
                 "discover",
                 True,
-                "powershell -File 'C:\\hooks\\snyk-agent-guard-discover.ps1' -Client claude-code "
+                "powershell -NoProfile -File 'C:\\hooks\\snyk-agent-guard-discover.ps1' -Client claude-code "
                 "-TokenCommand '/Users/me/.local/bin/ads-installer' -RemoteUrl 'https://api.eu.snyk.io' "
                 "-TenantId 'tenant' -MachineId 'machine' "
                 "-AgentScanCommand 'C:\\Program Files\\Snyk\\snyk-agent-scan.exe' -Scope servers",
@@ -9401,7 +9436,7 @@ class TestMachineIdentityCommands:
                 )
         rendered = set(re.findall(r" -([A-Z][A-Za-z]+)\b", command))
         declared = set(re.findall(r"\[string\]\$([A-Za-z]+)", _get_script_path(script).read_text()))
-        assert rendered - {"File"} <= declared
+        assert rendered - {"NoProfile", "File"} <= declared  # powershell.exe options, not script parameters
 
     def test_render_argv_posix_drops_the_installer_push_key(self):
         invocation = guard_module._HookInvocation(
@@ -9438,7 +9473,7 @@ class TestMachineIdentityCommands:
         with patch(f"{_G}.IS_WINDOWS", True):
             argv, env = guard_module._render_argv(invocation)
 
-        assert argv[5:] == [
+        assert argv[6:] == [
             "-TokenCommand",
             "/Users/me/.local/bin/ads-installer",
             "-RemoteUrl",
@@ -10022,7 +10057,15 @@ class TestPowerShellHookScriptMachineIdentity:
 
     def _run(self, args: list[str], client: str = "claude-code", env: dict[str, str] | None = None):
         return subprocess.run(
-            [self._ps_cmd(), "-File", str(_get_script_path("snyk-agent-guard.ps1")), "-Client", client, *args],
+            [
+                self._ps_cmd(),
+                "-NoProfile",
+                "-File",
+                str(_get_script_path("snyk-agent-guard.ps1")),
+                "-Client",
+                client,
+                *args,
+            ],
             input='{"hook_event_name":"PreToolUse","session_id":"s1"}',
             capture_output=True,
             text=True,
@@ -10212,6 +10255,7 @@ class TestPowerShellDiscoveryHookScriptMachineIdentity:
         return subprocess.run(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(_get_script_path("snyk-agent-guard-discover.ps1")),
                 "-Client",

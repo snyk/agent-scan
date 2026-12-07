@@ -2465,7 +2465,7 @@ def _filter_claude_hooks(hooks: dict) -> dict:
 # fallback. All three are read on the way in — a config may hold any of them, including
 # ones a user wrote by hand — while the writer emits the platform-specific key, because
 # the command it renders is already platform-specific (a `bash …` line on POSIX, a
-# `powershell -File '…'` line on Windows, whose single-quoted paths are PowerShell
+# `powershell -NoProfile -File '…'` line on Windows, whose single-quoted paths are PowerShell
 # syntax rather than cmd's). `exec`/`args` is a fourth form we never write; its push key
 # lives in `env`, so it is not command text and nothing here needs to match it.
 _COPILOT_SCRIPT_KEYS = ("bash", "powershell", "command")
@@ -2691,8 +2691,11 @@ def _render_posix_command(invocation: _HookInvocation) -> str:
 
 
 def _render_powershell_command(invocation: _HookInvocation) -> str:
+    # -NoProfile: a profile runs before the hook, can rewrite its environment (Chocolatey's
+    # `refreshenv` drops empty variables and rebuilds TEMP) and print to stdout, and slows startup.
     parts = [
         "powershell",
+        "-NoProfile",
         "-File",
         _ps_quote(str(invocation.script_path)),
         "-Client",
@@ -2730,6 +2733,7 @@ def _render_argv(invocation: _HookInvocation) -> tuple[list[str], dict[str, str]
     if IS_WINDOWS:
         argv = [
             "powershell",
+            "-NoProfile",
             "-File",
             str(invocation.script_path),
             "-Client",
