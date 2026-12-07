@@ -115,6 +115,8 @@ $env:TENANT_ID = $Values["TENANT_ID"]
 $env:REMOTE_HOOKS_BASE_URL = $Values["REMOTE_HOOKS_BASE_URL"]
 $env:MACHINE_ID = $Values["MACHINE_ID"]
 $env:MACHINE_SERIAL = $Values["MACHINE_SERIAL"]
+# The child reads installed observations from the adjacent file. Replace any inherited path.
+$env:SNYK_GUARD_INSTALL_CONFIG = $ConfigFile
 if (-not $env:MACHINE_ID) { exit 0 }
 
 $cmd = $Values["AGENT_SCAN_COMMAND"]

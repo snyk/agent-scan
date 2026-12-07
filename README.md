@@ -426,6 +426,7 @@ If you want to include Agent Scan results in your own project or registry, pleas
 
 - [Documentation index](docs/README.md) — Versioned documentation for both CLI lines.
 - [CLI reference](docs/cli-reference.md) — v0.5.x and v0.6-and-later commands, flags, options, and environment variables.
+- [Guard system details](docs/guard-system-details.md) — OS, process architecture, installation metadata, and CLI versions reported by Guard hooks.
 - [Scanning](docs/scanning.md) — v0.5.x and v0.6-and-later scanning behavior and examples.
 - [JSON output](docs/json-output.md) — The v0.5.x path-keyed output and the v0.6 response schema.
 - [Issue Codes](docs/issue-codes.md) — v0.5.x `E*` and `W*` security finding reference.
