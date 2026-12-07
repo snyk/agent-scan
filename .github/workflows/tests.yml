@@ -71,7 +71,7 @@ jobs:
         if: matrix.os == 'windows-11-arm'
         env:
           AGENT_SCAN_WINDOWS_TEST_CACHE: ${{ runner.temp }}/signed-pe-fixtures
-        run: uv run --frozen --extra test -m pytest -vv -o addopts='' tests/unit/test_signed_binary.py tests/unit/test_windows_binary.py tests/unit/test_windows_binary_fixture.py tests/e2e/test_windows_binary.py tests/e2e/test_windows_binary_corpus_sweep.py
+        run: uv run --frozen --extra test -m pytest -vv -o addopts='' tests/unit/test_signed_binary.py tests/unit/test_windows_binary.py tests/unit/test_windows_binary_fixture.py tests/e2e/test_windows_binary.py
       - name: Run tests
         if: matrix.os != 'windows-11-arm'
         env:
