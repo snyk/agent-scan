@@ -4707,6 +4707,23 @@ class TestPowerShellDiscoveryHookScript:
         assert recorded[0] == "guard discover --client claude-code --scope servers"
         assert json.loads("\n".join(recorded[1:])) == json.loads(payload)
 
+    def test_failed_directory_change_stops_a_shell_command(self, tmp_path):
+        """A shell command keeps "Stop": its launcher must not run from the agent's directory."""
+        script = _get_script_path("snyk-agent-guard-discover.ps1")
+        marker = tmp_path / "invoked"
+        stub = self._recording_stub(tmp_path, marker)
+        command = f"Set-Location '{tmp_path / 'missing'}'; & '{stub}'"
+
+        result = self._run(
+            script,
+            ["-AgentScanCommand", command, "-MachineId", "machine-42"],
+            {**os.environ, "MARKER": str(marker)},
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        assert not marker.exists()
+
     @pytest.mark.parametrize("serial", [None, "", "C02XYZ123"])
     def test_serial_parameter_replaces_inherited_serial(self, tmp_path, serial):
         script = _get_script_path("snyk-agent-guard-discover.ps1")

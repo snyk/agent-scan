@@ -61,14 +61,17 @@ $arguments = @("guard", "discover", "--client", $Client, "--scope", $Scope)
 # process's stdin, so `guard discover` reads the hook payload itself under its own 5s
 # cap -- matching snyk-agent-guard-discover.sh, which never touches fd 0. Reading it
 # here instead would block forever on an agent that keeps the pipe open.
-# Windows PowerShell 5.1 turns each line a redirected native command writes to stderr into an
-# error record, and under "Stop" the first one aborts the call, and with it discovery, whenever
-# the binary prints a warning. Its output is discarded anyway, so let it write what it likes.
-$ErrorActionPreference = "Continue"
 try {
     if (Test-Path -LiteralPath $cmd -PathType Leaf) {
-        & $cmd @arguments *> $null
+        # Windows PowerShell 5.1 turns each line a redirected native command writes to stderr
+        # into an error record, and under "Stop" the first one aborts the call, and with it
+        # discovery, whenever the binary prints a warning. Its output is discarded anyway, so
+        # relax that for this call only, in a child scope; the Test-Path lookup and the shell
+        # command below stay under "Stop".
+        & { $ErrorActionPreference = "Continue"; & $cmd @arguments *> $null }
     } else {
+        # A shell command keeps "Stop", so a failed step (such as a `cd`) stops the rest of it.
+        # The cost: on 5.1, a shell command that writes to stderr still ends discovery early.
         Invoke-Expression "$cmd $($arguments -join ' ')" *> $null
     }
 } catch {
