@@ -480,6 +480,8 @@ class AgentDiscoverer(ABC):
         self,
         validated: MCPConfig,
         stdio_resolutions: Mapping[str, StdioServerResolution] | None = None,
+        *,
+        source: str | None = None,
     ) -> list[tuple[str, StdioServer | RemoteServer]]:
         """Materialize a validated config's servers into ``(name, server)`` tuples,
         replacing each Stdio entry with its signature-checked form.
@@ -507,6 +509,7 @@ class AgentDiscoverer(ABC):
                 servers[name] = check_server_signature(
                     server_config,
                     signature_command=resolution.runtime_command if resolution is not None else None,
+                    source=source,
                 )
         return list(servers.items())
 
@@ -532,7 +535,7 @@ class AgentDiscoverer(ABC):
                 traceback=traceback.format_exc(),
                 is_failure=True,
             )
-        return self._servers_to_signed_list(validated, stdio_resolutions)
+        return self._servers_to_signed_list(validated, stdio_resolutions, source=source)
 
     def _parse_mcp_file(
         self,
@@ -596,7 +599,7 @@ class AgentDiscoverer(ABC):
             except Exception as e:
                 last_error = e
                 continue
-            return self._servers_to_signed_list(validated, stdio_resolutions)
+            return self._servers_to_signed_list(validated, stdio_resolutions, source=str(path))
 
         # None of the formats validated — record as parse failure. Use logger.error
         # (not logger.exception): this runs outside any active except handler, so
