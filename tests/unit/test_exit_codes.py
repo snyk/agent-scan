@@ -396,6 +396,15 @@ class TestCiExit:
         assert outcome.exit_code() == 0
 
     @pytest.mark.asyncio
+    async def test_failed_analysis_without_paths_keeps_its_code(self):
+        # Nothing was inspected, so the failed analysis has no X007 entry to gate on.
+        outcome = start_run()
+        record_degraded(48, "discovery")
+        record_fatal(38, "server error")
+        cli._handle_ci_exit(ScanResponse(scan_path_responses=[]), json_output=True)
+        assert outcome.exit_code() == 38
+
+    @pytest.mark.asyncio
     async def test_discovery_failure_does_not_replace_the_analysis_code(self):
         start_run()
         record_degraded(48, "discovery")

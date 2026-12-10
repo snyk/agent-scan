@@ -1603,10 +1603,13 @@ def _handle_ci_exit(
     analysis_code = FAILURE_CATEGORY_TO_CODE["analysis_error"]
     fatal = run.fatal if run is not None else None
     if run is not None:
-        # CI gates on risks and failure codes, which --ignore-failure-codes can silence.
-        # A remote discovery fallback has no failure code, so it must not fail CI.
-        run.fatal = run.degraded = None
+        # A remote discovery fallback has no failure code that --ignore-failure-codes
+        # could silence, so it must not fail CI.
+        run.degraded = None
+        if analysis_code in (ignored_failure_codes or set()):
+            run.fatal = None
     if not has_risks and not failure_codes:
+        # A failed analysis with no inspected paths has no X007 entry; main() exits with its code.
         return
 
     code: int = ExitCode.UNEXPECTED_ERROR
