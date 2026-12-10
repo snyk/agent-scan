@@ -1243,9 +1243,7 @@ def main():
             rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}", file=sys.stderr)
             _exit_with(ExitCode.USAGE_ERROR)
         if code := outcome.exit_code():
-            if outcome.fatal is None:
-                # A failed analysis already printed its message.
-                rich.print(f"[bold red]Error:[/bold red] {escape(outcome.message() or '')}", file=sys.stderr)
+            # The failure already printed its message.
             _exit_with(code)
         sys.exit(0)
     elif args.command == "evo":
@@ -1602,9 +1600,8 @@ def _handle_ci_exit(
     run = current_run()
     analysis_code = FAILURE_CATEGORY_TO_CODE["analysis_error"]
     if run is not None and run.fatal is not None and analysis_code in (ignored_failure_codes or set()):
-        # The user chose to ignore failed analyses. The upload failed, so a discovery
-        # failure must not set the code either.
-        run.fatal = run.degraded = None
+        # The user chose to ignore failed analyses.
+        run.fatal = None
     if not has_risks and not failure_codes:
         return
 

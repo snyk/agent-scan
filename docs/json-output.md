@@ -545,8 +545,6 @@ uvx snyk-agent-scan@latest \
 | `1` | At least one risk remains, or unignored operational failures remain and the analysis did not fail. |
 | `2` | Invalid command-line usage or flag combination. |
 | `30`–`39` | No risks, and the analysis failed (`X007`, not ignored). The code names the cause; see the [exit code reference](exit-codes.md). |
-| `40`–`49` | No risks or failures, but remote discovery failed. |
-
 The two ignore mechanisms are intentionally separate:
 
 - `--ignore-risks private_data,suspicious_download_url` removes those risk fields before both rendering and CI evaluation.

@@ -8,7 +8,7 @@ When a backend step or credential failure ends the scan, the error message is pr
 
 A failed backend call exits with **step + failure**. The step gives the tens digit and the failure gives the ones digit.
 
-For example, `23` is a `403` (not a firewall block) from the async analysis submit, and `48` is a `5xx` from remote discovery.
+For example, `23` is a `403` (not a firewall block) from the async analysis submit, and `38` is a `5xx` from sync analysis.
 
 The code does not say which credential the scan used (push key, machine identity, `SNYK_TOKEN` or the Snyk CLI proxy). The caller chose it, and the stderr message names the endpoint.
 
@@ -19,7 +19,7 @@ The code does not say which credential the scan used (push key, machine identity
 | `10` | Tenant config | Machine identity only. With a push key, the scan falls back to the default config and continues. |
 | `20` | Async analysis | The scan could not be submitted. |
 | `30` | Sync analysis | The scan could not be analyzed. |
-| `40` | Remote discovery | Only with remote discovery `on`, and only if the scan was still uploaded. Shadow mode never sets a code. |
+| `40` | Remote discovery | Reserved for remote discovery without a local fallback. Today a failed discovery never sets a code: in `on` mode the scan falls back to local-only discovery and still uploads. |
 
 Codes `50` to `99` are free for future steps.
 
@@ -85,8 +85,7 @@ One run can hit more than one failure. The exit code is picked in this order:
 
 1. A usage error exits `2` before the scan starts.
 2. A failure that stopped the scan from reaching the backend. The first one wins.
-3. A remote discovery failure in `on` mode, when the scan still reached the backend.
-4. Otherwise `0`.
+3. Otherwise `0`, even if the scan recovered from a failure on the way, such as a remote discovery fallback.
 
 ## `--ci`
 
@@ -95,10 +94,9 @@ One run can hit more than one failure. The exit code is picked in this order:
 - Risks found: `1`.
 - No risks, and analysis failed (`X007`): the sync analysis code, `30` to `39`, even if other failure codes remain.
 - Other unignored [failure codes](failure-codes.md) with a successful analysis: `1`.
-- No risks or failures, but remote discovery failed in `on` mode: the discovery code, `40` to `49`. `--ignore-failure-codes` does not cover it.
 - `inspect --ci` never analyzes, so its failures exit `1`.
-- `--ignore-failure-codes X007` ignores a failed analysis, so it does not set the exit code either. A remote discovery failure in the same run does not set it, because the scan was not uploaded.
+- `--ignore-failure-codes X007` ignores a failed analysis, so it does not set the exit code either.
 
 ## Machine-identity runs
 
-Installer-scheduled runs report the exit code in their run telemetry. These runs only use machine identity, so `10` to `49` there always mean the machine identity endpoints. `101`, `102` and step codes ending in `2` or `3` point at the installation's credentials or tenant setup. Step codes ending in `0`, `1` or `8` usually point at the network or the backend.
+Installer-scheduled runs report the exit code in their run telemetry. These runs only use machine identity, so step codes there always mean the machine identity endpoints. `101`, `102` and step codes ending in `2` or `3` point at the installation's credentials or tenant setup. Step codes ending in `0`, `1` or `8` usually point at the network or the backend.
