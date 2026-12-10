@@ -1243,7 +1243,9 @@ def main():
             rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}", file=sys.stderr)
             _exit_with(ExitCode.USAGE_ERROR)
         if code := outcome.exit_code():
-            rich.print(f"[bold red]Error:[/bold red] {escape(outcome.message() or '')}", file=sys.stderr)
+            if outcome.fatal is None:
+                # A failed analysis already printed its message.
+                rich.print(f"[bold red]Error:[/bold red] {escape(outcome.message() or '')}", file=sys.stderr)
             _exit_with(code)
         sys.exit(0)
     elif args.command == "evo":

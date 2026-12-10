@@ -846,7 +846,8 @@ async def analyze_machine(
     else:
         rich.print(
             "[bold red]To use Agent Scan, set the SNYK_TOKEN environment variable. "
-            "To get a token, go to https://app.snyk.io/account (API Token -> KEY -> click to show).[/bold red]"
+            "To get a token, go to https://app.snyk.io/account (API Token -> KEY -> click to show).[/bold red]",
+            file=sys.stderr,
         )
         raise SnykTokenError("SNYK_TOKEN environment variable not set")
 

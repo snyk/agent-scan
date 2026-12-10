@@ -116,7 +116,7 @@ async def _post(
                 url, data=body, headers={**auth.headers, "Content-Type": "application/json"}
             ) as response:
                 if response.status < 400:
-                    return await response.json()
+                    return _checked_reply(await response.json())
                 if await auth_retry.should_retry(response.status):
                     logger.info("Remote discovery got 401; retrying with a fresh machine token.")
                     result.retries += 1
@@ -139,6 +139,18 @@ async def _post(
         await asyncio.sleep(_retry_delay(attempt, retry_after))
         attempt += 1
     raise AssertionError("unreachable")
+
+
+def _checked_reply(reply: Any) -> dict[str, Any]:
+    """The reply if its shape is usable. A bad shape would otherwise fail as an unexpected error."""
+    found = reply.get("found") if isinstance(reply, dict) else None
+    if (
+        not isinstance(found, dict)
+        or not all(isinstance(items, list) for items in found.values())
+        or not isinstance(reply.get("ops", []), list)
+    ):
+        raise RemoteDiscoveryError("invalid discovery reply", "invalid_response")
+    return reply
 
 
 def _retry_after(value: str | None) -> float | None:

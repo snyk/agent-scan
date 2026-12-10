@@ -83,6 +83,9 @@ def failure_for_exception(error: BaseException) -> Failure:
         return Failure.TIMEOUT
     if isinstance(error, aiohttp.ClientResponseError):
         return failure_for_status(error.status)
+    if isinstance(error, aiohttp.ClientError):
+        # Before ValueError: some, like InvalidURL, are both.
+        return Failure.CONNECTION
     if isinstance(error, ValidationError | ValueError | KeyError | TypeError):
         return Failure.INVALID_RESPONSE
     return Failure.CONNECTION

@@ -633,7 +633,7 @@ async def test_connection_errors_retried_then_raised() -> None:
     assert sleep.await_count == MAX_RETRIES
 
 
-async def _serve_error_once(path: str, status: int, body: bytes):
+async def _serve_error_once(path: str, status: int, body: bytes, content_type: str = "text/html"):
     """A discovery backend that answers ``path`` once with ``status`` and a raw UTF-8 body, then normally."""
     from aiohttp import web
     from aiohttp.test_utils import TestServer
@@ -644,7 +644,7 @@ async def _serve_error_once(path: str, status: int, body: bytes):
         await request.read()
         if request.path == path and pending:
             pending.pop()
-            return web.Response(status=status, body=body, content_type="text/html", charset="utf-8")
+            return web.Response(status=status, body=body, content_type=content_type, charset="utf-8")
         if request.path.endswith("/sessions"):
             ops = [{"op_id": "1", "kind": "env", "names": []}]
             return web.json_response({"session_id": "s1", "round": 1, "ops": ops, "found": _EMPTY_FOUND, "done": False})
@@ -683,6 +683,34 @@ async def test_undecodable_step_404_still_restarts_the_session() -> None:
     finally:
         await server.close()
     assert result.restarts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "reply"),
+    [
+        (_SESSIONS, {"session_id": "s1", "round": 1, "ops": [], "found": None, "done": False}),
+        (_SESSIONS, {"session_id": "s1", "round": 1, "ops": [], "found": [], "done": False}),
+        (_SESSIONS, {"session_id": "s1", "round": 1, "ops": {}, "found": _EMPTY_FOUND, "done": False}),
+        (_STEPS, {"session_id": "s1", "round": 2, "ops": [], "found": {"clients": None}, "done": True}),
+        (_STEPS, ["not", "an", "object"]),
+    ],
+    ids=["found_null", "found_list", "ops_object", "step_found_value_null", "step_list"],
+)
+async def test_malformed_reply_is_an_invalid_response(path, reply) -> None:
+    import json
+
+    from agent_scan.pipelines import _discovery_exit_code
+    from agent_scan.remote_discovery.client import RemoteDiscoveryError
+
+    server = await _serve_error_once(path, 200, json.dumps(reply).encode(), content_type="application/json")
+    try:
+        with pytest.raises(RemoteDiscoveryError) as exc:
+            await _discover(server)
+    finally:
+        await server.close()
+    assert exc.value.reason == "invalid_response"
+    assert _discovery_exit_code(exc.value) == 49
 
 
 @pytest.mark.asyncio

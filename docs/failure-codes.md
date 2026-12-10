@@ -33,7 +33,7 @@ See the [v0.6-and-later CI flags](cli-reference.md#v06-ci-mode).
 | `X008` | Unclassified | An operational error did not have a recognized category. | Yes |
 | `X009` | `user_declined` | The user declined permission to start a stdio MCP server. | Yes |
 
-The `is_failure` field is the source of truth for CI behavior. `X003` and `X004` normally carry `is_failure: false`, so they do not fail CI even though they are displayed for context. Agent Scan exits with code 1 when at least one security finding or unignored operational error with `is_failure: true` remains. In v0.6 and later, a `scan` with no remaining security findings and an unignored `X007` exits with the analysis code instead (`20`–`39`); see the [exit code reference](exit-codes.md).
+The `is_failure` field is the source of truth for CI behavior. `X003` and `X004` normally carry `is_failure: false`, so they do not fail CI even though they are displayed for context. Agent Scan exits with code 1 when at least one security finding or unignored operational error with `is_failure: true` remains. In v0.6 and later, a `scan` with no remaining security findings and an unignored `X007` exits with the analysis code instead (`30`–`39`); see the [exit code reference](exit-codes.md).
 
 There is no `X010` code.
 

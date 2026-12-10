@@ -73,6 +73,7 @@ class TestMapping:
         assert failure_for_exception(asyncio.TimeoutError()) == Failure.TIMEOUT
         assert failure_for_exception(aiohttp.ClientConnectionError()) == Failure.CONNECTION
         assert failure_for_exception(OSError()) == Failure.CONNECTION
+        assert failure_for_exception(aiohttp.InvalidURL("bad")) == Failure.CONNECTION
         assert failure_for_exception(aiohttp.ClientResponseError(request_info, (), status=429)) == Failure.RATE_LIMITED
         assert failure_for_exception(invalid.value) == Failure.INVALID_RESPONSE
         assert failure_for_exception(KeyError("ops")) == Failure.INVALID_RESPONSE
@@ -263,11 +264,13 @@ class TestSyncAnalysis:
         assert outcome.exit_code() == 33
 
     @pytest.mark.asyncio
-    async def test_no_auth_raises_snyk_token_error(self, monkeypatch):
+    async def test_no_auth_raises_snyk_token_error(self, monkeypatch, capsys):
         monkeypatch.delenv("SNYK_TOKEN", raising=False)
         monkeypatch.delenv("SNYK_CLI_USE", raising=False)
         with pytest.raises(SnykTokenError):
             await _analyze(_sync_session())
+        # On stderr, so --json does not hide it.
+        assert "set the SNYK_TOKEN environment variable" in capsys.readouterr().err
 
 
 class TestDiscoveryExitCode:
@@ -314,11 +317,15 @@ class TestCliExit:
 
         assert self._main(monkeypatch, scan) == 28
         err = " ".join(capsys.readouterr().err.split())
-        assert "Could not reach analysis server: 503" in err
+        # The analysis failure printed its own message when it happened.
+        assert "Could not reach analysis server" not in err
         assert "Exit code 28" in err
 
-    def test_degraded_alone_sets_the_exit_code(self, monkeypatch):
-        assert self._main(monkeypatch, lambda args: record_degraded(48, "discovery")) == 48
+    def test_degraded_alone_sets_the_exit_code(self, monkeypatch, capsys):
+        assert self._main(monkeypatch, lambda args: record_degraded(48, "Remote discovery failed")) == 48
+        err = " ".join(capsys.readouterr().err.split())
+        assert "Error: Remote discovery failed" in err
+        assert "Exit code 48" in err
 
     def test_clean_scan_exits_0(self, monkeypatch):
         assert self._main(monkeypatch, None) == 0
@@ -398,8 +405,15 @@ class TestCiExit:
         assert excinfo.value.code == 1
 
 
-def test_docs_list_every_code():
-    doc = _DOC.read_text()
-    rows = set(re.findall(r"^\| `(\d+)` \|", doc, re.MULTILINE))
-    expected = {str(int(r)) for r in Route} | {str(int(f)) for f in Failure} | {str(int(c)) for c in ExitCode}
-    assert expected <= rows
+def _doc_table_codes(heading: str) -> set[int]:
+    section = _DOC.read_text().split(heading, 1)[1].split("\n#", 1)[0]
+    return {int(code) for code in re.findall(r"^\| `(\d+)` \|", section, re.MULTILINE)}
+
+
+@pytest.mark.parametrize(
+    ("heading", "codes"),
+    [("### Steps", Route), ("### Failures", Failure), ("## Other codes", ExitCode)],
+    ids=["steps", "failures", "other"],
+)
+def test_docs_list_every_code(heading, codes):
+    assert _doc_table_codes(heading) == {int(code) for code in codes}

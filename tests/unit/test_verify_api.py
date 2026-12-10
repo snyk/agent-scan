@@ -1115,6 +1115,14 @@ class TestFetchAgentScanConfig:
         return raised.value
 
     @pytest.mark.asyncio
+    async def test_machine_auth_5xx_after_retries_is_a_server_error(self):
+        session = _make_get_session(status=503)
+        with patch("agent_scan.verify_api.asyncio.sleep", AsyncMock()):
+            error = await self._machine_config_error(session)
+        assert error.exit_code == 18
+        assert session.get.call_count == 2
+
+    @pytest.mark.asyncio
     async def test_machine_auth_non_json_200_is_an_invalid_response(self):
         session = _make_get_session(status=200)
         response = session.get.return_value.__aenter__.return_value

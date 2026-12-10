@@ -43,16 +43,28 @@ The API version is the one the CLI sends today. When an endpoint moves to a new 
 
 | Code | Failure | Likely root cause | What to check |
 | --- | --- | --- | --- |
-| `0` | Connection error | DNS, TLS, proxy or network failure, or the connection dropped. Retried first where the step retries. | Network path and proxy settings, custom CA certificates, `--skip-ssl-verify`. |
-| `1` | Timeout | The backend did not answer in time. Retried first. | Backend health, slow networks, payload size. |
+| `0` | Connection error | DNS, TLS, proxy or network failure, or the connection dropped. | Network path and proxy settings, custom CA certificates, `--skip-ssl-verify`. |
+| `1` | Timeout | The backend did not answer in time. | Backend health, slow networks, payload size. |
 | `2` | `401` Unauthorized | The push key, machine token or `SNYK_TOKEN` is invalid or expired. | Credential value, token command output, tenant ID. |
 | `3` | `403` Forbidden | The credential lacks permission, or the tenant is not entitled. | Token permissions (for example `data.upload`), tenant entitlement. |
 | `4` | Firewall block | The web application firewall blocked the request, usually because scanned content looks like an attack. The error ID is printed. | Share the error ID with Snyk support. |
 | `5` | `413` Too large | The scan payload is over the size limit. | Scan fewer servers or skills per run. |
-| `6` | `429` Rate limited | Usage or rate limit reached. Retried first where the step retries. | Usage limits, scan frequency. |
+| `6` | `429` Rate limited | Usage or rate limit reached. | Usage limits, scan frequency. |
 | `7` | Other `4xx` | The backend rejected the request, for example `400` or `404`. | CLI and backend versions, request shape, endpoint availability. |
-| `8` | `5xx` | Backend error. Retried first where the step retries. | Backend health. |
-| `9` | Invalid response | The backend answered with an unexpected status or a body the CLI could not parse. | CLI and backend version compatibility. |
+| `8` | `5xx` | Backend error. | Backend health. |
+| `9` | Invalid response | The backend answered with an unexpected status or a body the CLI could not parse, for example a proxy's HTML page. | Proxies that intercept traffic, CLI and backend version compatibility. |
+
+### Retries
+
+A code is only set after the step's retries run out.
+
+| Step | Retried |
+| --- | --- |
+| Tenant config, async analysis | Connection errors, timeouts and `5xx`. Not `429`. |
+| Sync analysis | Failures to connect and timeouts. No status is retried, and a connection that drops after the request was sent is not retried, so the scan is never counted twice. |
+| Remote discovery | Connection errors, timeouts, `429` and `5xx`. |
+
+With machine identity, a `401` is retried once with a fresh token.
 
 ## Other codes
 
@@ -78,9 +90,12 @@ One run can hit more than one failure. The exit code is picked in this order:
 
 ## `--ci`
 
+`--ci` always uses sync analysis, so with machine identity it exits `102`.
+
 - Risks found: `1`.
-- No risks, and analysis failed (`X007`): the analysis code above, for example `38`, even if other failure codes remain.
+- No risks, and analysis failed (`X007`): the sync analysis code, `30` to `39`, even if other failure codes remain.
 - Other unignored [failure codes](failure-codes.md) with a successful analysis: `1`.
+- No risks or failures, but remote discovery failed in `on` mode: the discovery code, `40` to `49`. `--ignore-failure-codes` does not cover it.
 - `inspect --ci` never analyzes, so its failures exit `1`.
 - `--ignore-failure-codes X007` ignores a failed analysis, so it does not set the exit code either. A remote discovery failure in the same run does not set it, because the scan was not uploaded.
 

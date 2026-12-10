@@ -408,7 +408,7 @@ def _discovery_exit_code(error: Exception) -> int | None:
             return route_code(route, Failure.FIREWALL_BLOCK)
         if error.status is not None:
             return route_code(route, failure_for_status(error.status))
-        # The backend never finished the session (too many rounds).
+        # A reply with a bad shape, or a session that never finished.
         return route_code(route, Failure.INVALID_RESPONSE)
     if isinstance(error, asyncio.TimeoutError | aiohttp.ClientError | KeyError | TypeError | ValueError):
         return route_code(route, failure_for_exception(error))

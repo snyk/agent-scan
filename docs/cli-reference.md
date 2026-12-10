@@ -212,7 +212,8 @@ Risk names and failure codes are case-sensitive. Unknown values produce a warnin
 | `0` | No remaining risks or operational failures after ignores |
 | `1` | Risks remain, or unignored operational failures remain and the analysis did not fail |
 | `2` | Invalid command-line usage or flag combination |
-| `20`–`39` | `scan` only: no risks, and the analysis failed (`X007`, not ignored). The code names the step and cause; see the [exit code reference](exit-codes.md) |
+| `30`–`39` | `scan` only: no risks, and the analysis failed (`X007`, not ignored). The code names the cause; see the [exit code reference](exit-codes.md) |
+| `40`–`49` | `scan` only: no risks or failures, but remote discovery failed |
 
 ## MCP server options
 
