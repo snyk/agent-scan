@@ -18,6 +18,15 @@ from mcp.types import Prompt, Resource, ResourceTemplate, Tool
 from pydantic import BaseModel, ValidationError, field_validator
 from rich.markup import escape
 
+from agent_scan.exit_codes import (
+    ExitCode,
+    Failure,
+    Route,
+    failure_for_exception,
+    failure_for_status,
+    record_fatal,
+    route_code,
+)
 from agent_scan.machine_auth import SYNC_ANALYSIS_ERROR, AuthRetry, MachineAuthError, MachineCredential
 from agent_scan.models.api.common import ScanUserInfo
 from agent_scan.models.api.v20260710 import (
@@ -215,9 +224,13 @@ async def fetch_agent_scan_config(
     exponential backoff; 4xx are not.
     """
 
-    def unavailable(reason: str) -> AgentScanConfig:
+    def unavailable(reason: str, failure: Failure) -> AgentScanConfig:
         if machine_auth is not None:
-            raise MachineAuthError(f"Could not read the Agent Scan config from the tenant route ({reason}).")
+            raise MachineAuthError(
+                f"Could not read the Agent Scan config from the tenant route ({reason}).",
+                exit_code=route_code(Route.CONFIG, failure),
+            )
+        # The push-key scan goes on with the defaults, so this does not change the exit code.
         logger.warning("%s; using defaults.", reason)
         return AgentScanConfig()
 
@@ -227,6 +240,7 @@ async def fetch_agent_scan_config(
         config_url = agent_scan_config_url(analysis_url)
     push_headers = {"X-Push-Key": push_key or ""}
     auth_retry = AuthRetry(machine_auth)
+    last_failure = Failure.CONNECTION
     attempt = 0
     while attempt < max_retries:
         try:
@@ -240,12 +254,16 @@ async def fetch_agent_scan_config(
                         try:
                             return AgentScanConfig.model_validate(await response.json())
                         except (ValueError, ValidationError) as e:
-                            return unavailable(f"Agent Scan config response is invalid ({e})")
+                            return unavailable(f"Agent Scan config response is invalid ({e})", Failure.INVALID_RESPONSE)
                     if await auth_retry.should_retry(response.status):
                         logger.info("Agent Scan config got 401; retrying with a fresh machine token.")
                         continue
                     if response.status < 500:
-                        return unavailable(f"Agent Scan config request returned {response.status}")
+                        return unavailable(
+                            f"Agent Scan config request returned {response.status}",
+                            failure_for_status(response.status),
+                        )
+                    last_failure = Failure.SERVER_ERROR
                     logger.warning(
                         "Agent Scan config request returned %s (attempt %d/%d).",
                         response.status,
@@ -253,16 +271,17 @@ async def fetch_agent_scan_config(
                         max_retries,
                     )
         except RETRYABLE_TRANSPORT_EXCEPTIONS as e:
+            last_failure = failure_for_exception(e)
             logger.warning("Agent Scan config request failed (attempt %d/%d): %s", attempt + 1, max_retries, e)
         except aiohttp.ClientError as e:
             # Non-transient transport error (e.g. malformed URL): retrying will not help.
-            return unavailable(f"Agent Scan config request failed ({e})")
+            return unavailable(f"Agent Scan config request failed ({e})", Failure.CONNECTION)
 
         if attempt < max_retries - 1:
             await asyncio.sleep(2**attempt)  # 1s, 2s, ...
         attempt += 1
 
-    return unavailable(f"Agent Scan config request failed after {max_retries} attempt(s)")
+    return unavailable(f"Agent Scan config request failed after {max_retries} attempt(s)", last_failure)
 
 
 async def _response_detail(response: aiohttp.ClientResponse) -> str | None:
@@ -321,7 +340,7 @@ async def _submit_async_analysis(
     max_retries: int = 3,
     unauthorized_text: str = "Unauthorized. Please check your push key.",
     machine_auth: MachineCredential | None = None,
-) -> tuple[bool, str | None, Exception | None]:
+) -> tuple[bool, str | None, Exception | None, Failure | None]:
     """Stream the gzipped payload to the async accept endpoint.
 
     Retries transient transport failures and 5xx responses with exponential
@@ -331,7 +350,8 @@ async def _submit_async_analysis(
     A failing token command is returned as an error, not raised.
 
     Returns:
-        (success, error_message, exception) tuple.
+        (success, error_message, exception, failure) tuple. ``failure`` picks the
+        exit code; it is None on success and when the token command failed.
     """
     body = gzip.compress(payload.model_dump_json().encode("utf-8"))
     headers = {
@@ -344,6 +364,7 @@ async def _submit_async_analysis(
 
     last_error_text: str | None = None
     last_exc: Exception | None = None
+    last_failure = Failure.CONNECTION
     auth_retry = AuthRetry(machine_auth)
     attempt = 0
 
@@ -358,30 +379,30 @@ async def _submit_async_analysis(
                 ) as response:
                     if response.status == 202:
                         logger.info("Scan accepted for asynchronous analysis.")
-                        return True, None, None
+                        return True, None, None, None
                     if response.status == 401:
                         try:
                             retry = await auth_retry.should_retry(response.status)
                         except MachineAuthError as e:
                             error_text = f"{unauthorized_text} Refreshing the machine token failed: {e}"
                             logger.error(error_text)
-                            return False, error_text, e
+                            return False, error_text, e, None
                         if retry and machine_auth is not None:
                             logger.info("Async analysis got 401; retrying with a fresh machine token.")
                             headers.update(machine_auth.headers)
                             continue
                         error_text = unauthorized_text
                         logger.error(error_text)
-                        return False, error_text, None
+                        return False, error_text, None, Failure.UNAUTHORIZED
                     if response.status == 413:
                         error_text = (
                             "Analysis scope too large (e.g. too many or very large MCP servers/skills). "
                             "Please consider scanning individual MCP servers or skill directories."
                         )
                         logger.error(error_text)
-                        return False, error_text, None
+                        return False, error_text, None, Failure.TOO_LARGE
                     if firewall_block := await _firewall_block_from_response(response):
-                        return False, firewall_block, None
+                        return False, firewall_block, None, Failure.FIREWALL_BLOCK
                     if response.status < 500:
                         # Deterministic client error (e.g. 400/403): retrying won't help.
                         detail = await _response_detail(response) or response.reason
@@ -389,10 +410,11 @@ async def _submit_async_analysis(
                             f"The analysis server returned an error for your request: {response.status} - {detail}"
                         )
                         logger.error("Async analysis returned status %s; not retrying.", response.status)
-                        return False, error_text, None
+                        return False, error_text, None, failure_for_status(response.status)
 
                     detail = await _response_detail(response) or response.reason
                     last_error_text = f"Could not reach analysis server: {response.status} - {detail}"
+                    last_failure = Failure.SERVER_ERROR
                     logger.warning(
                         "Async analysis returned status %s (attempt %d/%d).",
                         response.status,
@@ -401,6 +423,7 @@ async def _submit_async_analysis(
                     )
         except RETRYABLE_TRANSPORT_EXCEPTIONS as e:
             last_exc = e
+            last_failure = failure_for_exception(e)
             if isinstance(e, TimeoutError):
                 last_error_text = f"API timeout while scanning discovered servers: {e}"
             else:
@@ -415,7 +438,7 @@ async def _submit_async_analysis(
             # Non-transient transport error (e.g. malformed URL): retrying will not help.
             error_text = f"Could not reach analysis server: {e}"
             logger.error("Async analysis request failed: %s", e)
-            return False, error_text, e
+            return False, error_text, e, Failure.CONNECTION
 
         if attempt < max_retries - 1:
             backoff_time = 2**attempt  # 1s, 2s, 4s
@@ -426,7 +449,7 @@ async def _submit_async_analysis(
     if last_error_text:
         error_text += f" Last error: {last_error_text}"
     logger.error("Async analysis submission failed after %d attempt(s).", max_retries)
-    return False, error_text, last_exc
+    return False, error_text, last_exc, last_failure
 
 
 def _entity_summary(entity: Entity) -> McpEntitySummary:
@@ -676,7 +699,7 @@ async def analyze_machine(
         agent_scan_config: Config already fetched for this push key; fetched here when omitted
         machine_auth: Machine token for the tenant routes. It replaces the push key for the
             config and async analysis, and the token is refreshed before the async submit.
-            A failed async submit raises MachineAuthError, so the scan exits 1.
+            A failed async submit raises MachineAuthError with the route's exit code.
             Synchronous analysis (the tenant config disables async, or results are shown) has
             no tenant route, so machine mode always fails it
         home_dirs: Scanned homes. Skill files are uploaded relative to these (default: the
@@ -741,7 +764,7 @@ async def analyze_machine(
                 async_url = analysis_url.replace(_SYNC_ANALYSIS_PATH, _ASYNC_ANALYSIS_PATH)
                 async_headers = {**headers, "X-Push-Key": push_key or ""}
                 unauthorized_text = "Unauthorized. Please check your push key."
-            success, error_text, exc = await _submit_async_analysis(
+            success, error_text, exc, failure = await _submit_async_analysis(
                 async_url,
                 body,
                 async_headers,
@@ -758,11 +781,18 @@ async def analyze_machine(
                 return _accepted_async_response(payload)
             error_text = error_text or "Could not reach analysis server."
             if machine_auth is not None:
-                # Installer-scheduled runs read the exit code, so a failed submit exits 1.
-                raise MachineAuthError(error_text)
+                # Installer-scheduled runs read the exit code, so a failed submit fails the scan.
+                if failure is None:
+                    raise MachineAuthError(error_text)
+                raise MachineAuthError(error_text, exit_code=route_code(Route.ASYNC_ANALYSIS, failure))
             if raise_on_error:
                 raise RuntimeError(error_text)
-            return _analysis_error_response(payload, error_text, exc)
+            return _analysis_error_response(
+                payload,
+                error_text,
+                exc,
+                exit_code=route_code(Route.ASYNC_ANALYSIS, failure or Failure.CONNECTION),
+            )
 
     if machine_auth is not None:
         # Synchronous analysis has no tenant route. Machine mode never uses the push key,
@@ -771,10 +801,11 @@ async def analyze_machine(
         error_text = SYNC_ANALYSIS_ERROR
         if raise_on_error:
             raise RuntimeError(error_text)
-        return _analysis_error_response(payload, error_text)
+        return _analysis_error_response(payload, error_text, exit_code=ExitCode.MACHINE_SYNC_ANALYSIS)
 
     sync_body: BaseModel = payload
     cli_tenant_route = False
+    route = Route.SYNC_ANALYSIS
     if push_key:
         # Enterprise MDM mode with push key
         # The analysis_url in this case has authentication through push_key (not on api-gateway)
@@ -803,6 +834,8 @@ async def analyze_machine(
         )
         raise SnykTokenError("SNYK_TOKEN environment variable not set")
 
+    error_text = "Could not reach analysis server."
+    last_failure = Failure.CONNECTION
     for attempt in range(max_retries):
         try:
             async with backend_client_session(trace_configs, skip_ssl_verify) as session:
@@ -813,16 +846,35 @@ async def analyze_machine(
                     timeout=aiohttp.ClientTimeout(total=180),
                 ) as response:
                     if firewall_block := await _firewall_block_from_response(response):
-                        return _analysis_error_response(payload, firewall_block)
+                        return _analysis_error_response(
+                            payload, firewall_block, exit_code=route_code(route, Failure.FIREWALL_BLOCK)
+                        )
                     response.raise_for_status()
-                    if response.status == 200:
+                    if response.status != 200:
+                        error_text = f"The analysis server returned an unexpected status: {response.status}"
+                        return _analysis_error_response(
+                            payload, error_text, exit_code=route_code(route, Failure.INVALID_RESPONSE)
+                        )
+                    try:
                         response_data = ScanResponse.model_validate_json(await response.text())
-                        logger.info("Successfully analyzed scan results.")
-                        return response_data
+                    except ValidationError as e:
+                        error_text = f"The analysis server returned an invalid response: {e.error_count()} error(s)"
+                        return _analysis_error_response(
+                            payload, error_text, e, exit_code=route_code(route, Failure.INVALID_RESPONSE)
+                        )
+                    logger.info("Successfully analyzed scan results.")
+                    return response_data
 
-        except TimeoutError as e:
-            logger.warning(f"API timeout while scanning discovered servers (attempt {attempt + 1}/{max_retries}): {e}.")
-            error_text = f"API timeout while scanning discovered servers: {e}"
+        except RETRYABLE_TRANSPORT_EXCEPTIONS as e:
+            last_failure = failure_for_exception(e)
+            if last_failure == Failure.TIMEOUT:
+                logger.warning(
+                    f"API timeout while scanning discovered servers (attempt {attempt + 1}/{max_retries}): {e}."
+                )
+                error_text = f"API timeout while scanning discovered servers: {e}"
+            else:
+                logger.warning(f"Could not reach analysis server (attempt {attempt + 1}/{max_retries}): {e}.")
+                error_text = f"Could not reach analysis server: {e}"
 
         except aiohttp.ClientResponseError as e:
             if e.status == 401:
@@ -842,7 +894,16 @@ async def analyze_machine(
                 error_text = f"Could not reach analysis server: {e.status} - {e.message}"
 
             logger.warning(error_text)
-            return _analysis_error_response(payload, error_text, e)
+            return _analysis_error_response(
+                payload, error_text, e, exit_code=route_code(route, failure_for_status(e.status))
+            )
+
+        except aiohttp.ClientError as e:
+            # Non-transient transport error (e.g. malformed URL): retrying will not help.
+            logger.error(f"Could not reach analysis server: {e}")
+            return _analysis_error_response(
+                payload, f"Could not reach analysis server: {e}", e, exit_code=route_code(route, Failure.CONNECTION)
+            )
 
         except RuntimeError as e:
             logger.warning(f"Network error while uploading (attempt {attempt + 1}/{max_retries}): {e}")
@@ -866,6 +927,7 @@ async def analyze_machine(
     return _analysis_error_response(
         payload,
         f"Tried calling verification api {max_retries} times. Could not reach analysis server. Last error: {error_text}",
+        exit_code=route_code(route, last_failure),
     )
 
 
@@ -873,8 +935,11 @@ def _analysis_error_response(
     request: ScanRequest,
     message: str,
     exception: Exception | None = None,
+    exit_code: int | None = None,
 ) -> ScanResponse:
-    """Return one analysis failure response for every inspected path."""
+    """Return one analysis failure response for every inspected path, and record the exit code if given."""
+    if exit_code is not None:
+        record_fatal(exit_code, message)
     rich.print(f"[bold red]Scan failed: {escape(message)}[/bold red]", file=sys.stderr)
     return ScanResponse(
         scan_path_responses=[

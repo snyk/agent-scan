@@ -529,7 +529,7 @@ The CLI maps error categories to `X001`–`X009`. Check `is_failure`, not merely
 
 ### CI/CD integration
 
-Use `--ci` to exit with code 1 when any risk or unignored operational failure remains:
+Use `--ci` to exit non-zero when any risk or unignored operational failure remains:
 
 ```bash
 uvx snyk-agent-scan@latest \
@@ -544,6 +544,7 @@ uvx snyk-agent-scan@latest \
 | `0` | No remaining risks or operational failures. |
 | `1` | At least one risk or unignored operational failure remains. |
 | `2` | Invalid command-line usage or flag combination. |
+| `20`–`39` | No risks, but the analysis failed (`X007`). The code names the step and cause; see the [exit code reference](exit-codes.md). |
 
 The two ignore mechanisms are intentionally separate:
 

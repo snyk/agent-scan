@@ -24,6 +24,7 @@ from rich.markup import escape
 
 from agent_scan.agents import DiscoveryScope
 from agent_scan.consent import collect_consent
+from agent_scan.exit_codes import ExitCode, current_run, start_run
 from agent_scan.machine_auth import (
     SYNC_ANALYSIS_ERROR,
     MachineAuthError,
@@ -59,7 +60,7 @@ from agent_scan.utils import (
     parse_headers,
     suppress_stdout,
 )
-from agent_scan.verify_api import AgentScanConfig, discovery_base_url, fetch_agent_scan_config
+from agent_scan.verify_api import AgentScanConfig, SnykTokenError, discovery_base_url, fetch_agent_scan_config
 from agent_scan.version import version_info
 
 # Configure logging to suppress all output by default
@@ -67,13 +68,17 @@ logging.getLogger().setLevel(logging.CRITICAL + 1)  # Higher than any standard l
 # Add null handler to prevent "No handler found" warnings
 logging.getLogger().addHandler(logging.NullHandler())
 
-CLI_USAGE_ERROR_EXIT_CODE = 2
+CLI_USAGE_ERROR_EXIT_CODE = ExitCode.USAGE_ERROR
 
 
 class MissingIdentifierError(Exception):
     """Raised when a control server is missing an identifier."""
 
     pass
+
+
+class TokensFileError(Exception):
+    """Raised when the --mcp-oauth-tokens-path file cannot be read."""
 
 
 class _RedactingLogFilter(logging.Filter):
@@ -1187,7 +1192,7 @@ def main():
     try:
         control_servers = parse_control_servers(sys.argv)
     except MissingIdentifierError:
-        sys.exit(1)
+        sys.exit(ExitCode.USAGE_ERROR)
 
     args = parser.parse_args()
 
@@ -1218,15 +1223,28 @@ def main():
         parser.print_help()
         sys.exit(0)
     elif args.command == "inspect":
-        asyncio.run(print_scan_inspect(mode="inspect", args=args))
+        try:
+            asyncio.run(print_scan_inspect(mode="inspect", args=args))
+        except TokensFileError as e:
+            rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}", file=sys.stderr)
+            sys.exit(ExitCode.USAGE_ERROR)
         sys.exit(0)
     elif args.command == "scan" or args.command is None:  # default to scan
+        outcome = start_run()
         try:
             asyncio.run(print_scan_inspect(args=args))
         except MachineAuthError as e:
             # Machine mode never falls back to the push key, so the scan stops here.
             rich.print(f"[bold red]Error:[/bold red] Machine identity: {escape(str(e))}", file=sys.stderr)
-            sys.exit(1)
+            _exit_with(e.exit_code)
+        except SnykTokenError:
+            _exit_with(ExitCode.NO_AUTH)
+        except TokensFileError as e:
+            rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}", file=sys.stderr)
+            _exit_with(ExitCode.USAGE_ERROR)
+        if code := outcome.exit_code():
+            rich.print(f"[bold red]Error:[/bold red] {escape(outcome.message() or '')}", file=sys.stderr)
+            _exit_with(code)
         sys.exit(0)
     elif args.command == "evo":
         asyncio.run(evo(args))
@@ -1241,6 +1259,12 @@ def main():
         rich.print(f"[bold red]Unknown command: {args.command}[/bold red]")
         parser.print_help()
         sys.exit(1)
+
+
+def _exit_with(code: int) -> NoReturn:
+    """Exit a scan with a non-zero code. The installer only reads the code, so print it too."""
+    rich.print(f"[bold red]Exit code {code}. See docs/exit-codes.md.[/bold red]", file=sys.stderr)
+    sys.exit(code)
 
 
 async def evo(args):
@@ -1340,8 +1364,12 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
     scan_skills: bool = hasattr(args, "skills") and args.skills
     tokens: list[TokenAndClientInfo] = []
     if hasattr(args, "mcp_oauth_tokens_path") and args.mcp_oauth_tokens_path:
-        with open(args.mcp_oauth_tokens_path) as f:
-            tokens = TokenAndClientInfoList.model_validate_json(f.read()).root
+        try:
+            with open(args.mcp_oauth_tokens_path) as f:
+                tokens = TokenAndClientInfoList.model_validate_json(f.read()).root
+        except (OSError, UnicodeDecodeError, ValidationError) as e:
+            # Name the error type only: the file holds OAuth tokens.
+            raise TokensFileError(f"Could not read --mcp-oauth-tokens-path ({type(e).__name__}).") from None
 
     inspect_args = InspectArgs(
         timeout=server_timeout,
@@ -1385,7 +1413,7 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
     ):
         # Synchronous analysis has no tenant route, and machine mode never uses the push key,
         # so fail before discovering or inspecting anything.
-        raise MachineAuthError(SYNC_ANALYSIS_ERROR)
+        raise MachineAuthError(SYNC_ANALYSIS_ERROR, exit_code=ExitCode.MACHINE_SYNC_ANALYSIS)
 
     # Looked up once: on Windows with all users the lookup can stall, and the skill upload
     # must use the same homes discovery scanned.
@@ -1557,7 +1585,11 @@ def _handle_ci_exit(
     json_output: bool,
     ignored_failure_codes: set[str] | None = None,
 ) -> None:
-    """In CI mode, exit with code 1 if any risk or runtime failure remains."""
+    """In CI mode, exit non-zero if any risk or runtime failure remains.
+
+    Risks exit 1. Otherwise a failed analysis exits with its own code, and other
+    runtime failures exit 1.
+    """
     if isinstance(result, ScanResponse):
         failure_codes = _collect_response_failure_codes(result)
         has_risks = _has_risks(result)
@@ -1565,9 +1597,17 @@ def _handle_ci_exit(
         failure_codes = _collect_failure_codes(result)
         has_risks = False
     failure_codes -= ignored_failure_codes or set()
+    run = current_run()
+    analysis_code = FAILURE_CATEGORY_TO_CODE["analysis_error"]
+    if run is not None and analysis_code in (ignored_failure_codes or set()):
+        # The user chose to ignore failed analyses.
+        run.fatal = None
     if not has_risks and not failure_codes:
         return
 
+    code: int = ExitCode.UNEXPECTED_ERROR
+    if not has_risks and run is not None and run.fatal is not None and analysis_code in failure_codes:
+        code = run.fatal[0]
     if not json_output:
         reasons = []
         if has_risks:
@@ -1575,10 +1615,10 @@ def _handle_ci_exit(
         if failure_codes:
             reasons.append(f"runtime failure codes: {', '.join(sorted(failure_codes))}")
         rich.print(
-            f"[bold red]CI (--ci): exiting with code 1 ({'; '.join(reasons)}).[/bold red]",
+            f"[bold red]CI (--ci): exiting with code {code} ({'; '.join(reasons)}).[/bold red]",
             file=sys.stderr,
         )
-    sys.exit(1)
+    sys.exit(code)
 
 
 async def print_scan_inspect(mode="scan", args=None):

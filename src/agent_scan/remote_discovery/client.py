@@ -18,7 +18,7 @@ from agent_scan.agents.base import is_own_home
 from agent_scan.machine_auth import TENANT_API_VERSION, AuthRetry, MachineCredential
 from agent_scan.remote_discovery.executor import run_op, to_wire
 from agent_scan.utils import get_readable_home_directories
-from agent_scan.verify_api import RETRYABLE_TRANSPORT_EXCEPTIONS, setup_tcp_connector
+from agent_scan.verify_api import RETRYABLE_TRANSPORT_EXCEPTIONS, _firewall_block_error_id, setup_tcp_connector
 
 logger = logging.getLogger(__name__)
 
@@ -35,11 +35,12 @@ MAX_RESTARTS = 1
 
 
 class RemoteDiscoveryError(Exception):
-    def __init__(self, message: str, reason: str, status: int | None = None) -> None:
+    def __init__(self, message: str, reason: str, status: int | None = None, firewall_block: bool = False) -> None:
         super().__init__(message)
         # Bounded label for scan metadata, e.g. ``http_503``.
         self.reason = reason
         self.status = status
+        self.firewall_block = firewall_block
 
 
 class _Auth:
@@ -118,11 +119,13 @@ async def _post(
                     result.retries += 1
                     continue
                 if response.status not in RETRYABLE_STATUSES or attempt == MAX_RETRIES:
+                    text = await response.text()
                     # Detail only: bounded reason strings, never request content.
                     raise RemoteDiscoveryError(
-                        f"{url} returned {response.status}: {(await response.text())[:300]}",
+                        f"{url} returned {response.status}: {text[:300]}",
                         f"http_{response.status}",
                         response.status,
+                        firewall_block=_firewall_block_error_id(response.status, text) is not None,
                     )
                 retry_after = _retry_after(response.headers.get("Retry-After"))
         except RETRYABLE_TRANSPORT_EXCEPTIONS:

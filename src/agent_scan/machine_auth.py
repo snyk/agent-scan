@@ -22,6 +22,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
+from agent_scan.exit_codes import ExitCode
+
 logger = logging.getLogger(__name__)
 
 # The version the gateway publishes the tenant routes at. It selects the
@@ -43,6 +45,10 @@ SYNC_ANALYSIS_ERROR = (
 
 class MachineAuthError(RuntimeError):
     """Machine identity is configured but cannot be used. The caller fails; it never uses the push key instead."""
+
+    def __init__(self, message: str, exit_code: int = ExitCode.MACHINE_TOKEN_COMMAND_FAILED) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
 
 
 @dataclass(frozen=True)
@@ -203,7 +209,7 @@ def resolve_machine_auth(
     token_command = token_command.strip()
     if not os.path.isabs(token_command):
         # A bare name is looked up in PATH, and on Windows in the current directory too.
-        raise MachineAuthError("The token command must be an absolute path.")
+        raise MachineAuthError("The token command must be an absolute path.", exit_code=ExitCode.USAGE_ERROR)
     base_url = base_url.strip()
     token = fetch_access_token(token_command, base_url)
     return MachineAuth(
