@@ -47,6 +47,9 @@ Unless noted, flags apply to the standalone CLI. When no subcommand is given, `s
 | `help` | Print top-level help |
 | `evo` | Interactive flow: mint a push key, scan, upload to Snyk Evo, and revoke the key |
 | `guard` | Install, uninstall, or show the status of Agent Guard hooks |
+| `version` | Print only the Agent Scan version (for example `0.7.4`) and exit; `--version` does the same |
+
+`version` and `--version` write the bare version to stdout and exit 0, without the banner, a config file, consent checks or network calls, so an installer can compare the binary on disk with its manifest. If the version can't be determined, they print an error to stderr and exit 1. `--version` must be the only argument.
 
 ### Positional arguments
 

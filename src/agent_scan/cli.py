@@ -1005,6 +1005,12 @@ def main():
             f"    --control-identifier serial-123\n"
         ),
     )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        default=False,
+        help="Print the Agent Scan version and exit",
+    )
 
     # Create subparsers for commands
     subparsers = parser.add_subparsers(
@@ -1050,6 +1056,14 @@ def main():
         "help",
         help="Show detailed help information",
         description="Display detailed help information and examples.",
+    )
+
+    # VERSION command
+    subparsers.add_parser(
+        "version",
+        allow_abbrev=False,
+        help="Print the Agent Scan version and exit",
+        description="Print only the Agent Scan version, for installers that compare it with their manifest.",
     )
 
     # EVO command
@@ -1184,7 +1198,7 @@ def main():
 
     # Parse arguments (default to 'scan' if no command provided)
     if (len(sys.argv) == 1 or sys.argv[1] not in subparsers.choices) and (
-        not (len(sys.argv) == 2 and sys.argv[1] == "--help")
+        not (len(sys.argv) == 2 and sys.argv[1] in ("--help", "--version"))
     ):
         sys.argv.insert(1, "scan")
 
@@ -1195,6 +1209,10 @@ def main():
         sys.exit(ExitCode.USAGE_ERROR)
 
     args = parser.parse_args()
+
+    # Before config, consent and the banner: installers parse stdout as the bare version.
+    if args.command == "version" or args.version:
+        _print_version()
 
     # Attach parsed control servers to args
     args.control_servers = control_servers
@@ -1261,6 +1279,15 @@ def main():
         rich.print(f"[bold red]Unknown command: {args.command}[/bold red]")
         parser.print_help()
         sys.exit(1)
+
+
+def _print_version() -> NoReturn:
+    """Print only the version, so installers can compare it with their manifest."""
+    if version_info == "unknown":
+        print("Error: the Agent Scan version is unknown.", file=sys.stderr)
+        sys.exit(ExitCode.UNEXPECTED_ERROR)
+    print(version_info)
+    sys.exit(ExitCode.SUCCESS)
 
 
 def _exit_with(code: int) -> NoReturn:

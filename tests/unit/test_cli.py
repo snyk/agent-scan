@@ -1,10 +1,12 @@
 import argparse
 import json
+import sys
 from argparse import Namespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from agent_scan import cli
 from agent_scan.cli import _handle_ci_exit, _should_show_analysis_results, print_scan_inspect, setup_scan_parser
 from agent_scan.models import InspectedPath, ScanError
 from agent_scan.models.api.v20260710 import (
@@ -522,3 +524,42 @@ def test_scan_ci_message_reports_the_actual_failure_reasons(response, expected_r
     message = capsys.readouterr().err
     assert expected_reason in message
     assert unexpected_reason not in message
+
+
+@pytest.mark.parametrize("argv", [["version"], ["--version"]])
+def test_version_prints_only_the_version(argv, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["agent-scan", *argv])
+    monkeypatch.setattr(cli, "version_info", "1.2.3")
+    with (
+        patch.object(cli, "print_scan_inspect", AsyncMock()) as scan,
+        patch.object(cli, "apply_config_file") as config,
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        cli.main()
+
+    assert excinfo.value.code == 0
+    out, err = capsys.readouterr()
+    assert out == "1.2.3\n"
+    assert err == ""
+    scan.assert_not_called()
+    config.assert_not_called()
+
+
+@pytest.mark.parametrize("argv", [["version"], ["--version"]])
+def test_unknown_version_fails(argv, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["agent-scan", *argv])
+    monkeypatch.setattr(cli, "version_info", "unknown")
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "version is unknown" in err
+
+
+def test_version_flag_after_scan_options_is_rejected(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["agent-scan", "--json", "--version"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 2
