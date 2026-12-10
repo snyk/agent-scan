@@ -122,10 +122,10 @@ def _sync_session(*, status=200, text='{"scan_path_responses": [{"path": "/p"}]}
     return session
 
 
-async def _analyze(session, **kwargs):
+async def _analyze(session, sleep=None, **kwargs):
     with (
         patch("agent_scan.verify_api.aiohttp.ClientSession", return_value=session),
-        patch("agent_scan.verify_api.asyncio.sleep", new_callable=AsyncMock),
+        patch("agent_scan.verify_api.asyncio.sleep", sleep or AsyncMock()),
     ):
         return await analyze_machine(
             inspected_paths=[InspectedPath(path="/p")],
@@ -148,7 +148,6 @@ class TestSyncAnalysis:
             ({"status": 500}, 38),
             ({"text": "not json"}, 39),
             ({"status": 204}, 39),
-            ({"post_error": aiohttp.InvalidURL("bad")}, 30),
         ],
     )
     async def test_failures(self, monkeypatch, session_kwargs, code):
@@ -161,17 +160,47 @@ class TestSyncAnalysis:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("error", "code"),
-        [(aiohttp.ServerDisconnectedError(), 30), (TimeoutError(), 31)],
-        ids=["connection", "timeout"],
+        [
+            (aiohttp.ServerDisconnectedError(), 30),
+            (aiohttp.ClientConnectorError(MagicMock(), ConnectionRefusedError("refused")), 30),
+            (aiohttp.ClientConnectorDNSError(MagicMock(), OSError("no such host")), 30),
+            (aiohttp.ClientOSError(104, "Connection reset by peer"), 30),
+            (aiohttp.ClientPayloadError("truncated body"), 30),
+            (TimeoutError(), 31),
+            (asyncio.TimeoutError(), 31),
+        ],
+        ids=["disconnected", "refused", "dns", "reset", "payload", "timeout", "asyncio_timeout"],
     )
     async def test_transport_errors_retry_then_fail(self, monkeypatch, error, code):
         monkeypatch.delenv("SNYK_TOKEN", raising=False)
         outcome = start_run()
         session = _sync_session(post_error=error)
-        result = await _analyze(session, push_key="pk", max_retries=3)
+        sleep = AsyncMock()
+        result = await _analyze(session, sleep=sleep, push_key="pk", max_retries=3)
         assert session.post.call_count == 3
-        assert "Tried calling verification api 3 times" in result.scan_path_responses[0].error.message
+        # Exponential backoff between attempts, none after the last one.
+        assert [c.args[0] for c in sleep.await_args_list] == [1, 2]
+        error_result = result.scan_path_responses[0].error
+        assert error_result.category == "analysis_error"
+        assert "Tried calling verification api 3 times" in error_result.message
         assert outcome.exit_code() == code
+
+    @pytest.mark.asyncio
+    async def test_non_transient_client_error_is_not_retried(self, monkeypatch):
+        monkeypatch.delenv("SNYK_TOKEN", raising=False)
+        outcome = start_run()
+        session = _sync_session(post_error=aiohttp.InvalidURL("bad"))
+        await _analyze(session, push_key="pk", max_retries=3)
+        assert session.post.call_count == 1
+        assert outcome.exit_code() == 30
+
+    @pytest.mark.asyncio
+    async def test_unexpected_error_still_raises(self, monkeypatch):
+        # Bugs keep their traceback rather than looking like a network failure.
+        monkeypatch.delenv("SNYK_TOKEN", raising=False)
+        start_run()
+        with pytest.raises(ZeroDivisionError):
+            await _analyze(_sync_session(post_error=ZeroDivisionError()), push_key="pk")
 
     @pytest.mark.asyncio
     async def test_connection_error_then_success(self, monkeypatch):

@@ -1,6 +1,8 @@
 """End-to-end tests for complete MCP scanning workflow."""
 
 import json
+import os
+import socket
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -506,6 +508,33 @@ class TestFullScanFlow:
         assert "--ci requires --dangerously-run-mcp-servers" in result.stderr, (
             f"Missing enforcement message. stderr={result.stderr!r}"
         )
+
+    @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
+    def test_unreachable_analysis_server_exits_30_without_traceback(self, agent_scan_cmd):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed_port = sock.getsockname()[1]
+        result = subprocess.run(
+            [
+                *agent_scan_cmd,
+                "scan",
+                "--json",
+                "--dangerously-run-mcp-servers",
+                "tests/mcp_servers/configs_files/math_config.json",
+                "--analysis-url",
+                f"http://127.0.0.1:{closed_port}/hidden/mcp-scan/analysis-machine?version=2026-07-10",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "SNYK_TOKEN": "dummy-e2e"},
+        )
+
+        assert result.returncode == 30, result.stderr
+        assert "Traceback" not in result.stderr
+        assert "Exit code 30" in result.stderr
+        error = json.loads(result.stdout)["scan_path_responses"][0]["error"]
+        assert error["category"] == "analysis_error"
+        assert "Tried calling verification api 3 times" in error["message"]
 
     @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
     def test_inspect_consent_decline_records_user_declined(self, agent_scan_cmd):
