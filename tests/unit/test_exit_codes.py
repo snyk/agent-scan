@@ -27,7 +27,7 @@ from agent_scan.machine_auth import MachineAuthError
 from agent_scan.models.api.v20260710 import ScanPathResponse, ScanResponse
 from agent_scan.models.errors import ScanError
 from agent_scan.models.inspect import InspectedPath
-from agent_scan.pipelines import _discovery_exit_code
+from agent_scan.pipelines import _discovery_exit_code, discover_clients_remotely
 from agent_scan.remote_discovery.client import RemoteDiscoveryError
 from agent_scan.verify_api import AgentScanConfig, SnykTokenError, analyze_machine
 
@@ -161,15 +161,12 @@ class TestSyncAnalysis:
     @pytest.mark.parametrize(
         ("error", "code"),
         [
-            (aiohttp.ServerDisconnectedError(), 30),
             (aiohttp.ClientConnectorError(MagicMock(), ConnectionRefusedError("refused")), 30),
             (aiohttp.ClientConnectorDNSError(MagicMock(), OSError("no such host")), 30),
-            (aiohttp.ClientOSError(104, "Connection reset by peer"), 30),
-            (aiohttp.ClientPayloadError("truncated body"), 30),
             (TimeoutError(), 31),
             (asyncio.TimeoutError(), 31),
         ],
-        ids=["disconnected", "refused", "dns", "reset", "payload", "timeout", "asyncio_timeout"],
+        ids=["refused", "dns", "timeout", "asyncio_timeout"],
     )
     async def test_transport_errors_retry_then_fail(self, monkeypatch, error, code):
         monkeypatch.delenv("SNYK_TOKEN", raising=False)
@@ -186,13 +183,43 @@ class TestSyncAnalysis:
         assert outcome.exit_code() == code
 
     @pytest.mark.asyncio
-    async def test_non_transient_client_error_is_not_retried(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "error",
+        [
+            aiohttp.ServerDisconnectedError(),
+            aiohttp.ClientOSError(104, "Connection reset by peer"),
+            aiohttp.ClientPayloadError("truncated body"),
+            aiohttp.InvalidURL("bad"),
+        ],
+        ids=["disconnected", "reset", "payload", "invalid_url"],
+    )
+    async def test_errors_after_sending_are_not_retried(self, monkeypatch, error):
+        # The backend may have counted the scan already, so a retry could count it twice.
         monkeypatch.delenv("SNYK_TOKEN", raising=False)
         outcome = start_run()
-        session = _sync_session(post_error=aiohttp.InvalidURL("bad"))
+        session = _sync_session(post_error=error)
         await _analyze(session, push_key="pk", max_retries=3)
         assert session.post.call_count == 1
         assert outcome.exit_code() == 30
+
+    @pytest.mark.asyncio
+    async def test_invalid_response_error_does_not_quote_the_response(self, monkeypatch):
+        monkeypatch.delenv("SNYK_TOKEN", raising=False)
+        outcome = start_run()
+        result = await _analyze(_sync_session(text='{"scan_path_responses": "SECRET-VALUE"}'), push_key="pk")
+        assert outcome.exit_code() == 39
+        assert "SECRET-VALUE" not in result.model_dump_json()
+
+    @pytest.mark.asyncio
+    async def test_undecodable_response_is_an_invalid_response(self, monkeypatch):
+        monkeypatch.delenv("SNYK_TOKEN", raising=False)
+        outcome = start_run()
+        session = _sync_session()
+        response = session.post.return_value.__aenter__.return_value
+        response.text = AsyncMock(side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"))
+        result = await _analyze(session, push_key="pk")
+        assert result.scan_path_responses[0].error.category == "analysis_error"
+        assert outcome.exit_code() == 39
 
     @pytest.mark.asyncio
     async def test_unexpected_error_still_raises(self, monkeypatch):
@@ -209,7 +236,9 @@ class TestSyncAnalysis:
         session = _sync_session()
         ok_post = session.post.return_value
         failing_post = MagicMock()
-        failing_post.__aenter__ = AsyncMock(side_effect=aiohttp.ServerDisconnectedError())
+        failing_post.__aenter__ = AsyncMock(
+            side_effect=aiohttp.ClientConnectorError(MagicMock(), ConnectionRefusedError("refused"))
+        )
         failing_post.__aexit__ = AsyncMock(return_value=None)
         session.post = MagicMock(side_effect=[failing_post, ok_post])
         result = await _analyze(session, push_key="pk")
@@ -247,7 +276,7 @@ class TestDiscoveryExitCode:
         [
             (RemoteDiscoveryError("x", "http_401", 401), 42),
             (RemoteDiscoveryError("x", "http_403", 403), 43),
-            (RemoteDiscoveryError("x", "http_403", 403, firewall_block=True), 44),
+            (RemoteDiscoveryError("x", "http_403", 403, firewall_error_id="ref-1"), 44),
             (RemoteDiscoveryError("x", "http_503", 503), 48),
             (RemoteDiscoveryError("too many rounds", "too_many_rounds"), 49),
             (asyncio.TimeoutError(), 41),
@@ -259,6 +288,14 @@ class TestDiscoveryExitCode:
     )
     def test_mapping(self, error, code):
         assert _discovery_exit_code(error) == code
+
+    @pytest.mark.asyncio
+    async def test_firewall_block_message_has_the_error_id(self):
+        error = RemoteDiscoveryError("x", "http_403", 403, firewall_error_id="ref-1")
+        with patch("agent_scan.pipelines.run_remote_discovery", AsyncMock(side_effect=error)):
+            outcome = await discover_clients_remotely(MagicMock(), "https://api.snyk.io", "pk", None)
+        assert outcome.exit_code == 44
+        assert "ref-1" in outcome.exit_message
 
 
 class TestCliExit:
@@ -333,6 +370,23 @@ class TestCiExit:
         record_fatal(38, "server error")
         cli._handle_ci_exit(_failed_analysis(), json_output=True, ignored_failure_codes={"X007"})
         assert outcome.exit_code() == 0
+
+    @pytest.mark.asyncio
+    async def test_ignored_analysis_failure_also_clears_discovery(self):
+        # Nothing was uploaded, so the discovery failure is not the scan's result.
+        outcome = start_run()
+        record_degraded(48, "discovery")
+        record_fatal(38, "server error")
+        cli._handle_ci_exit(_failed_analysis(), json_output=True, ignored_failure_codes={"X007"})
+        assert outcome.exit_code() == 0
+
+    @pytest.mark.asyncio
+    async def test_discovery_failure_kept_when_analysis_succeeded(self):
+        outcome = start_run()
+        record_degraded(48, "discovery")
+        ok = ScanResponse(scan_path_responses=[ScanPathResponse(path="/p")])
+        cli._handle_ci_exit(ok, json_output=True, ignored_failure_codes={"X007"})
+        assert outcome.exit_code() == 48
 
     @pytest.mark.asyncio
     async def test_other_failures_exit_1(self):

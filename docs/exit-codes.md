@@ -2,7 +2,7 @@
 
 The `scan` command's exit code says why a run failed, so schedulers and installers that only read the exit code can tell the causes apart. Earlier versions exited `1` for all of these.
 
-The full error message is always printed to stderr, followed by `Exit code N.`.
+When a backend step or credential failure ends the scan, the error message is printed to stderr, followed by `Exit code N.`. Usage errors and `--ci` exits print their own messages instead. Automation should read the process exit status, not stderr.
 
 ## How a code is built
 
@@ -79,9 +79,10 @@ One run can hit more than one failure. The exit code is picked in this order:
 ## `--ci`
 
 - Risks found: `1`.
-- No risks, but analysis failed (`X007`): the analysis code above, for example `38`.
-- Other unignored [failure codes](failure-codes.md): `1`.
-- `--ignore-failure-codes X007` ignores a failed analysis, so it does not set the exit code either.
+- No risks, and analysis failed (`X007`): the analysis code above, for example `38`, even if other failure codes remain.
+- Other unignored [failure codes](failure-codes.md) with a successful analysis: `1`.
+- `inspect --ci` never analyzes, so its failures exit `1`.
+- `--ignore-failure-codes X007` ignores a failed analysis, so it does not set the exit code either. A remote discovery failure in the same run does not set it, because the scan was not uploaded.
 
 ## Machine-identity runs
 

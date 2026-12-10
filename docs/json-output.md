@@ -542,9 +542,9 @@ uvx snyk-agent-scan@latest \
 | Exit code | Meaning |
 | --- | --- |
 | `0` | No remaining risks or operational failures. |
-| `1` | At least one risk or unignored operational failure remains. |
+| `1` | At least one risk remains, or unignored operational failures remain and the analysis did not fail. |
 | `2` | Invalid command-line usage or flag combination. |
-| `20`–`39` | No risks, but the analysis failed (`X007`). The code names the step and cause; see the [exit code reference](exit-codes.md). |
+| `20`–`39` | No risks, and the analysis failed (`X007`, not ignored). The code names the step and cause; see the [exit code reference](exit-codes.md). |
 
 The two ignore mechanisms are intentionally separate:
 

@@ -201,7 +201,7 @@ Pass `--show-analysis-results` to force synchronous analysis instead, so the sca
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--ci` | boolean | `false` | Exit with code `1` if security risks or operational failures remain. |
+| `--ci` | boolean | `false` | Exit non-zero if security risks or operational failures remain. |
 | `--ignore-risks NAMES` | string | — | Comma-separated [risk names](risks.md) to omit from output and CI evaluation, such as `private_data,suspicious_download_url`. Only valid with `--ci`. |
 | `--ignore-failure-codes CODES` | string | — | Comma-separated [failure codes](failure-codes.md) to omit from CI evaluation, such as `X001,X007`. Errors remain visible in output. Only valid with `--ci`. |
 
@@ -210,8 +210,9 @@ Risk names and failure codes are case-sensitive. Unknown values produce a warnin
 | Code | Meaning |
 | --- | --- |
 | `0` | No remaining risks or operational failures after ignores |
-| `1` | Risks or unignored operational failures remain |
+| `1` | Risks remain, or unignored operational failures remain and the analysis did not fail |
 | `2` | Invalid command-line usage or flag combination |
+| `20`–`39` | `scan` only: no risks, and the analysis failed (`X007`, not ignored). The code names the step and cause; see the [exit code reference](exit-codes.md) |
 
 ## MCP server options
 

@@ -141,6 +141,10 @@ RETRYABLE_TRANSPORT_EXCEPTIONS = (
     aiohttp.ClientPayloadError,
 )
 
+# Sync analysis records usage for every request it runs, so it only retries failures to
+# connect, which happen before the request is sent, and timeouts, as it always has.
+_SYNC_RETRYABLE_EXCEPTIONS = (TimeoutError, asyncio.TimeoutError, aiohttp.ClientConnectorError)
+
 _CONFIG_REQUEST_TIMEOUT = 5
 
 
@@ -259,6 +263,12 @@ async def fetch_agent_scan_config(
                         logger.info("Agent Scan config got 401; retrying with a fresh machine token.")
                         continue
                     if response.status < 500:
+                        if error_id := await _firewall_error_id_from_response(response):
+                            return unavailable(
+                                f"blocked by Snyk's web application firewall; share error ID {error_id} "
+                                "with Snyk support",
+                                Failure.FIREWALL_BLOCK,
+                            )
                         return unavailable(
                             f"Agent Scan config request returned {response.status}",
                             failure_for_status(response.status),
@@ -274,8 +284,8 @@ async def fetch_agent_scan_config(
             last_failure = failure_for_exception(e)
             logger.warning("Agent Scan config request failed (attempt %d/%d): %s", attempt + 1, max_retries, e)
         except aiohttp.ClientError as e:
-            # Non-transient transport error (e.g. malformed URL): retrying will not help.
-            return unavailable(f"Agent Scan config request failed ({e})", Failure.CONNECTION)
+            # Non-transient error (e.g. malformed URL, or a 200 that is not JSON): retrying will not help.
+            return unavailable(f"Agent Scan config request failed ({e})", failure_for_exception(e))
 
         if attempt < max_retries - 1:
             await asyncio.sleep(2**attempt)  # 1s, 2s, ...
@@ -307,18 +317,24 @@ def _firewall_block_error_id(status: int, body: str) -> str | None:
     if start < 0:
         return "unknown"
     raw = body[start + len(_FIREWALL_REFERENCE_MARKER) :].split("<", 1)[0]
-    return html.unescape(raw).strip() or "unknown"
+    # The page comes from outside the backend, so keep the ID short.
+    return html.unescape(raw).strip()[:64] or "unknown"
+
+
+async def _firewall_error_id_from_response(response: aiohttp.ClientResponse) -> str | None:
+    """Error ID if the firewall blocked the request, else None."""
+    if response.status != 403:
+        return None
+    try:
+        body = await response.text(errors="replace")
+    except (aiohttp.ClientError, TimeoutError):
+        return None
+    return _firewall_block_error_id(response.status, body) if isinstance(body, str) else None
 
 
 async def _firewall_block_from_response(response: aiohttp.ClientResponse) -> str | None:
     """If the firewall blocked the request, print why and return a short error, else None."""
-    if response.status != 403:
-        return None
-    try:
-        body = await response.text()
-    except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
-        return None
-    error_id = _firewall_block_error_id(response.status, body) if isinstance(body, str) else None
+    error_id = await _firewall_error_id_from_response(response)
     if error_id is None:
         return None
     rich.print(
@@ -438,7 +454,7 @@ async def _submit_async_analysis(
             # Non-transient transport error (e.g. malformed URL): retrying will not help.
             error_text = f"Could not reach analysis server: {e}"
             logger.error("Async analysis request failed: %s", e)
-            return False, error_text, e, Failure.CONNECTION
+            return False, error_text, e, failure_for_exception(e)
 
         if attempt < max_retries - 1:
             backoff_time = 2**attempt  # 1s, 2s, 4s
@@ -855,17 +871,22 @@ async def analyze_machine(
                         return _analysis_error_response(
                             payload, error_text, exit_code=route_code(route, Failure.INVALID_RESPONSE)
                         )
+                    response_data: ScanResponse | None = None
                     try:
                         response_data = ScanResponse.model_validate_json(await response.text())
                     except ValidationError as e:
                         error_text = f"The analysis server returned an invalid response: {e.error_count()} error(s)"
+                    except UnicodeDecodeError:
+                        error_text = "The analysis server returned an invalid response: the body is not valid text"
+                    if response_data is None:
+                        # Built outside the except: the error and its traceback quote the response.
                         return _analysis_error_response(
-                            payload, error_text, e, exit_code=route_code(route, Failure.INVALID_RESPONSE)
+                            payload, error_text, exit_code=route_code(route, Failure.INVALID_RESPONSE)
                         )
                     logger.info("Successfully analyzed scan results.")
                     return response_data
 
-        except RETRYABLE_TRANSPORT_EXCEPTIONS as e:
+        except _SYNC_RETRYABLE_EXCEPTIONS as e:
             last_failure = failure_for_exception(e)
             if last_failure == Failure.TIMEOUT:
                 logger.warning(
@@ -899,7 +920,8 @@ async def analyze_machine(
             )
 
         except aiohttp.ClientError as e:
-            # Non-transient transport error (e.g. malformed URL): retrying will not help.
+            # The request may have reached the backend (e.g. a dropped connection), or retrying
+            # will not help (e.g. a malformed URL).
             logger.error(f"Could not reach analysis server: {e}")
             return _analysis_error_response(
                 payload, f"Could not reach analysis server: {e}", e, exit_code=route_code(route, Failure.CONNECTION)

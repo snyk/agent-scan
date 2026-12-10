@@ -35,12 +35,15 @@ MAX_RESTARTS = 1
 
 
 class RemoteDiscoveryError(Exception):
-    def __init__(self, message: str, reason: str, status: int | None = None, firewall_block: bool = False) -> None:
+    def __init__(
+        self, message: str, reason: str, status: int | None = None, firewall_error_id: str | None = None
+    ) -> None:
         super().__init__(message)
         # Bounded label for scan metadata, e.g. ``http_503``.
         self.reason = reason
         self.status = status
-        self.firewall_block = firewall_block
+        # Set when the firewall blocked the request; for support, not for metadata.
+        self.firewall_error_id = firewall_error_id
 
 
 class _Auth:
@@ -119,13 +122,14 @@ async def _post(
                     result.retries += 1
                     continue
                 if response.status not in RETRYABLE_STATUSES or attempt == MAX_RETRIES:
-                    text = await response.text()
+                    # Lenient decoding: an unreadable body must not lose the status.
+                    text = await response.text(errors="replace")
                     # Detail only: bounded reason strings, never request content.
                     raise RemoteDiscoveryError(
                         f"{url} returned {response.status}: {text[:300]}",
                         f"http_{response.status}",
                         response.status,
-                        firewall_block=_firewall_block_error_id(response.status, text) is not None,
+                        firewall_error_id=_firewall_block_error_id(response.status, text),
                     )
                 retry_after = _retry_after(response.headers.get("Retry-After"))
         except RETRYABLE_TRANSPORT_EXCEPTIONS:

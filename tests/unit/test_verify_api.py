@@ -1106,6 +1106,36 @@ class TestFetchAgentScanConfig:
         )
         assert session.get.call_args[1]["headers"] == {"Authorization": "Bearer machine-token"}
 
+    @staticmethod
+    async def _machine_config_error(session) -> MachineAuthError:
+        machine_auth = MachineCredential(MachineAuth("https://api.example.io/", "tenant-1", "machine-token"))
+        with patch("agent_scan.verify_api.aiohttp.ClientSession", return_value=session):
+            with pytest.raises(MachineAuthError) as raised:
+                await fetch_agent_scan_config(TestFetchAgentScanConfig._ANALYSIS_URL, None, machine_auth=machine_auth)
+        return raised.value
+
+    @pytest.mark.asyncio
+    async def test_machine_auth_non_json_200_is_an_invalid_response(self):
+        session = _make_get_session(status=200)
+        response = session.get.return_value.__aenter__.return_value
+        response.json = AsyncMock(side_effect=aiohttp.ContentTypeError(MagicMock(), (), status=200))
+        error = await self._machine_config_error(session)
+        assert error.exit_code == 19
+        assert session.get.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "code"),
+        [(FIREWALL_DENY_PAGE, 14), ('{"detail": "forbidden"}', 13)],
+        ids=["firewall", "denied"],
+    )
+    async def test_machine_auth_403_tells_firewall_blocks_apart(self, body, code):
+        session = _make_get_session(status=403)
+        session.get.return_value.__aenter__.return_value.text = AsyncMock(return_value=body)
+        error = await self._machine_config_error(session)
+        assert error.exit_code == code
+        assert (FIREWALL_ERROR_ID in str(error)) is (code == 14)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "session_kwargs",

@@ -1599,9 +1599,10 @@ def _handle_ci_exit(
     failure_codes -= ignored_failure_codes or set()
     run = current_run()
     analysis_code = FAILURE_CATEGORY_TO_CODE["analysis_error"]
-    if run is not None and analysis_code in (ignored_failure_codes or set()):
-        # The user chose to ignore failed analyses.
-        run.fatal = None
+    if run is not None and run.fatal is not None and analysis_code in (ignored_failure_codes or set()):
+        # The user chose to ignore failed analyses. The upload failed, so a discovery
+        # failure must not set the code either.
+        run.fatal = run.degraded = None
     if not has_risks and not failure_codes:
         return
 
