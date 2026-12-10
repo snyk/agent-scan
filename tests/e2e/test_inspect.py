@@ -781,7 +781,7 @@ class TestInspectBehaviorContract:
             text=True,
         )
 
-        assert result.returncode == 1
+        assert result.returncode == 2
         assert "missing a --control-identifier" in result.stdout
 
     @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
@@ -821,4 +821,5 @@ class TestInspectBehaviorContract:
             str(config),
         )
 
-        assert result.returncode == 1
+        assert result.returncode == 2
+        assert "Could not read --mcp-oauth-tokens-path" in result.stderr

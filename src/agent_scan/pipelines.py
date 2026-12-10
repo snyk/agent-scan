@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_scan.agents import DISCOVERERS, DiscoveryScope, find_discoverers
 from agent_scan.direct_scanner import direct_scan_to_server_config, is_direct_scan
+from agent_scan.exit_codes import Failure, Route, failure_for_exception, failure_for_status, record_degraded, route_code
 from agent_scan.inspect import (
     get_mcp_config_per_client,
     inspect_client,
@@ -232,6 +233,9 @@ class RemoteOutcome:
     supported_agents: list[str] = field(default_factory=list)
     # The backend hit a limit; ``discovered`` holds what it found before that.
     partial: bool = False
+    # Set with ``failure_reason`` when the failure has an exit code.
+    exit_code: int | None = None
+    exit_message: str | None = None
 
 
 @signature_verification_run()
@@ -266,7 +270,14 @@ async def discover_clients_remotely(
         clients_to_inspect = await run_signature_checks(build_clients, remote.found)
     except Exception as e:
         logger.warning("Remote discovery failed (%s: %s).", type(e).__name__, e)
-        return RemoteOutcome(None, _fallback_reason(e))
+        reason = _fallback_reason(e)
+        message = f"Remote discovery failed ({reason})"
+        if isinstance(e, RemoteDiscoveryError) and e.firewall_error_id:
+            message = (
+                "Remote discovery was blocked by Snyk's web application firewall. "
+                f"Please contact Snyk support and share this error ID: {e.firewall_error_id}"
+            )
+        return RemoteOutcome(None, reason, exit_code=_discovery_exit_code(e), exit_message=message)
     if remote.partial:
         logger.warning("Remote discovery returned a partial result.")
     logger.info(
@@ -341,6 +352,11 @@ async def discover_clients(
     if mode == "on":
         outcome = await run_remote
         if outcome.discovered is None:
+            if outcome.exit_code is not None:
+                # The scan still uploads, with only the local-only pieces.
+                record_degraded(
+                    outcome.exit_code, outcome.exit_message or f"Remote discovery failed ({outcome.failure_reason})"
+                )
             local_only: list[ClientToInspect] = []
             await _merge_local_only(local_only, homes, inspect_args.discovery_scope)
             usernames = _scanned_usernames(local_only, inspect_args, [u for _path, u in homes])
@@ -380,6 +396,23 @@ async def discover_clients(
     if parity["comparison"] == "different":
         logger.warning("Shadow remote discovery differs from local discovery.")
     return discovered, {**metadata, "remote": counts(remote_clients), **parity}
+
+
+def _discovery_exit_code(error: Exception) -> int | None:
+    """Exit code for a failed remote discovery, or None for an unexpected error."""
+    if isinstance(error, MachineAuthError):
+        return error.exit_code
+    route = Route.DISCOVERY
+    if isinstance(error, RemoteDiscoveryError):
+        if error.firewall_error_id:
+            return route_code(route, Failure.FIREWALL_BLOCK)
+        if error.status is not None:
+            return route_code(route, failure_for_status(error.status))
+        # A reply with a bad shape, or a session that never finished.
+        return route_code(route, Failure.INVALID_RESPONSE)
+    if isinstance(error, asyncio.TimeoutError | aiohttp.ClientError | KeyError | TypeError | ValueError):
+        return route_code(route, failure_for_exception(error))
+    return None
 
 
 def _fallback_reason(error: Exception) -> str:

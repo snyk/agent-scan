@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from agent_scan.cli import run_scan
+from agent_scan.exit_codes import start_run
 from agent_scan.machine_auth import MachineAuth, MachineAuthError
 from agent_scan.models import ClientToInspect, InspectedPath, ScanResponse
 from agent_scan.pipelines import RemoteOutcome
@@ -142,10 +143,12 @@ async def test_shadow_uses_local_and_reports_diff():
 @pytest.mark.asyncio
 async def test_shadow_remote_failure_keeps_local():
     config = AgentScanConfig(remote_discovery_mode="shadow")
+    run = start_run()
     _fetch, _remote, _local, inspect, analyze = await _run(
-        _push_key_scan_args(), config, remote_result=RemoteOutcome(None, "http_503")
+        _push_key_scan_args(), config, remote_result=RemoteOutcome(None, "http_503", exit_code=48)
     )
 
+    assert run.exit_code() == 0
     assert _inspected(inspect) == ["local"]
     assert _discovery(analyze) == {
         "mode": "shadow",

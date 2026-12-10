@@ -47,6 +47,9 @@ Unless noted, flags apply to the standalone CLI. When no subcommand is given, `s
 | `help` | Print top-level help |
 | `evo` | Interactive flow: mint a push key, scan, upload to Snyk Evo, and revoke the key |
 | `guard` | Install, uninstall, or show the status of Agent Guard hooks |
+| `version` | Print only the Agent Scan version (for example `0.7.4`) and exit; `--version` does the same |
+
+`version` and `--version` write the bare version to stdout and exit 0, without the banner, a config file, consent checks or network calls, so an installer can compare the binary on disk with its manifest. If the version can't be determined, they print an error to stderr and exit 1. `--version` must be the only argument.
 
 ### Positional arguments
 
@@ -123,10 +126,10 @@ The ADS installer passes these in the scheduled scan's config file (`token_comma
 
 Machine mode needs both values:
 
-- **Both set (machine mode):** the scan runs the token command at the start, and again right before the asynchronous analysis submit so a long scan does not send an expired token. It calls the tenant routes on the `--analysis-url` API with `Authorization: Bearer <token>` and no push key: the Agent Scan config (`/hidden/tenants/{tenant_id}/agent-scan/config`), asynchronous analysis (`.../agent-scan/async/analysis`) and backend-driven discovery (`.../coding-agent-discovery/sessions`), at version `2024-10-15`. Without `--machine-id`, the scan identifies the machine by its hostname. The scan fails with an error and exit code 1 when the token command is not an absolute path or fails (non-zero exit, timeout, no single token on stdout), when the tenant config cannot be read, or when the analysis submit fails. The error never includes the token command's output. It never falls back to the push key.
+- **Both set (machine mode):** the scan runs the token command at the start, and again right before the asynchronous analysis submit so a long scan does not send an expired token. It calls the tenant routes on the `--analysis-url` API with `Authorization: Bearer <token>` and no push key: the Agent Scan config (`/hidden/tenants/{tenant_id}/agent-scan/config`), asynchronous analysis (`.../agent-scan/async/analysis`) and backend-driven discovery (`.../coding-agent-discovery/sessions`), at version `2024-10-15`. Without `--machine-id`, the scan identifies the machine by its hostname. The scan fails with an error when the token command is not an absolute path (exit code 2) or fails (non-zero exit, timeout, no single token on stdout; exit code 101), when the tenant config cannot be read (`1x`), or when the analysis submit fails (`2x`). See the [exit code reference](exit-codes.md). The error never includes the token command's output. It never falls back to the push key.
 - **One or neither set (push-key mode):** the scan behaves exactly as without these flags. With only one set, it prints a warning first.
 
-Synchronous analysis (the tenant config turns asynchronous analysis off, or `--show-analysis-results` / `--ci` asks for results) has no tenant route. In machine mode the scan fails with an error and exit code 1 right after reading the tenant config, before scanning, and never uses the push key. A machine-mode scan is unattended, like a push-key scan, so it never prompts for consent. The token is never logged or put on a command line. `evo` ignores these flags. A `base_url` key or `--base-url` flag, written by earlier installers, is accepted and ignored.
+Synchronous analysis (the tenant config turns asynchronous analysis off, or `--show-analysis-results` / `--ci` asks for results) has no tenant route. In machine mode the scan fails with an error and exit code 102 right after reading the tenant config, before scanning, and never uses the push key. A machine-mode scan is unattended, like a push-key scan, so it never prompts for consent. The token is never logged or put on a command line. `evo` ignores these flags. A `base_url` key or `--base-url` flag, written by earlier installers, is accepted and ignored.
 
 ### Control server (enterprise upload, on deprecation path)
 
@@ -201,7 +204,7 @@ Pass `--show-analysis-results` to force synchronous analysis instead, so the sca
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--ci` | boolean | `false` | Exit with code `1` if security risks or operational failures remain. |
+| `--ci` | boolean | `false` | Exit non-zero if security risks or operational failures remain. |
 | `--ignore-risks NAMES` | string | — | Comma-separated [risk names](risks.md) to omit from output and CI evaluation, such as `private_data,suspicious_download_url`. Only valid with `--ci`. |
 | `--ignore-failure-codes CODES` | string | — | Comma-separated [failure codes](failure-codes.md) to omit from CI evaluation, such as `X001,X007`. Errors remain visible in output. Only valid with `--ci`. |
 
@@ -210,9 +213,9 @@ Risk names and failure codes are case-sensitive. Unknown values produce a warnin
 | Code | Meaning |
 | --- | --- |
 | `0` | No remaining risks or operational failures after ignores |
-| `1` | Risks or unignored operational failures remain |
+| `1` | Risks remain, or unignored operational failures remain and the analysis did not fail |
 | `2` | Invalid command-line usage or flag combination |
-
+| `30`–`39` | `scan` only: no risks, and the analysis failed (`X007`, not ignored). The code names the cause; see the [exit code reference](exit-codes.md) |
 ## MCP server options
 
 These options apply to `scan`, `inspect`, and `evo` in both CLI versions.
