@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_scan.agents import DISCOVERERS, DiscoveryScope, find_discoverers
 from agent_scan.direct_scanner import direct_scan_to_server_config, is_direct_scan
-from agent_scan.exit_codes import Failure, Route, failure_for_exception, failure_for_status, route_code
+from agent_scan.exit_codes import Failure, Route, failure_for_exception, failure_for_status, record_degraded, route_code
 from agent_scan.inspect import (
     get_mcp_config_per_client,
     inspect_client,
@@ -352,11 +352,11 @@ async def discover_clients(
     if mode == "on":
         outcome = await run_remote
         if outcome.discovered is None:
-            # The scan still uploads with the local-only pieces, so the exit code stays 0.
-            logger.warning(
-                "%s; using local-only discovery.",
-                outcome.exit_message or f"Remote discovery failed ({outcome.failure_reason})",
-            )
+            if outcome.exit_code is not None:
+                # The scan still uploads, with only the local-only pieces.
+                record_degraded(
+                    outcome.exit_code, outcome.exit_message or f"Remote discovery failed ({outcome.failure_reason})"
+                )
             local_only: list[ClientToInspect] = []
             await _merge_local_only(local_only, homes, inspect_args.discovery_scope)
             usernames = _scanned_usernames(local_only, inspect_args, [u for _path, u in homes])

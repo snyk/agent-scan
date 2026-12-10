@@ -18,6 +18,7 @@ from agent_scan.exit_codes import (
     current_run,
     failure_for_exception,
     failure_for_status,
+    record_degraded,
     record_fatal,
     route_code,
     start_run,
@@ -91,9 +92,12 @@ class TestRunOutcome:
         assert current_run() is None
 
     @pytest.mark.asyncio
-    async def test_the_first_fatal_wins(self):
+    async def test_fatal_beats_degraded_and_the_first_one_wins(self):
         outcome = start_run()
         assert outcome.exit_code() == 0
+        record_degraded(41, "discovery")
+        assert (outcome.exit_code(), outcome.message()) == (41, "discovery")
+        record_degraded(48, "later")
         record_fatal(28, "analysis")
         record_fatal(20, "later")
         assert (outcome.exit_code(), outcome.message()) == (28, "analysis")
@@ -308,6 +312,7 @@ class TestCliExit:
 
     def test_recorded_fatal_sets_the_exit_code(self, monkeypatch, capsys):
         def scan(args):
+            record_degraded(48, "Remote discovery failed (http_503)")
             record_fatal(28, "Could not reach analysis server: 503")
 
         assert self._main(monkeypatch, scan) == 28
@@ -315,6 +320,12 @@ class TestCliExit:
         # The analysis failure printed its own message when it happened.
         assert "Could not reach analysis server" not in err
         assert "Exit code 28" in err
+
+    def test_degraded_alone_sets_the_exit_code(self, monkeypatch, capsys):
+        assert self._main(monkeypatch, lambda args: record_degraded(48, "Remote discovery failed")) == 48
+        err = " ".join(capsys.readouterr().err.split())
+        assert "Error: Remote discovery failed" in err
+        assert "Exit code 48" in err
 
     def test_clean_scan_exits_0(self, monkeypatch):
         assert self._main(monkeypatch, None) == 0
@@ -366,6 +377,32 @@ class TestCiExit:
         record_fatal(38, "server error")
         cli._handle_ci_exit(_failed_analysis(), json_output=True, ignored_failure_codes={"X007"})
         assert outcome.exit_code() == 0
+
+    @pytest.mark.asyncio
+    async def test_ignored_analysis_failure_also_clears_discovery(self):
+        # Nothing was uploaded, so the discovery failure is not the scan's result.
+        outcome = start_run()
+        record_degraded(48, "discovery")
+        record_fatal(38, "server error")
+        cli._handle_ci_exit(_failed_analysis(), json_output=True, ignored_failure_codes={"X007"})
+        assert outcome.exit_code() == 0
+
+    @pytest.mark.asyncio
+    async def test_discovery_failure_does_not_fail_a_clean_run(self):
+        # It has no failure code, so --ignore-failure-codes could not silence it.
+        outcome = start_run()
+        record_degraded(48, "discovery")
+        cli._handle_ci_exit(ScanResponse(scan_path_responses=[ScanPathResponse(path="/p")]), json_output=True)
+        assert outcome.exit_code() == 0
+
+    @pytest.mark.asyncio
+    async def test_discovery_failure_does_not_replace_the_analysis_code(self):
+        start_run()
+        record_degraded(48, "discovery")
+        record_fatal(38, "server error")
+        with pytest.raises(SystemExit) as excinfo:
+            cli._handle_ci_exit(_failed_analysis(), json_output=True)
+        assert excinfo.value.code == 38
 
     @pytest.mark.asyncio
     async def test_other_failures_exit_1(self):

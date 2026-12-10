@@ -1243,7 +1243,9 @@ def main():
             rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}", file=sys.stderr)
             _exit_with(ExitCode.USAGE_ERROR)
         if code := outcome.exit_code():
-            # The failure already printed its message.
+            if outcome.fatal is None:
+                # A failed analysis already printed its message.
+                rich.print(f"[bold red]Error:[/bold red] {escape(outcome.message() or '')}", file=sys.stderr)
             _exit_with(code)
         sys.exit(0)
     elif args.command == "evo":
@@ -1588,7 +1590,7 @@ def _handle_ci_exit(
     """In CI mode, exit non-zero if any risk or runtime failure remains.
 
     Risks exit 1. Otherwise a failed analysis exits with its own code, and other
-    runtime failures exit 1.
+    runtime failures exit 1. Nothing else sets the code, so a clean run exits 0.
     """
     if isinstance(result, ScanResponse):
         failure_codes = _collect_response_failure_codes(result)
@@ -1599,15 +1601,17 @@ def _handle_ci_exit(
     failure_codes -= ignored_failure_codes or set()
     run = current_run()
     analysis_code = FAILURE_CATEGORY_TO_CODE["analysis_error"]
-    if run is not None and run.fatal is not None and analysis_code in (ignored_failure_codes or set()):
-        # The user chose to ignore failed analyses.
-        run.fatal = None
+    fatal = run.fatal if run is not None else None
+    if run is not None:
+        # CI gates on risks and failure codes, which --ignore-failure-codes can silence.
+        # A remote discovery fallback has no failure code, so it must not fail CI.
+        run.fatal = run.degraded = None
     if not has_risks and not failure_codes:
         return
 
     code: int = ExitCode.UNEXPECTED_ERROR
-    if not has_risks and run is not None and run.fatal is not None and analysis_code in failure_codes:
-        code = run.fatal[0]
+    if not has_risks and fatal is not None and analysis_code in failure_codes:
+        code = fatal[0]
     if not json_output:
         reasons = []
         if has_risks:

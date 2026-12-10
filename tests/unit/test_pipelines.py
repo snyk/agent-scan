@@ -455,8 +455,7 @@ async def test_on_mode_backend_failure_keeps_local_only_sources(tmp_path):
     assert [(c.name, c.username, list(c.mcp_configs)) for c in clients] == [("vscode", "alice", ["/ext.js"])]
     assert metadata["remote_error_reason"] == "http_503"
     assert metadata["remote"]["mcp_configs"] == 1
-    # The scan still uploads, so the fallback does not change the exit code.
-    assert run.exit_code() == 0
+    assert run.exit_code() == 48
 
 
 @pytest.mark.asyncio

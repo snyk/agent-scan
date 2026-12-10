@@ -93,19 +93,22 @@ def failure_for_exception(error: BaseException) -> Failure:
 
 @dataclass
 class RunOutcome:
-    """The failure of one scan run that picks its exit code.
+    """The failures of one scan run that pick its exit code.
 
-    ``fatal`` stopped the scan from reaching the backend. The first one is kept.
-    A failure the scan recovers from, like a remote discovery fallback, is not recorded.
+    ``fatal`` stopped the scan from reaching the backend. ``degraded`` let it
+    reach the backend with less data. The first of each is kept.
     """
 
     fatal: tuple[int, str] | None = None
+    degraded: tuple[int, str] | None = None
 
     def exit_code(self) -> int:
-        return self.fatal[0] if self.fatal else ExitCode.SUCCESS
+        failure = self.fatal or self.degraded
+        return failure[0] if failure else ExitCode.SUCCESS
 
     def message(self) -> str | None:
-        return self.fatal[1] if self.fatal else None
+        failure = self.fatal or self.degraded
+        return failure[1] if failure else None
 
 
 # A mutable holder: asyncio.run copies the context, so the caller sees what the scan records.
@@ -127,3 +130,9 @@ def record_fatal(code: int, message: str) -> None:
     outcome = _outcome.get()
     if outcome is not None and outcome.fatal is None:
         outcome.fatal = (code, message)
+
+
+def record_degraded(code: int, message: str) -> None:
+    outcome = _outcome.get()
+    if outcome is not None and outcome.degraded is None:
+        outcome.degraded = (code, message)
