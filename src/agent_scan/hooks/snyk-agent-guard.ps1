@@ -93,6 +93,11 @@ function FailOpen([string]$reason = "") {
     exit 0
 }
 
+# Windows PowerShell 5.1 (.NET Framework) throws on a path with characters such as " < > |,
+# which under "Stop" would end the hook with exit 1 (a deny in Copilot) instead of failing open.
+function Test-RootedPath([string]$path) { try { [System.IO.Path]::IsPathRooted($path) } catch { $false } }
+function Test-ExistingFile([string]$path) { try { Test-Path -LiteralPath $path -PathType Leaf } catch { $false } }
+
 # Runs `<command> token --base-url <base url>` for at most $timeoutSeconds and returns the
 # access token it prints. Throws with a fixed reason when the command cannot start, fails, does
 # not finish in time or prints anything other than one token. The token only ever travels
@@ -209,7 +214,7 @@ if ($machineIdentity) {
     # Machine identity needs ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID.
     if (-not $TenantId) { FailOpen }
     # A bare name would be looked up in PATH and the current directory.
-    if (-not [System.IO.Path]::IsPathRooted($TokenCommand)) { FailOpen }
+    if (-not (Test-RootedPath $TokenCommand)) { FailOpen }
     # One from a parameter or the environment must also be fully qualified (IsPathRooted accepts a
     # drive-relative C:name, which resolves against the working directory) and an existing file.
     # The file is trusted.
@@ -219,7 +224,7 @@ if ($machineIdentity) {
         } else {
             $TokenCommand.StartsWith('/')
         }
-        if (-not $qualified -or -not (Test-Path -LiteralPath $TokenCommand -PathType Leaf)) { FailOpen }
+        if (-not $qualified -or -not (Test-ExistingFile $TokenCommand)) { FailOpen }
     }
     # Tenant ids are UUIDs; one that would need escaping in the URL path is refused.
     if ($TenantId -notmatch '^[A-Za-z0-9._~-]+$') { FailOpen }

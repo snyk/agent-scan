@@ -80,6 +80,9 @@ $Values = @{
     ADS_TOKEN_COMMAND = Resolve-Value "ADS_TOKEN_COMMAND" $TokenCommand $env:ADS_TOKEN_COMMAND
     TENANT_ID = Resolve-Value "TENANT_ID" $TenantId $env:TENANT_ID
 }
+# Windows PowerShell 5.1 (.NET Framework) throws on a path with characters such as " < > |,
+# which under "Stop" would end discovery with exit 1 instead of skipping it.
+function Test-ExistingFile([string]$path) { try { Test-Path -LiteralPath $path -PathType Leaf } catch { $false } }
 # Fully qualified only: IsPathRooted would also accept a drive-relative C:name, which resolves
 # against the working directory.
 function Test-FullyQualified([string]$path) {
@@ -99,7 +102,7 @@ if (-not $Config.ContainsKey("PUSH_KEY") -and -not $Values["PUSH_KEY"] -and -not
 # As in snyk-agent-guard.ps1, a token command from a parameter or the environment that would be
 # used (no push key) must be the fully qualified path of an existing file, because it gets run.
 if (-not $Values["PUSH_KEY"] -and $token -and -not $Config.ContainsKey("ADS_TOKEN_COMMAND") -and
-    (-not (Test-FullyQualified $token) -or -not (Test-Path -LiteralPath $token -PathType Leaf))) { exit 0 }
+    (-not (Test-FullyQualified $token) -or -not (Test-ExistingFile $token))) { exit 0 }
 # A push key wins (see snyk-agent-guard.ps1), so only the auth in use is handed on.
 if ($Values["PUSH_KEY"]) {
     $Values["ADS_TOKEN_COMMAND"] = ""
@@ -119,7 +122,7 @@ if (-not $env:MACHINE_ID) { exit 0 }
 
 $cmd = $Values["AGENT_SCAN_COMMAND"]
 if (-not $cmd) { exit 0 }
-if (-not (Test-FullyQualified $cmd) -or -not (Test-Path -LiteralPath $cmd -PathType Leaf)) {
+if (-not (Test-FullyQualified $cmd) -or -not (Test-ExistingFile $cmd)) {
     [Console]::Error.WriteLine("snyk-agent-guard: AGENT_SCAN_COMMAND must be the absolute path of an executable file; session-start discovery skipped")
     exit 0
 }

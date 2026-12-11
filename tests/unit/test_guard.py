@@ -4639,6 +4639,8 @@ class TestPowerShellDiscoveryHookScript:
             pytest.param("C:snyk-agent-scan.cmd", id="drive-relative"),
             pytest.param("{stub} arg1", id="arguments"),
             pytest.param("& '{stub}'", id="expression"),
+            # Windows PowerShell 5.1 throws on such a path; that must skip discovery, not fail it.
+            pytest.param("C:\\tools\\snyk|agent-scan.exe", id="illegal-character"),
         ],
     )
     def test_command_other_than_an_absolute_file_is_never_run(self, tmp_path, command):
@@ -10449,12 +10451,14 @@ class TestPowerShellHookScriptMachineIdentity:
         env.update({k: v for k, v in overrides.items() if v is not None})
         return env
 
-    def _run(self, tmp_path: Path, config: dict[str, str], client: str = "claude-code", env: dict | None = None):
+    def _run(self, tmp_path: Path, config: dict[str, str] | None, client: str = "claude-code", env: dict | None = None):
+        """Run the forwarder with ``config`` as its configuration file, or with none for ``None``."""
         hooks_dir = tmp_path / "hooks"
         hooks_dir.mkdir(exist_ok=True)
         script = hooks_dir / "snyk-agent-guard.ps1"
         shutil.copyfile(_get_script_path("snyk-agent-guard.ps1"), script)
-        (hooks_dir / guard_module.GUARD_CONFIG_NAME).write_bytes(guard_module._render_guard_config(config))
+        if config is not None:
+            (hooks_dir / guard_module.GUARD_CONFIG_NAME).write_bytes(guard_module._render_guard_config(config))
         return subprocess.run(
             [self._ps_cmd(), "-NoProfile", "-File", str(script), "-Client", client],
             input='{"hook_event_name":"PreToolUse","session_id":"s1"}',
@@ -10560,6 +10564,27 @@ class TestPowerShellHookScriptMachineIdentity:
         assert _HookHandler.last_request is None
         assert result.stdout == ""  # Cursor gets nothing on stdout
         assert "token command could not run" in result.stderr
+
+    # Windows PowerShell 5.1 throws on a path with such a character (IsPathRooted, Test-Path);
+    # uncaught under "Stop" that would exit 1, which Copilot treats as a deny.
+    _ILLEGAL_TOKEN_COMMAND = "C:\\tools\\to|ken.exe"
+
+    def test_token_command_with_an_illegal_path_character_in_the_config_fails_open(self, hook_server, tmp_path):
+        result = self._run(tmp_path, self._machine_config(hook_server, self._ILLEGAL_TOKEN_COMMAND), client="cursor")
+
+        _assert_generic_fail_open(result)
+        assert _HookHandler.last_request is None
+
+    def test_token_command_with_an_illegal_path_character_in_the_environment_fails_open(self, tmp_path):
+        env = self._env(
+            ADS_TOKEN_COMMAND=self._ILLEGAL_TOKEN_COMMAND,
+            REMOTE_HOOKS_BASE_URL="https://api.snyk.io",
+            TENANT_ID="tenant-1",
+            MACHINE_ID="machine-42",
+        )
+        result = self._run(tmp_path, None, client="cursor", env=env)
+
+        _assert_generic_fail_open(result)
 
     def test_relative_token_command_is_refused(self, hook_server, tmp_path):
         _fake_ps_token_command(tmp_path)
