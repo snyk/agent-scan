@@ -10445,6 +10445,10 @@ class TestConfigFileHookDetection:
             _CONF_PS_CMD,
             _CONF_PS_DISCOVER_CMD,
             _CONF_ENV_MODE_CMD,
+            # Since #588 Windows commands start `powershell -NoProfile -File`.
+            "powershell -NoProfile -File 'C:\\Users\\u\\.claude\\hooks\\snyk-agent-guard.ps1' -Client claude-code",
+            "powershell -NoProfile -File 'C:\\Users\\u\\.claude\\hooks\\snyk-agent-guard-discover.ps1' "
+            "-Client claude-code -Scope servers",
             "bash /opt/hooks/snyk-agent-guard.sh --client codex",
             'bash "/opt/my hooks/snyk-agent-guard.sh" --client codex',
             "bash 'C:/Users/o'\"'\"'brien/.codex/hooks/snyk-agent-guard.sh' --client codex",
@@ -10612,3 +10616,18 @@ class TestRestoreHookScript:
 
         assert main_script.read_bytes() == b"later forwarder"
         assert discover_script.read_bytes() == b"later discover"
+
+    def test_failure_after_config_write_keeps_new_scripts(self, tmp_path):
+        # Once the agent config is written its hooks run this version's scripts, so a failure in
+        # the steps after it (backup cleanup, policy hardening) must not put the old ones back.
+        config, main_script, discover_script = self._install_over_later_version(
+            tmp_path,
+            patch(f"{_G}._send_test_event", return_value=_TEST_EVENT_SENT),
+            patch(f"{_G}._finish_client_config", side_effect=KeyboardInterrupt),
+            expect=KeyboardInterrupt,
+        )
+
+        bundled = Path(guard_module.__file__).parent / "hooks"
+        assert main_script.read_bytes() == (bundled / main_script.name).read_bytes()
+        assert discover_script.read_bytes() == (bundled / discover_script.name).read_bytes()
+        assert _CONF_POSIX_CMD not in config.read_text()

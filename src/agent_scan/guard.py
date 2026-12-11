@@ -75,14 +75,14 @@ DEFAULT_REMOTE_URL = "https://api.snyk.io"
 #
 # Later versions keep the values in GUARD_CONFIG_NAME next to the scripts and write commands
 # without them: `bash '<dir>/snyk-agent-guard.sh' --client <client>` or
-# `powershell -File '<dir>\snyk-agent-guard.ps1' -Client <client>` (and the same for the discover
+# `powershell [-NoProfile] -File '<dir>\snyk-agent-guard.ps1' -Client <client>` (and the same for the discover
 # script). The last alternative matches that shape, so this version stays a safe rollback target:
 # install replaces those hooks instead of adding a second set, status reports them, and uninstall
 # removes them instead of deleting the scripts they run.
 _DETECTION_RE = re.compile(
     r"(?:PUSH_KEY|ADS_TOKEN_COMMAND)=.*snyk-agent-guard"
     r"|snyk-agent-guard.*-(?:PushKey|TokenCommand)\b"
-    r"""|(?:^|[\s'"])(?:bash|powershell\s+-File)\s+"""
+    r"""|(?:^|[\s'"])(?:bash|powershell(?:\s+-NoProfile)?\s+-File)\s+"""
     # The script path up to its last separator: single-quoted (with '"'"' or '' for a quote),
     # double-quoted or unquoted; or only an opening quote; or nothing.
     r"""(?:'(?:[^'\n]|'"'"'|'')*?[/\\]|"[^"\n]*?[/\\]|[^\s'"]*?[/\\]|['"])?"""
@@ -727,23 +727,39 @@ def _write_client_config(
     preserved: int,
 ) -> bool:
     """Write prepared config using JSON, except for managed Codex TOML."""
+    changed = _commit_client_config(client, config_path, prepared_config, prepared_content, preserved)
+    _finish_client_config(client, config_path)
+    return changed
+
+
+def _commit_client_config(
+    client: str,
+    config_path: Path,
+    prepared_config: dict | None,
+    prepared_content: str | None,
+    preserved: int,
+) -> bool:
+    """Write the prepared agent config, and nothing else. Once it returns, the new hooks are live."""
     if client not in ALL_CLIENTS:
         raise ValueError(f"Unknown client: {client}")
     if client == "codex" and _is_codex_requirements_toml(config_path):
         assert prepared_content is not None
-        changed = _write_codex_managed_config(prepared_content, config_path)
-        _remove_legacy_guard_backup(config_path)
-        return changed
+        return _write_codex_managed_config(prepared_content, config_path)
     assert prepared_config is not None
-    changed = _write_config(prepared_config, config_path, preserved, client=client)
+    return _write_config(prepared_config, config_path, preserved, client=client)
+
+
+def _finish_client_config(client: str, config_path: Path) -> None:
+    """The steps after the agent config is written: remove an old backup, harden Copilot policy files."""
     _remove_legacy_guard_backup(config_path)
+    if client == "codex" and _is_codex_requirements_toml(config_path):
+        return
     if _is_copilot_policy_path(config_path):
         # Applied whether or not the config changed: an already-present file may have
         # been written with a permissive umask, in which case Copilot ignores it.
         _harden_policy_file(config_path)
         for script in sorted(_hooks_dir(config_path).glob("snyk-agent-guard*")):
             _harden_policy_file(script)
-    return changed
 
 
 def _detect_existing_install(client: str, config_path: Path) -> dict | None:
@@ -904,12 +920,15 @@ def _install_hooks(
                     machine_auth=machine_auth,
                 )
 
-        config_written = _write_client_config(client, config_path, prepared_config, prepared_content, preserved)
+        config_written = _commit_client_config(client, config_path, prepared_config, prepared_content, preserved)
     except BaseException:
         for script in (main_script, discover_script):
             if script is not None:
                 _restore_hook_script(script)
         raise
+    # Outside the rollback: the new hooks are live and run the new scripts, so a failure from
+    # here on must not put the previous scripts back.
+    _finish_client_config(client, config_path)
     if not install_discovery and discover_script_path.exists():
         discover_script_path.unlink()
         rich.print(f"[green]✓[/green]  Removed stale hook script [dim]{discover_script_path}[/dim]")
