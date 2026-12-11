@@ -306,6 +306,19 @@ class TestIsAgentScanCommand:
             pytest.param(
                 "command = \"powershell -File 'C:\\\\h\\\\snyk-agent-guard.ps1' -Client codex\"", id="toml-line-windows"
             ),
+            pytest.param(
+                "powershell -NoProfile -File 'C:\\Users\\u\\.claude\\hooks\\snyk-agent-guard.ps1' -Client claude-code "
+                "-PushKey 'pk' -RemoteUrl 'https://api.snyk.io'",
+                id="legacy-ps-noprofile",
+            ),
+            pytest.param(
+                "powershell -NoProfile -File 'C:\\Users\\u\\.claude\\hooks\\snyk-agent-guard.ps1' -Client claude-code",
+                id="ps-noprofile",
+            ),
+            pytest.param(
+                "powershell -NoProfile -File 'C:\\h\\snyk-agent-guard-discover.ps1' -Client codex -Scope servers",
+                id="ps-noprofile-discover",
+            ),
         ],
     )
     def test_matches_every_shape_guard_writes(self, command):
