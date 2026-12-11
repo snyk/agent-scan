@@ -47,6 +47,9 @@ Unless noted, flags apply to the standalone CLI. When no subcommand is given, `s
 | `help` | Print top-level help |
 | `evo` | Interactive flow: mint a push key, scan, upload to Snyk Evo, and revoke the key |
 | `guard` | Install, uninstall, or show the status of Agent Guard hooks |
+| `version` | Print only the Agent Scan version (for example `0.7.4`) and exit; `--version` does the same |
+
+`version` and `--version` write the bare version to stdout and exit 0, without the banner, a config file, consent checks or network calls, so an installer can compare the binary on disk with its manifest. If the version can't be determined, they print an error to stderr and exit 1. `--version` must be the only argument.
 
 ### Positional arguments
 
@@ -72,7 +75,7 @@ snyk-agent-scan evo [CONFIG_FILE ...]
 | `--verbose` | boolean | `false` | Enable debug logging to stderr. |
 | `--print-errors` | boolean | `false` | Show error details and tracebacks in the human-readable report. |
 | `--print-full-descriptions` | boolean | `false` | Show full tool and skill descriptions rather than truncating them. |
-| `--show-analysis-results` | boolean | `false` | Force synchronous analysis so scan results are returned and displayed. Overrides the default push-key behavior, which submits the scan asynchronously and returns no local results. Implied by `--ci` and the `evo` command. See [Push keys and results](#push-keys-and-results). |
+| `--show-analysis-results` | boolean | `false` | **v0.6 and later.** Force synchronous analysis so scan results are returned and displayed. Overrides the default push-key behavior, which submits the scan asynchronously and returns no local results. Implied by `--ci` and the `evo` command in v0.6 and later. See [Push keys and results](#push-keys-and-results). |
 
 ### Discovery and scope
 
@@ -88,7 +91,7 @@ With `--no-skills`, explicit skill paths, skill directories, and automatically d
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--storage-file FILE` | string | `~/.mcp-scan` | Path for local scan state and cached results. |
+| `--storage-file FILE` | string | `~/.mcp-scan` | **No-op.** Accepted for backward compatibility; does not read or write local scan state. |
 | `--analysis-url URL` | string | version-specific | Analysis API endpoint; see the defaults below. With `SNYK_TOKEN`, the CLI rewrites it to the `/cli/analysis-machine` variant automatically. In v0.6+, any supplied `version` query parameter is replaced with `2026-07-10` so the URL cannot select an incompatible wire contract. |
 | `--verification-H HEADER` | repeatable | — | Extra HTTP header for the analysis request, in `Name: value` format. Repeat for multiple headers. |
 | `--skip-ssl-verify` | boolean | `false` | Disable TLS certificate verification for analysis and upload calls. |
@@ -110,9 +113,9 @@ The URL version must match the request and response models used by the installed
 | `--push-key KEY` | string | — | Push key used to authenticate with the analysis server. Replaces the soon-to-be-deprecated `--control-server-H "x-client-id: <push-key>"` pattern below and does not require a `--control-server` block. |
 | `--machine-id ID` | string | — | Non-anonymous identifier for this machine (for example, email, hostname, or serial number). Replaces the soon-to-be-deprecated `--control-identifier` below. |
 
-If both a new flag and its soon-to-be-deprecated equivalent are given, the new flag wins. Using `--control-server-H` for the `x-client-id` trick, or `--control-identifier` on a single `--control-server` block, emits a one-time deprecation warning pointing at `--push-key` / `--machine-id`.
+If both a new flag and its soon-to-be-deprecated equivalent are given, the new flag wins. Passing a push key as an `x-client-id` header through `--control-server-H` (a legacy workaround), or passing `--control-identifier`, emits a one-time deprecation warning pointing at `--push-key` / `--machine-id`.
 
-### Machine identity (`scan` only)
+### Machine identity (`scan` only, v0.7.2 and later)
 
 The ADS installer passes these in the scheduled scan's config file (`token_command` and `tenant_id`) for user-mode installs of an enrolled machine, instead of a push key.
 
@@ -123,32 +126,29 @@ The ADS installer passes these in the scheduled scan's config file (`token_comma
 
 Machine mode needs both values:
 
-- **Both set (machine mode):** the scan runs the token command at the start, and again right before the asynchronous analysis submit so a long scan does not send an expired token. It calls the tenant routes on the `--analysis-url` API with `Authorization: Bearer <token>` and no push key: the Agent Scan config (`/hidden/tenants/{tenant_id}/agent-scan/config`), asynchronous analysis (`.../agent-scan/async/analysis`) and backend-driven discovery (`.../coding-agent-discovery/sessions`), at version `2024-10-15`. Without `--machine-id`, the scan identifies the machine by its hostname. The scan fails with an error and exit code 1 when the token command is not an absolute path or fails (non-zero exit, timeout, no single token on stdout), when the tenant config cannot be read, or when the analysis submit fails. The error never includes the token command's output. It never falls back to the push key.
+- **Both set (machine mode):** the scan runs the token command at the start, and again right before the asynchronous analysis submit so a long scan does not send an expired token. If a tenant config, remote discovery, or asynchronous analysis request receives HTTP `401`, Agent Scan refreshes the token once via the token command, retries that request if a new token was returned, and reuses the refreshed token for subsequent requests in the scan. It calls the tenant routes on the `--analysis-url` API with `Authorization: Bearer <token>` and no push key: the Agent Scan config (`/hidden/tenants/{tenant_id}/agent-scan/config`), asynchronous analysis (`.../agent-scan/async/analysis`) and backend-driven discovery (`.../coding-agent-discovery/sessions`), at version `2024-10-15`. Without `--machine-id`, the scan identifies the machine by its hostname. The scan fails with an error when the token command is not an absolute path (exit code 2) or fails (non-zero exit, timeout, no single token on stdout; exit code 101), when the tenant config cannot be read (`1x`), or when the analysis submit fails (`2x`). See the [exit code reference](exit-codes.md). The error never includes the token command's output. It never falls back to the push key.
 - **One or neither set (push-key mode):** the scan behaves exactly as without these flags. With only one set, it prints a warning first.
 
-Synchronous analysis (the tenant config turns asynchronous analysis off, or `--show-analysis-results` / `--ci` asks for results) has no tenant route. In machine mode the scan fails with an error and exit code 1 right after reading the tenant config, before scanning, and never uses the push key. A machine-mode scan is unattended, like a push-key scan, so it never prompts for consent. The token is never logged or put on a command line. `evo` ignores these flags. A `base_url` key or `--base-url` flag, written by earlier installers, is accepted and ignored.
+Synchronous analysis (the tenant config turns asynchronous analysis off, or `--show-analysis-results` / `--ci` asks for results) has no tenant route. In machine mode the scan fails with an error and exit code 102 right after reading the tenant config, before scanning, and never uses the push key. A machine-mode scan is unattended, like a push-key scan, so it never prompts for consent. The token is never logged or put on a command line. `evo` ignores these flags. A `base_url` key or `--base-url` flag, written by earlier installers, is accepted and ignored.
 
 ### Control server (enterprise upload, on deprecation path)
 
-Upload analyzed results to one or more control servers, typically Snyk Evo. This upload mechanism is on a deprecation path and will be replaced.
+Legacy flags for supplying a push key and machine identifier, retained for compatibility while migrating to `--push-key` and `--machine-id`. Since v0.5.14, Agent Scan no longer sends separate post-analysis HTTP uploads to `--control-server` URLs; instead, it extracts the first `x-client-id` header and `--control-identifier` value for the analysis API request (which handles server-side ingestion).
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--control-server URL` | repeatable | — | Upload destination. Each block must include a matching `--control-identifier`. Repeat for multiple destinations. |
+| `--control-server URL` | repeatable | — | Legacy control-server block marker. Each block requires a matching `--control-identifier`. The URL itself is not contacted in v0.5.14 and later. |
 | `--control-server-H HEADER` | repeatable | — | Header for the current `--control-server` block, such as `x-client-id: <push-key>`. Repeat within a block for multiple headers. |
 | `--control-identifier ID` | repeatable | — | Non-anonymous identifier for the current block, such as an email, hostname, or serial number. Required for every `--control-server`. |
 | `--no-bootstrap` | boolean | `false` | See [historical bootstrap behavior](#historical-bootstrap-behavior). In v0.5.14 and later it is an accepted compatibility no-op. |
 
-Options following a `--control-server` apply to that server until the next `--control-server`:
+Options following a `--control-server` apply to that block until the next `--control-server`:
 
 ```bash
 snyk-agent-scan scan \
   --control-server "https://api.snyk.io/hidden/mcp-scan/push?version=2025-08-28" \
   --control-server-H "x-client-id: <push-key>" \
-  --control-identifier user@example.com \
-  --control-server https://other.example/push \
-  --control-server-H "Authorization: Bearer token2" \
-  --control-identifier serial-123
+  --control-identifier user@example.com
 ```
 
 #### Historical bootstrap behavior
@@ -176,7 +176,7 @@ Use `--dangerously-run-mcp-servers` only when a trusted fleet or CI job must con
 
 When a scan authenticates with a push key and the tenant has asynchronous analysis enabled, Agent Scan submits the scan to the async endpoint and returns immediately without local results—results are processed and reported on the Snyk side. This keeps unattended and fleet scans fast and fire-and-forget.
 
-Pass `--show-analysis-results` to force synchronous analysis instead, so the scan waits for the response and displays results locally (and in `--json` output). The synchronous path is also selected automatically for `--ci` runs and the `evo` command, so `--show-analysis-results` is only needed for a plain push-key `scan`.
+In v0.6 and later, pass `--show-analysis-results` to force synchronous analysis instead, so the scan waits for the response and displays results locally (and in `--json` output). In v0.6 and later, the synchronous path is also selected automatically for `--ci` runs and the `evo` command, so `--show-analysis-results` is only needed for a plain push-key `scan`.
 
 ## CI mode
 
@@ -201,7 +201,7 @@ Pass `--show-analysis-results` to force synchronous analysis instead, so the sca
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--ci` | boolean | `false` | Exit with code `1` if security risks or operational failures remain. |
+| `--ci` | boolean | `false` | Exit non-zero if security risks or operational failures remain. |
 | `--ignore-risks NAMES` | string | — | Comma-separated [risk names](risks.md) to omit from output and CI evaluation, such as `private_data,suspicious_download_url`. Only valid with `--ci`. |
 | `--ignore-failure-codes CODES` | string | — | Comma-separated [failure codes](failure-codes.md) to omit from CI evaluation, such as `X001,X007`. Errors remain visible in output. Only valid with `--ci`. |
 
@@ -210,9 +210,9 @@ Risk names and failure codes are case-sensitive. Unknown values produce a warnin
 | Code | Meaning |
 | --- | --- |
 | `0` | No remaining risks or operational failures after ignores |
-| `1` | Risks or unignored operational failures remain |
+| `1` | Risks remain, or unignored operational failures remain and the analysis did not fail |
 | `2` | Invalid command-line usage or flag combination |
-
+| `30`–`39` | `scan` only: no risks, and the analysis failed (`X007`, not ignored). The code names the cause; see the [exit code reference](exit-codes.md) |
 ## MCP server options
 
 These options apply to `scan`, `inspect`, and `evo` in both CLI versions.
@@ -228,9 +228,9 @@ These options apply to `scan`, `inspect`, and `evo` in both CLI versions.
 | Interactive (`inspect`, or `scan` without a push key) | `false`; stderr is streamed with a `[server-name]` prefix |
 | Unattended (push-key scan, `evo`, and similar flows) | `true`; stderr is hidden |
 
-Remote MCP requests refuse destinations resolving to link-local addresses or known cloud-metadata endpoints (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, and `100.100.100.200`), including unattended runs and runs using `--dangerously-run-mcp-servers`. Loopback and private addresses remain allowed. HTTP redirects are not followed. Validation runs before each request, but the subsequent connection resolves DNS again, leaving a DNS-rebinding window.
+In v0.6.7 and later, remote MCP requests refuse destinations resolving to link-local addresses or known cloud-metadata endpoints (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, and `100.100.100.200`), including unattended runs and runs using `--dangerously-run-mcp-servers`. Loopback and private addresses remain allowed. HTTP redirects are not followed. Validation runs before each request, but the subsequent connection resolves DNS again, leaving a DNS-rebinding window.
 
-**Handshake and consent matrix for discovered MCP servers:**
+**Handshake and consent matrix for discovered MCP servers (v0.6.7 and later; in v0.5.x, only stdio servers prompted for consent and remote servers were contacted automatically):**
 
 | Command | Push key | `--dangerously-run-mcp-servers` | Start stdio | Connect remote | Consent prompt |
 | --- | --- | --- | --- | --- | --- |
@@ -242,13 +242,13 @@ Remote MCP requests refuse destinations resolving to link-local addresses or kno
 | `scan` | yes | yes | yes | yes | no |
 | `evo` | yes (automatic) | no | no | yes | no |
 
-Remote targets passed directly as `streamable-http:`, `streamable-https:`, or `sse:` arguments are contacted because the command-line target is an explicit connection request.
+Remote targets passed directly as `streamable-http:`, `streamable-https:`, or `sse:` arguments follow the same consent rules as configured remote MCP servers.
 
 > Scanning MCP configurations can execute stdio commands or make outbound requests to remote URLs. Review consent prompts carefully or run inside a sandbox. See the README [Security Warning](../README.md#security-warning).
 
 ## `scan`
 
-`scan` runs the full pipeline: discover → inspect → redact → analyze → optional upload.
+`scan` runs the full pipeline: discover → inspect → redact → analyze.
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -276,7 +276,7 @@ The analysis result is the main version difference:
 | --- | --- | --- | --- |
 | `--show-full-discovery` | boolean | `false` | Expand human-readable `scan` output to list every MCP entity and skill file instead of the compact summary. |
 
-## Configuration file
+## Configuration file (v0.6 and later)
 
 Load argument values from a YAML file instead of passing them all on the command line. Applies to `scan`, `inspect`, and `evo` (not `guard`). **Any** flag from the sections above — Shared options, MCP server options, and `scan` options — is settable.
 
@@ -515,7 +515,7 @@ folder(s) from the selected client's hook payload, discovers MCP servers locally
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--url URL` | string | `https://api.snyk.io` | Remote hook base URL for the Snyk API environment. |
+| `--url URL` | string | `REMOTE_HOOKS_BASE_URL` or `https://api.snyk.io` | Remote hook base URL for the Snyk API environment. |
 | `--client {claude-code,cursor,codex,github-copilot}` | string | required | Hook client whose target-folder payload and endpoint conventions should be used. |
 | `--scope {servers,skills,all}` | string | `all` | Discovery data to collect. The session-start hook installed by `guard install` passes `servers`, because the event it sends carries MCP servers only. |
 
@@ -553,19 +553,20 @@ The ADS installer decides how the hooks authenticate and passes `guard install` 
 
 - **Install:** `guard install` runs `"$ADS_TOKEN_COMMAND" token --base-url <--url>` once as a check. If it fails (non-zero exit, timeout, no single token on stdout), the install fails with an error and exit code 1 and changes nothing. A `TENANT_ID` that is not a plain id (letters, digits, `.`, `_`, `~`, `-`), or a `--url` with quotes, backslashes or whitespace fails the same way. No push key is minted or used, even when `PUSH_KEY` is also set. The [configuration file](#where-the-hooks-get-their-values) holds `ADS_TOKEN_COMMAND`, `REMOTE_HOOKS_BASE_URL`, `TENANT_ID`, `MACHINE_ID` and `MACHINE_SERIAL`, and no push key or other secret. The test event goes through the tenant route like every later hook event; if it is rejected, the install fails as it does with a push key. `--managed` installs use a push key only and fail when `ADS_TOKEN_COMMAND` is set.
 - **Hook runtime:** on every invocation the hooks, and the events that `guard install` and `guard discover` send themselves, run the token command and send the event to `POST {REMOTE_HOOKS_BASE_URL}/hidden/tenants/{TENANT_ID}/agent-monitor/hooks/{client}?version=2025-11-11` (the same version as the push-key route) with `Authorization: Bearer <token>` and no `X-Client-Id`. The token command's time counts toward the 60-second request budget. If it fails, the hook fails open like an unreachable API (exit 0, one stderr line, the `systemMessage` where supported); it never falls back to the push key. The payload and the other headers are the same as with a push key. The token is never logged and never put on a command line. A push key wins over machine identity in the hooks and in `guard discover`. Install writes every key to the configuration file, `PUSH_KEY` empty, so an `ADS_TOKEN_COMMAND` or `PUSH_KEY` in the agent's environment can't change the mode. Hooks without a configuration file take machine identity from the command or the environment, with the checks in "Where the hooks get their values" above.
-- **Switching:** re-running `guard install` in the other mode rewrites the configuration file; the hook commands stay the same. Switching from a push key to machine identity does not revoke the old push key, because a machine identity install has no Snyk API token to revoke it with; install warns, and the key stays active until you revoke it in Snyk. `guard status` shows `[Machine identity]` for such hooks, and `guard uninstall` removes them without a push key to revoke.
+- **Switching:** re-running `guard install` in the other mode rewrites the configuration file; the hook commands stay the same. Switching from a push key to machine identity does not revoke the old push key, because a machine identity install has no Snyk API token to revoke it with; install warns, and the key stays active until you revoke it in Snyk. `snyk-agent-scan guard` shows `[Machine identity]` for such hooks, and `guard uninstall` removes them without a push key to revoke.
 
 ## Environment variables
 
 | Variable | Used by | Description |
 | --- | --- | --- |
-| `SNYK_TOKEN` | Standalone CLI | Snyk API token for analysis (`Authorization: token …`). Required for `scan` unless a push key is configured through `--push-key` (v0.6 and later) or the soon-to-be-deprecated `--control-server-H`. Never required for `evo`, which always mints and uses its own push key. Obtain it from https://app.snyk.io/account. |
+| `SNYK_TOKEN` | Standalone CLI (`scan`, `guard`) | Snyk API token for analysis (`Authorization: token …`) and Guard key management. Required for `scan` unless a push key (`--push-key` in v0.6+, or `--control-server-H`) or machine identity (`--token-command` + `--tenant-id`) is configured. Never required for `evo`, which always mints and uses its own push key. Obtain it from https://app.snyk.io/account. |
 | `SNYK_CLI_USE` | Binary invoked through Snyk CLI | Set to `true` by the extension so analysis uses the proxy-authenticated `/cli/analysis-machine` endpoint. |
-| `SNYK_API` | Standalone CLI | Override the Snyk API base URL for local development or custom regions. |
+| `SNYK_API` | Snyk CLI extension | Override the Snyk API base URL for local development or custom regions. |
 | `SNYK_TENANT_ID` | Snyk CLI extension | Alternative to `--tenant-id` for the Go wrapper. |
 | `AGENT_SCAN_ENVIRONMENT` | Analysis and upload | Environment label sent as `X-Environment` (default: `production`). Also accepts the older `MCP_SCAN_ENVIRONMENT` name. |
-| `AGENT_SCAN_CI_HOSTNAME` | Upload | When `AGENT_SCAN_ENVIRONMENT=ci`, use this hostname instead of the machine node name. |
-| `PUSH_KEY` | `guard install` | Pre-provisioned push key for hook installation. |
+| `AGENT_SCAN_CI_HOSTNAME` | Analysis, `evo`, Agent Guard | When `AGENT_SCAN_ENVIRONMENT=ci` (or `MCP_SCAN_ENVIRONMENT=ci`), use this hostname instead of the machine node name. |
+| `PUSH_KEY` | `guard install`, `guard discover`, Agent Guard hooks | Pre-provisioned push key for hook installation and runtime events. |
+| `MACHINE_ID` | `guard install`, Agent Guard hooks | Non-anonymous machine identifier sent with hook events; alternative to `guard install --machine-id`. |
 | `MACHINE_SERIAL` | `scan`, Agent Guard | Optional machine serial sent alongside hostname. Leading/trailing whitespace is removed; absent or blank values become JSON `null`. Does not change the machine identifier. |
 | `TENANT_ID` | `guard install`, Agent Guard hooks | Tenant UUID for hook installation, and the tenant of the machine identity routes. |
 | `ADS_TOKEN_COMMAND` | `guard install`, Agent Guard hooks | Machine identity for the hooks; see [Guard machine identity](#guard-machine-identity). |
@@ -586,8 +587,8 @@ snyk agent-scan --experimental [EXTENSION_FLAGS] [AGENT_SCAN_ARGS...]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--experimental` | boolean | `false` | Required to enable the Agent Scan workflow. |
-| `--tenant-id UUID` | string | — | Snyk tenant ID. Required with `--json` when no client ID is supplied; otherwise resolved interactively or from `SNYK_TENANT_ID`. |
-| `--client-id UUID` | string | — | Push-key client ID passed to the control server as `x-client-id`. If omitted and upload is enabled, the extension mints one. |
+| `--tenant-id=<UUID>` | string | — | Snyk tenant ID (pass with `=`). Required whenever `--json` is used without `--client-id` or `--no-upload`; otherwise resolved interactively or from `SNYK_TENANT_ID`. |
+| `--client-id=<UUID>` | string | — | Push-key client ID (pass with `=`), forwarded to the embedded binary via `--push-key`. If omitted and upload is enabled, the extension mints one. |
 | `--no-upload` | boolean | `false` | Do not upload results to Evo. Analysis still runs. |
 | `--json` | boolean | `false` | Forward JSON output to the embedded binary. |
 | `--skills [PATH]` | string/boolean | skills on | Using `--skills` alone is deprecated because skills are enabled by default. A supplied path remains supported and is forwarded as a scan target. |
@@ -605,10 +606,10 @@ For a default scan without `--no-upload`, the extension:
 
 - Prepends `scan` if no path is supplied.
 - Sets `--analysis-url` from the configured Snyk API URL.
-- Mints or reuses a push key and appends the corresponding `--control-server`, `--control-server-H`, and `--control-identifier` arguments.
+- Mints or reuses a push key and appends the corresponding `--push-key` and `--machine-id` arguments.
 - Starts a local proxy for Snyk CLI credential injection.
 
-With `--no-upload`, it does not mint a client ID or add control-server arguments, but analysis still runs through the authenticated proxy. Explicit subcommands such as `inspect`, `help`, and `guard` do not configure upload.
+With `--no-upload`, it does not mint a client ID or add push-key arguments, but analysis still runs through the authenticated proxy. Explicit subcommands such as `inspect`, `help`, and `guard` do not configure upload.
 
 The older `snyk mcp-scan` alias is deprecated and is treated as `snyk agent-scan`.
 
@@ -664,7 +665,7 @@ snyk agent-scan --experimental
 snyk agent-scan --experimental --no-upload
 
 # JSON output
-snyk agent-scan --experimental --json --tenant-id "<tenant-uuid>"
+snyk agent-scan --experimental --json --tenant-id="<tenant-uuid>" --show-analysis-results
 
 # Scan a specific path
 snyk agent-scan --experimental ~/.claude/skills

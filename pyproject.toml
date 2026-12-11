@@ -1,6 +1,6 @@
 [project]
 name = "snyk-agent-scan"
-version = "0.7.2"
+version = "0.7.4"
 description = "Agent supply chain security scanner."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -10,6 +10,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
+    "asn1crypto>=1.5.1,<2",
     "rich==14.2.0",
     "pyjson5>=1.6.8",
     "pydantic>=2.14.2",

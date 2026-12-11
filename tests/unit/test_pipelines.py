@@ -4,6 +4,7 @@ import aiohttp
 import pytest
 
 from agent_scan.agents import DiscoveryScope
+from agent_scan.exit_codes import start_run
 from agent_scan.machine_auth import MachineAuth, MachineAuthError, MachineCredential
 from agent_scan.models import ClientToInspect, ControlServer, InspectedPath
 from agent_scan.models.api.v20260710 import ScanPathResponse, ScanResponse
@@ -435,11 +436,12 @@ async def test_on_mode_backend_failure_keeps_local_only_sources(tmp_path):
     vscode = _FakeDiscoverer(
         ClientToInspect(name="vscode", client_path="~/.vscode", mcp_configs={"/ext.js": []}, skills_dirs={})
     )
+    run = start_run()
     with (
         patch(
             "agent_scan.pipelines.run_remote_discovery",
             new_callable=AsyncMock,
-            side_effect=RemoteDiscoveryError("x", "http_503"),
+            side_effect=RemoteDiscoveryError("x", "http_503", 503),
         ),
         patch("agent_scan.pipelines.get_readable_home_directories", return_value=[(tmp_path, "alice")]),
         patch("agent_scan.pipelines.find_discoverers", return_value=[vscode]),
@@ -453,6 +455,7 @@ async def test_on_mode_backend_failure_keeps_local_only_sources(tmp_path):
     assert [(c.name, c.username, list(c.mcp_configs)) for c in clients] == [("vscode", "alice", ["/ext.js"])]
     assert metadata["remote_error_reason"] == "http_503"
     assert metadata["remote"]["mcp_configs"] == 1
+    assert run.exit_code() == 48
 
 
 @pytest.mark.asyncio

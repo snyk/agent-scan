@@ -3,8 +3,8 @@
 # Supports Claude Code, Cursor, Codex, and Github Copilot via the -Client argument.
 #
 # Usage:
-#   powershell -File snyk-agent-guard.ps1 -Client claude-code
-#   powershell -File snyk-agent-guard.ps1 -Client claude-code -PushKey '...' -RemoteUrl 'https://...' -MachineId '...'
+#   powershell -NoProfile -File snyk-agent-guard.ps1 -Client claude-code
+#   powershell -NoProfile -File snyk-agent-guard.ps1 -Client claude-code -PushKey '...' -RemoteUrl 'https://...' -MachineId '...'
 #
 # Values are read from snyk-agent-guard.conf next to this script, written by
 # `snyk-agent-scan guard install` (see the Configuration section below), and the file wins: a

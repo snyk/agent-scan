@@ -288,7 +288,7 @@ class TestMachineAuthExits:
         err = " ".join(capsys.readouterr().err.split())
         assert "--tenant-id is not set, so the scan uses the push key" in err
 
-    def test_token_command_failure_exits_1(self, monkeypatch, capsys):
+    def test_token_command_failure_exits_101(self, monkeypatch, capsys):
         from agent_scan.machine_auth import MachineAuthError
 
         monkeypatch.setattr(
@@ -303,8 +303,10 @@ class TestMachineAuthExits:
             "--tenant-id",
             "t",
         ]
-        assert self._main(monkeypatch, argv) == 1
-        assert "Machine identity: The token command exited with 3." in capsys.readouterr().err
+        assert self._main(monkeypatch, argv) == 101
+        err = capsys.readouterr().err
+        assert "Machine identity: The token command exited with 3." in err
+        assert "Exit code 101" in err
 
     def test_unknown_key_is_ignored(self, tmp_path, capsys):
         path = _write_yaml(tmp_path, "not_a_real_flag: 1\nserver_timeout: 15\n")

@@ -4,7 +4,7 @@
 # stdin, from which it reads the hook payload.
 #
 # Usage:
-#   powershell -File snyk-agent-guard-discover.ps1 -Client claude-code -Scope servers
+#   powershell -NoProfile -File snyk-agent-guard-discover.ps1 -Client claude-code -Scope servers
 #
 # Values are read from snyk-agent-guard.conf next to this script, written by
 # `snyk-agent-scan guard install`, with the same rule as snyk-agent-guard.ps1: a key the file
@@ -131,7 +131,11 @@ $arguments = @("guard", "discover", "--client", $Client, "--scope", $Scope)
 # cap -- matching snyk-agent-guard-discover.sh, which never touches fd 0. Reading it
 # here instead would block forever on an agent that keeps the pipe open.
 try {
-    & $cmd @arguments *> $null
+    # Windows PowerShell 5.1 turns each line a redirected native command writes to stderr into
+    # an error record, and under "Stop" the first one aborts the call, and with it discovery,
+    # whenever the binary prints a warning. Its output is discarded anyway, so relax that for
+    # this call only, in a child scope.
+    & { $ErrorActionPreference = "Continue"; & $cmd @arguments *> $null }
 } catch {
     # Session-start discovery is best-effort telemetry.
 }

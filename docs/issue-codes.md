@@ -29,7 +29,7 @@ This is a [tool shadowing attack](https://invariantlabs.ai/blog/mcp-security-not
 
 ---
 
-<a id="ToxicFlows">
+<a id="ToxicFlows"></a>
 
 ## Toxic Flows
 
@@ -164,17 +164,17 @@ The skill is missing the required SKILL.md file. This file provides essential me
 
 ## Obfuscation & Hidden Content
 
-These issues apply to both MCP servers and skills. They flag content that has been deliberately obscured so that what a human reviewer sees differs from what the agent actually processes.
+These issues apply to agent skills. They flag content that has been deliberately obscured so that what a human reviewer sees differs from what the agent actually processes.
 
 <a id="W021"></a>
 
-### ![W021 | medium](https://img.shields.io/badge/W021-medium-yellow) ![MCP](https://img.shields.io/badge/MCP-blue) ![Skills](https://img.shields.io/badge/Skills-purple) Hidden Unicode characters
+### ![W021 | low](https://img.shields.io/badge/W021-low-lightgray) ![Skills](https://img.shields.io/badge/Skills-purple) Hidden Unicode characters
 
-Detected hidden or invisible Unicode characters (Format/Cf or Control/Cc categories) in the component's content.
+Detected suspicious hidden or invisible Unicode characters in the skill's content.
 
-These characters are invisible when rendered but are still processed by AI models. Attackers use them to smuggle instructions past human review. For example, zero-width spaces, bidirectional overrides, invisible formatters, or Unicode Tag characters (`U+E0000`–`U+E007F`) that encode an entire hidden message. When such a tag sequence is found, the analysis decodes and surfaces the hidden message as evidence.
+These characters are invisible when rendered but are still processed by AI models. Attackers use them to smuggle instructions past human review—for example, bidirectional directional controls (`U+202A`–`U+202E`, `U+2066`–`U+206F`), Unicode Tag characters (`U+E0001`, `U+E0020`–`U+E007F`) that encode a hidden message, suspicious variation-selector or zero-width-joiner runs, high-density zero-width characters in a single file, or invisible marks splitting ASCII words. Benign paste/encoding artifacts such as BOMs (`U+FEFF`), soft hyphens (`U+00AD`), and C0/C1 control characters are ignored. When a tag sequence is found, the analysis decodes and surfaces the hidden message as evidence.
 
-The severity escalates to **high** when three or more distinct hidden character types are present, or when a hidden tag-encoded message is successfully decoded, as these strongly indicate intentional obfuscation rather than incidental formatting.
+The severity escalates to **medium** when three or more distinct flagged character types are present, or when a hidden tag-encoded message is successfully decoded, as these strongly indicate intentional obfuscation rather than incidental formatting.
 
 ## Related documentation
 

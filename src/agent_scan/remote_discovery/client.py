@@ -18,7 +18,7 @@ from agent_scan.agents.base import is_own_home
 from agent_scan.machine_auth import TENANT_API_VERSION, AuthRetry, MachineCredential
 from agent_scan.remote_discovery.executor import run_op, to_wire
 from agent_scan.utils import get_readable_home_directories
-from agent_scan.verify_api import RETRYABLE_TRANSPORT_EXCEPTIONS, setup_tcp_connector
+from agent_scan.verify_api import RETRYABLE_TRANSPORT_EXCEPTIONS, _firewall_block_error_id, setup_tcp_connector
 
 logger = logging.getLogger(__name__)
 
@@ -35,11 +35,15 @@ MAX_RESTARTS = 1
 
 
 class RemoteDiscoveryError(Exception):
-    def __init__(self, message: str, reason: str, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, reason: str, status: int | None = None, firewall_error_id: str | None = None
+    ) -> None:
         super().__init__(message)
         # Bounded label for scan metadata, e.g. ``http_503``.
         self.reason = reason
         self.status = status
+        # Set when the firewall blocked the request; for support, not for metadata.
+        self.firewall_error_id = firewall_error_id
 
 
 class _Auth:
@@ -112,17 +116,20 @@ async def _post(
                 url, data=body, headers={**auth.headers, "Content-Type": "application/json"}
             ) as response:
                 if response.status < 400:
-                    return await response.json()
+                    return _checked_reply(await response.json())
                 if await auth_retry.should_retry(response.status):
                     logger.info("Remote discovery got 401; retrying with a fresh machine token.")
                     result.retries += 1
                     continue
                 if response.status not in RETRYABLE_STATUSES or attempt == MAX_RETRIES:
+                    # Lenient decoding: an unreadable body must not lose the status.
+                    text = await response.text(errors="replace")
                     # Detail only: bounded reason strings, never request content.
                     raise RemoteDiscoveryError(
-                        f"{url} returned {response.status}: {(await response.text())[:300]}",
+                        f"{url} returned {response.status}: {text[:300]}",
                         f"http_{response.status}",
                         response.status,
+                        firewall_error_id=_firewall_block_error_id(response.status, text),
                     )
                 retry_after = _retry_after(response.headers.get("Retry-After"))
         except RETRYABLE_TRANSPORT_EXCEPTIONS:
@@ -132,6 +139,18 @@ async def _post(
         await asyncio.sleep(_retry_delay(attempt, retry_after))
         attempt += 1
     raise AssertionError("unreachable")
+
+
+def _checked_reply(reply: Any) -> dict[str, Any]:
+    """The reply if its shape is usable. A bad shape would otherwise fail as an unexpected error."""
+    found = reply.get("found") if isinstance(reply, dict) else None
+    if (
+        not isinstance(found, dict)
+        or not all(isinstance(items, list) for items in found.values())
+        or not isinstance(reply.get("ops", []), list)
+    ):
+        raise RemoteDiscoveryError("invalid discovery reply", "invalid_response")
+    return reply
 
 
 def _retry_after(value: str | None) -> float | None:

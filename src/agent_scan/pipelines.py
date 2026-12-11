@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_scan.agents import DISCOVERERS, DiscoveryScope, find_discoverers
 from agent_scan.direct_scanner import direct_scan_to_server_config, is_direct_scan
+from agent_scan.exit_codes import Failure, Route, failure_for_exception, failure_for_status, record_degraded, route_code
 from agent_scan.inspect import (
     get_mcp_config_per_client,
     inspect_client,
@@ -30,6 +31,7 @@ from agent_scan.redact import redact_inspected_path
 from agent_scan.remote_discovery.builder import build_clients
 from agent_scan.remote_discovery.client import RemoteDiscoveryError, run_remote_discovery
 from agent_scan.remote_discovery.parity import LocalPhaseKeys, client_keys, compare, counts, home_counts
+from agent_scan.signed_binary import run_signature_checks, signature_verification_run
 from agent_scan.utils import get_readable_home_directories
 from agent_scan.verify_api import AgentScanConfig, RemoteDiscoveryMode, analyze_machine
 from agent_scan.well_known_clients import get_well_known_clients
@@ -76,6 +78,7 @@ class PushArgs(BaseModel):
     version: str | None = None
 
 
+@signature_verification_run()
 async def discover_clients_to_inspect(
     inspect_args: InspectArgs,
     phase_keys: LocalPhaseKeys | None = None,
@@ -149,7 +152,7 @@ async def discover_clients_to_inspect(
         for home_directory, username in home_dirs_with_users:
             for discoverer in find_discoverers(home_directory, target_folders=target_folders):
                 try:
-                    cti = discoverer.discover(inspect_args.discovery_scope)
+                    cti = await run_signature_checks(discoverer.discover, inspect_args.discovery_scope)
                 except Exception:
                     logger.exception("Discoverer %s.discover() raised; skipping", type(discoverer).__name__)
                     continue
@@ -182,7 +185,7 @@ def _merge_client(clients_to_inspect: list[ClientToInspect], cti: ClientToInspec
     existing.skills_dirs = {**existing.skills_dirs, **cti.skills_dirs}
 
 
-def _merge_local_only(
+async def _merge_local_only(
     clients_to_inspect: list[ClientToInspect],
     home_dirs_with_users: list[tuple[Path, str]],
     scope: DiscoveryScope,
@@ -191,7 +194,7 @@ def _merge_local_only(
     for home_directory, username in home_dirs_with_users:
         for discoverer in find_discoverers(home_directory):
             try:
-                cti = discoverer.discover_local_only(scope)
+                cti = await run_signature_checks(discoverer.discover_local_only, scope)
             except Exception:
                 logger.exception("Discoverer %s.discover_local_only() raised; skipping", type(discoverer).__name__)
                 continue
@@ -230,8 +233,12 @@ class RemoteOutcome:
     supported_agents: list[str] = field(default_factory=list)
     # The backend hit a limit; ``discovered`` holds what it found before that.
     partial: bool = False
+    # Set with ``failure_reason`` when the failure has an exit code.
+    exit_code: int | None = None
+    exit_message: str | None = None
 
 
+@signature_verification_run()
 async def discover_clients_remotely(
     inspect_args: InspectArgs,
     discovery_url: str,
@@ -260,10 +267,17 @@ async def discover_clients_remotely(
             machine_auth=machine_auth,
             home_dirs_with_users=home_dirs_with_users,
         )
-        clients_to_inspect = build_clients(remote.found)
+        clients_to_inspect = await run_signature_checks(build_clients, remote.found)
     except Exception as e:
         logger.warning("Remote discovery failed (%s: %s).", type(e).__name__, e)
-        return RemoteOutcome(None, _fallback_reason(e))
+        reason = _fallback_reason(e)
+        message = f"Remote discovery failed ({reason})"
+        if isinstance(e, RemoteDiscoveryError) and e.firewall_error_id:
+            message = (
+                "Remote discovery was blocked by Snyk's web application firewall. "
+                f"Please contact Snyk support and share this error ID: {e.firewall_error_id}"
+            )
+        return RemoteOutcome(None, reason, exit_code=_discovery_exit_code(e), exit_message=message)
     if remote.partial:
         logger.warning("Remote discovery returned a partial result.")
     logger.info(
@@ -276,7 +290,7 @@ async def discover_clients_remotely(
         remote.duration_s,
         remote.partial,
     )
-    _merge_local_only(clients_to_inspect, home_dirs_with_users, inspect_args.discovery_scope)
+    await _merge_local_only(clients_to_inspect, home_dirs_with_users, inspect_args.discovery_scope)
     all_usernames = [username for _path, username in home_dirs_with_users]
     discovered: DiscoveredClients = (
         clients_to_inspect,
@@ -290,6 +304,7 @@ async def discover_clients_remotely(
 SHADOW_TIMEOUT_S = 90.0
 
 
+@signature_verification_run()
 async def discover_clients(
     inspect_args: InspectArgs,
     mode: RemoteDiscoveryMode,
@@ -337,8 +352,13 @@ async def discover_clients(
     if mode == "on":
         outcome = await run_remote
         if outcome.discovered is None:
+            if outcome.exit_code is not None:
+                # The scan still uploads, with only the local-only pieces.
+                record_degraded(
+                    outcome.exit_code, outcome.exit_message or f"Remote discovery failed ({outcome.failure_reason})"
+                )
             local_only: list[ClientToInspect] = []
-            _merge_local_only(local_only, homes, inspect_args.discovery_scope)
+            await _merge_local_only(local_only, homes, inspect_args.discovery_scope)
             usernames = _scanned_usernames(local_only, inspect_args, [u for _path, u in homes])
             return (local_only, [], usernames), {
                 "mode": "on",
@@ -376,6 +396,23 @@ async def discover_clients(
     if parity["comparison"] == "different":
         logger.warning("Shadow remote discovery differs from local discovery.")
     return discovered, {**metadata, "remote": counts(remote_clients), **parity}
+
+
+def _discovery_exit_code(error: Exception) -> int | None:
+    """Exit code for a failed remote discovery, or None for an unexpected error."""
+    if isinstance(error, MachineAuthError):
+        return error.exit_code
+    route = Route.DISCOVERY
+    if isinstance(error, RemoteDiscoveryError):
+        if error.firewall_error_id:
+            return route_code(route, Failure.FIREWALL_BLOCK)
+        if error.status is not None:
+            return route_code(route, failure_for_status(error.status))
+        # A reply with a bad shape, or a session that never finished.
+        return route_code(route, Failure.INVALID_RESPONSE)
+    if isinstance(error, asyncio.TimeoutError | aiohttp.ClientError | KeyError | TypeError | ValueError):
+        return route_code(route, failure_for_exception(error))
+    return None
 
 
 def _fallback_reason(error: Exception) -> str:

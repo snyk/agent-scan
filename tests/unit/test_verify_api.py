@@ -14,6 +14,7 @@ import aiohttp
 import pytest
 from mcp.types import Implementation, InitializeResult, ServerCapabilities, Tool
 
+from agent_scan.exit_codes import Failure, start_run
 from agent_scan.machine_auth import (
     MachineAuth,
     MachineAuthError,
@@ -1105,6 +1106,44 @@ class TestFetchAgentScanConfig:
         )
         assert session.get.call_args[1]["headers"] == {"Authorization": "Bearer machine-token"}
 
+    @staticmethod
+    async def _machine_config_error(session) -> MachineAuthError:
+        machine_auth = MachineCredential(MachineAuth("https://api.example.io/", "tenant-1", "machine-token"))
+        with patch("agent_scan.verify_api.aiohttp.ClientSession", return_value=session):
+            with pytest.raises(MachineAuthError) as raised:
+                await fetch_agent_scan_config(TestFetchAgentScanConfig._ANALYSIS_URL, None, machine_auth=machine_auth)
+        return raised.value
+
+    @pytest.mark.asyncio
+    async def test_machine_auth_5xx_after_retries_is_a_server_error(self):
+        session = _make_get_session(status=503)
+        with patch("agent_scan.verify_api.asyncio.sleep", AsyncMock()):
+            error = await self._machine_config_error(session)
+        assert error.exit_code == 18
+        assert session.get.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_machine_auth_non_json_200_is_an_invalid_response(self):
+        session = _make_get_session(status=200)
+        response = session.get.return_value.__aenter__.return_value
+        response.json = AsyncMock(side_effect=aiohttp.ContentTypeError(MagicMock(), (), status=200))
+        error = await self._machine_config_error(session)
+        assert error.exit_code == 19
+        assert session.get.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "code"),
+        [(FIREWALL_DENY_PAGE, 14), ('{"detail": "forbidden"}', 13)],
+        ids=["firewall", "denied"],
+    )
+    async def test_machine_auth_403_tells_firewall_blocks_apart(self, body, code):
+        session = _make_get_session(status=403)
+        session.get.return_value.__aenter__.return_value.text = AsyncMock(return_value=body)
+        error = await self._machine_config_error(session)
+        assert error.exit_code == code
+        assert (FIREWALL_ERROR_ID in str(error)) is (code == 14)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "session_kwargs",
@@ -1311,7 +1350,7 @@ class TestSubmitAsyncAnalysis:
         with patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_cls:
             session = _make_post_session(status=202)
             mock_cls.return_value = session
-            success, error_text, exc = await _submit_async_analysis(
+            success, error_text, exc, _ = await _submit_async_analysis(
                 self._ASYNC_URL,
                 payload,
                 {"X-Push-Key": "pk", "X-Environment": "test"},
@@ -1340,7 +1379,7 @@ class TestSubmitAsyncAnalysis:
         with patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_cls:
             session = _make_post_session(status=202)
             mock_cls.return_value = session
-            success, _, _ = await _submit_async_analysis(
+            success, _, _, _ = await _submit_async_analysis(
                 self._ASYNC_URL, payload, {"X-Push-Key": "pk"}, None, None, False
             )
 
@@ -1360,7 +1399,7 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session(status=status)
             mock_cls.return_value = session
-            success, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+            success, error_text, _, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
 
         assert success is False
         assert error_text is not None
@@ -1375,7 +1414,7 @@ class TestSubmitAsyncAnalysis:
 
         with patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_cls:
             mock_cls.return_value = _make_post_session(status=401)
-            _, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+            _, error_text, _, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
 
         assert error_text == "Unauthorized. Please check your push key."
 
@@ -1400,7 +1439,7 @@ class TestSubmitAsyncAnalysis:
             session = _make_post_session_seq([])
             session.post = MagicMock(side_effect=post)
             mock_cls.return_value = session
-            success, error_text, _ = await _submit_async_analysis(
+            success, error_text, _, _ = await _submit_async_analysis(
                 self._ASYNC_URL, payload, machine_auth.headers, "m", None, False, machine_auth=machine_auth
             )
 
@@ -1421,7 +1460,7 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session(status=401)
             mock_cls.return_value = session
-            success, error_text, _ = await _submit_async_analysis(
+            success, error_text, _, _ = await _submit_async_analysis(
                 self._ASYNC_URL,
                 payload,
                 machine_auth.headers,
@@ -1452,7 +1491,7 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session(status=401)
             mock_cls.return_value = session
-            success, error_text, exc = await _submit_async_analysis(
+            success, error_text, exc, _ = await _submit_async_analysis(
                 self._ASYNC_URL,
                 payload,
                 machine_auth.headers,
@@ -1477,7 +1516,7 @@ class TestSubmitAsyncAnalysis:
             mock_cls.return_value = _make_post_session(
                 status=403, json_data={"detail": "Tenant is not entitled"}, reason="Forbidden"
             )
-            _, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+            _, error_text, _, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
 
         assert error_text == "The analysis server returned an error for your request: 403 - Tenant is not entitled"
 
@@ -1490,7 +1529,7 @@ class TestSubmitAsyncAnalysis:
             session = _make_post_session(status=403, reason="Forbidden")
             session.post.return_value.__aenter__.return_value.text = AsyncMock(return_value=FIREWALL_DENY_PAGE)
             mock_cls.return_value = session
-            success, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+            success, error_text, _, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
 
         assert not success
         assert error_text == FIREWALL_SHORT_ERROR
@@ -1506,7 +1545,7 @@ class TestSubmitAsyncAnalysis:
             session = _make_post_session(status=400, reason="Bad Request")
             session.post.return_value.__aenter__.return_value.json = AsyncMock(side_effect=ValueError("not json"))
             mock_cls.return_value = session
-            _, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+            _, error_text, _, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
 
         assert error_text == "The analysis server returned an error for your request: 400 - Bad Request"
 
@@ -1522,7 +1561,7 @@ class TestSubmitAsyncAnalysis:
             session = _make_post_session(status=400, reason="Bad Request")
             session.post.return_value.__aenter__.return_value.json = AsyncMock(side_effect=TimeoutError("slow"))
             mock_cls.return_value = session
-            success, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+            success, error_text, _, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
 
         assert success is False
         assert error_text == "The analysis server returned an error for your request: 400 - Bad Request"
@@ -1541,7 +1580,7 @@ class TestSubmitAsyncAnalysis:
             mock_cls.return_value = _make_post_session(
                 status=503, json_data={"detail": "Failed to enqueue scan; retry later"}, reason="Service Unavailable"
             )
-            success, error_text, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False, 3)
+            success, error_text, _, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False, 3)
 
         assert success is False
         assert error_text == (
@@ -1560,7 +1599,7 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session(status=202)
             mock_cls.return_value = session
-            success, error_text, exc = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
+            success, error_text, exc, _ = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False)
 
         assert success is True
         assert error_text is None
@@ -1581,7 +1620,9 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session_seq([_post_cm(status=status), _post_cm(status=202)])
             mock_cls.return_value = session
-            success, error_text, exc = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False, 3)
+            success, error_text, exc, _ = await _submit_async_analysis(
+                self._ASYNC_URL, payload, {}, "m", None, False, 3
+            )
 
         assert success is True
         assert error_text is None
@@ -1611,7 +1652,9 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session_seq([_post_cm(exc=exc), _post_cm(status=202)])
             mock_cls.return_value = session
-            success, error_text, err = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False, 3)
+            success, error_text, err, _ = await _submit_async_analysis(
+                self._ASYNC_URL, payload, {}, "m", None, False, 3
+            )
 
         assert success is True
         assert error_text is None
@@ -1631,7 +1674,9 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session(post_exc=TimeoutError("slow"))
             mock_cls.return_value = session
-            success, error_text, exc = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False, 3)
+            success, error_text, exc, _ = await _submit_async_analysis(
+                self._ASYNC_URL, payload, {}, "m", None, False, 3
+            )
 
         assert success is False
         assert "API timeout while scanning discovered servers" in error_text
@@ -1651,7 +1696,9 @@ class TestSubmitAsyncAnalysis:
         ):
             session = _make_post_session(post_exc=aiohttp.ClientError("boom"))
             mock_cls.return_value = session
-            success, error_text, exc = await _submit_async_analysis(self._ASYNC_URL, payload, {}, "m", None, False, 3)
+            success, error_text, exc, _ = await _submit_async_analysis(
+                self._ASYNC_URL, payload, {}, "m", None, False, 3
+            )
 
         assert success is False
         assert "Could not reach analysis server: boom" in error_text
@@ -1704,7 +1751,7 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
-                return_value=(True, None, None),
+                return_value=(True, None, None, None),
             ) as mock_submit,
             patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_session_class,
             patch("agent_scan.verify_api.get_hostname", return_value="my-host"),
@@ -1761,12 +1808,14 @@ class TestAnalyzeMachineAsyncRouting:
                     False,
                     "Unauthorized. Please check your push key.",
                     None,
+                    Failure.UNAUTHORIZED,
                 ),
             ) as mock_submit,
             patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_session_class,
             patch("agent_scan.verify_api.get_hostname", return_value="my-host"),
             patch("agent_scan.verify_api.get_username", return_value="alice"),
         ):
+            outcome = start_run()
             result = await analyze_machine(
                 inspected_paths=inspected_paths,
                 analysis_url=self._ANALYSIS_URL,
@@ -1787,6 +1836,7 @@ class TestAnalyzeMachineAsyncRouting:
         assert error is not None
         assert error.is_failure is True
         assert "Unauthorized" in error.message
+        assert outcome.exit_code() == 22
 
     @pytest.mark.asyncio
     async def test_prefetched_config_is_not_fetched_again(self):
@@ -1797,7 +1847,7 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
-                return_value=(True, None, None),
+                return_value=(True, None, None, None),
             ) as mock_submit,
         ):
             await analyze_machine(
@@ -1969,7 +2019,7 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
-                return_value=(True, None, None),
+                return_value=(True, None, None, None),
             ) as mock_submit,
             patch(
                 "agent_scan.verify_api.upload_skills",
@@ -2012,7 +2062,7 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
-                return_value=(True, None, None),
+                return_value=(True, None, None, None),
             ) as mock_submit,
             patch("agent_scan.verify_api.upload_skills", new_callable=AsyncMock) as mock_upload,
             patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_session_class,
@@ -2049,7 +2099,7 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
-                return_value=(True, None, None),
+                return_value=(True, None, None, None),
             ) as mock_submit,
             patch("agent_scan.machine_auth.fetch_access_token", return_value="fresh-token") as fetch_token,
         ):
@@ -2077,7 +2127,7 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
-                return_value=(True, None, None),
+                return_value=(True, None, None, None),
             ),
         ):
             await analyze_machine(
@@ -2094,7 +2144,7 @@ class TestAnalyzeMachineAsyncRouting:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raise_on_error", [False, True], ids=["default", "raise_on_error"])
     async def test_machine_auth_failed_submit_raises(self, raise_on_error):
-        """A rejected tenant submit exits the scan with 1, so scheduled runs see the failure."""
+        """A rejected tenant submit fails the scan with the route's code, so scheduled runs see why."""
         machine_auth = MachineCredential(MachineAuth("https://api.example.io", "tenant-1", "tok"))
 
         with (
@@ -2106,9 +2156,9 @@ class TestAnalyzeMachineAsyncRouting:
             patch(
                 "agent_scan.verify_api._submit_async_analysis",
                 new_callable=AsyncMock,
-                return_value=(False, "Analysis server returned 400.", None),
+                return_value=(False, "Analysis server returned 400.", None, Failure.CLIENT_ERROR),
             ),
-            pytest.raises(MachineAuthError, match="returned 400"),
+            pytest.raises(MachineAuthError, match="returned 400") as raised,
         ):
             await analyze_machine(
                 inspected_paths=[InspectedPath(client="cursor", path="/test/path")],
@@ -2117,6 +2167,7 @@ class TestAnalyzeMachineAsyncRouting:
                 machine_auth=machine_auth,
                 raise_on_error=raise_on_error,
             )
+        assert raised.value.exit_code == 27
 
     @pytest.mark.asyncio
     async def test_machine_auth_refresh_failure_raises(self):

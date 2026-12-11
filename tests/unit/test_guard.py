@@ -402,12 +402,12 @@ class TestExtractEnvFromCmd:
     "variant,is_windows,expected",
     [
         ("main", False, "bash '/x/snyk-agent-guard.sh' --client claude-code"),
-        ("main", True, "powershell -File 'C:\\hooks\\snyk-agent-guard.ps1' -Client claude-code"),
+        ("main", True, "powershell -NoProfile -File 'C:\\hooks\\snyk-agent-guard.ps1' -Client claude-code"),
         ("discover", False, "bash '/x/snyk-agent-guard-discover.sh' --client 'claude-code' --scope servers"),
         (
             "discover",
             True,
-            "powershell -File 'C:\\hooks\\snyk-agent-guard-discover.ps1' -Client claude-code -Scope servers",
+            "powershell -NoProfile -File 'C:\\hooks\\snyk-agent-guard-discover.ps1' -Client claude-code -Scope servers",
         ),
     ],
 )
@@ -456,7 +456,7 @@ class TestBuildHookCommand:
         script_path = Path("C:/Users/O'Brien/hook.ps1")
         cmd = _build_hook_command_powershell(script_path, "codex")
         expected_path = str(script_path).replace("'", "''")
-        assert cmd == f"powershell -File '{expected_path}' -Client codex"
+        assert cmd == f"powershell -NoProfile -File '{expected_path}' -Client codex"
 
 
 class TestAgentScanCommand:
@@ -548,7 +548,7 @@ class TestBuildDiscoverHookCommand:
             command = guard_module._build_discover_hook_command(Path(r"C:\hooks\snyk-agent-guard-discover.ps1"), client)
 
         assert command == (
-            rf"powershell -File 'C:\hooks\snyk-agent-guard-discover.ps1' -Client {client} -Scope servers"
+            rf"powershell -NoProfile -File 'C:\hooks\snyk-agent-guard-discover.ps1' -Client {client} -Scope servers"
         )
 
     def test_powershell_escapes_single_quotes_in_paths(self):
@@ -574,7 +574,7 @@ class TestHookInvocationRenderers:
         invocation = guard_module._HookInvocation(script_path=script_path, hook_client="codex")
         with patch(f"{_G}.IS_WINDOWS", True):
             argv = guard_module._render_argv(invocation)
-        assert argv == ["powershell", "-File", str(script_path), "-Client", "codex"]
+        assert argv == ["powershell", "-NoProfile", "-File", str(script_path), "-Client", "codex"]
 
     @pytest.mark.parametrize(
         "is_windows, expected_tail",
@@ -4679,6 +4679,31 @@ class TestPowerShellDiscoveryHookScript:
         assert recorded[0] == "guard discover --client claude-code --scope servers"
         assert json.loads("\n".join(recorded[1:])) == json.loads(payload)
 
+    def test_stderr_from_the_command_does_not_abort_discovery(self, tmp_path):
+        """Windows PowerShell 5.1 under "Stop" turns redirected stderr into a terminating error.
+
+        A launcher warning (e.g. uv's "Failed to set cwd to temp dir") must not stop discovery.
+        """
+        script = _get_script_path("snyk-agent-guard-discover.ps1")
+        marker = tmp_path / "invoked"
+        recorder = self._recording_stub(tmp_path, marker)
+        stub = tmp_path / "noisy-snyk-agent-scan.cmd"
+        stub.write_text(f'@echo off\r\necho warning: noisy launcher 1>&2\r\ncall "{recorder}" %*\r\n')
+        payload = '{"session_id":"s1"}'
+
+        result = self._run(
+            script,
+            ["-AgentScanCommand", str(stub), "-MachineId", "machine-42"],
+            {**os.environ, "MARKER": str(marker)},
+            payload=payload,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        recorded = marker.read_text().splitlines()
+        assert recorded[0] == "guard discover --client claude-code --scope servers"
+        assert json.loads("\n".join(recorded[1:])) == json.loads(payload)
+
     def test_command_from_an_earlier_version_runs_the_configured_command(self, tmp_path):
         """Earlier versions passed the values as parameters. They are still accepted, so those
         commands keep working until `guard install` rewrites them, and an installed configuration
@@ -4870,6 +4895,7 @@ class TestPowerShellHookScript:
         result = _run_installed_ps_hook(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4902,6 +4928,7 @@ class TestPowerShellHookScript:
         result = _run_installed_ps_hook(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4928,6 +4955,7 @@ class TestPowerShellHookScript:
         result = _run_installed_ps_hook(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4956,6 +4984,7 @@ class TestPowerShellHookScript:
         result = _run_installed_ps_hook(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -4985,6 +5014,7 @@ class TestPowerShellHookScript:
         result = _run_installed_ps_hook(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -5014,6 +5044,7 @@ class TestPowerShellHookScript:
         result = _run_installed_ps_hook(
             [
                 self._ps_cmd(),
+                "-NoProfile",
                 "-File",
                 str(script),
                 "-Client",
@@ -5051,6 +5082,7 @@ class TestPowerShellHookScript:
     def _failure_argv(self, url: str, script: Path | None = None, client: str = "claude-code") -> list[str]:
         return [
             self._ps_cmd(),
+            "-NoProfile",
             "-File",
             str(script or _get_script_path("snyk-agent-guard.ps1")),
             "-Client",
@@ -6563,7 +6595,14 @@ class TestInvokeHookScript:
             result = guard_module._invoke_hook_script(Path("C:/hook.ps1"), "claude-code", "{}")
 
         assert result == (True, "")
-        assert run.call_args.args[0] == ["powershell", "-File", str(Path("C:/hook.ps1")), "-Client", "claude-code"]
+        assert run.call_args.args[0] == [
+            "powershell",
+            "-NoProfile",
+            "-File",
+            str(Path("C:/hook.ps1")),
+            "-Client",
+            "claude-code",
+        ]
         assert "CLAUDE_CODE_ENTRYPOINT" not in run.call_args.kwargs["env"]
 
     def test_nonzero_exit_returns_stderr(self):
