@@ -492,13 +492,15 @@ def _run_install(args) -> None:
 
     scope = "managed" if managed else "user"
     snyk_token = ""
-    if not IS_WINDOWS and (managed or _install_runs_as_root()):
-        # Before anything is minted or written (see _check_install_not_redirected), env mode
-        # too: its scripts are still written, and run as root by a managed install.
-        for c in clients:
-            _check_install_not_redirected(
-                _config_path(c, getattr(args, "file", None), managed=managed), managed=managed
-            )
+    # Before anything is minted or written, for every client, env mode too: its scripts are
+    # still written (and run as root by a managed install).
+    for c in clients:
+        client_config_path = _config_path(c, getattr(args, "file", None), managed=managed)
+        if managed:
+            if not IS_WINDOWS:
+                _check_managed_install_not_redirected(client_config_path)
+        else:
+            _refuse_root_install_for_another_account(client_config_path)
 
     if machine_identity is not None:
         # Check the token command once before touching any config. A failure fails the install:
@@ -897,23 +899,16 @@ def _read_guard_config(path: Path) -> dict[str, str]:
         return {}
 
 
-def _hook_account(config_path: Path) -> tuple[int, int] | None:
-    """The (uid, gid) a user install run as root gives the guard configuration file, or None.
+def _foreign_owner(config_path: Path) -> int | None:
+    """The uid of another account that a user install run as root would write for, or None.
 
-    The file is private (0600), so it must belong to the account whose agent runs the hooks,
-    or they could not read it and would fail open. That is the owner of the agent config or
-    of the nearest directory above it, then of the home directory: the first of them that
-    exists and is not root's. A first install creates the config and its directories, so the
-    walk goes up past those that don't exist yet (e.g. ``--file ~x/.copilot/hooks/...`` finds
-    ``~x/.copilot`` or ``~x``). None when not running as root (what this process writes is
-    already the user's), on Windows (the file inherits the profile's ACL), or when all of them
-    are root's (the hooks directory is then root's to control too).
-
-    Raises GuardConfigBoundaryError when that owner has no account entry (a deleted account,
-    an unreachable directory service): the file and the test hook would have to stay root's,
-    in a directory that uid may still be able to change, so install stops before writing.
+    That is the owner of the agent config or of the nearest directory above it, then of the
+    home directory: the first of them that exists and is not root's. A first install creates
+    the config and its directories, so the walk goes up past those that don't exist yet (e.g.
+    ``--file ~x/.copilot/hooks/...`` finds ``~x/.copilot`` or ``~x``). None when not running
+    as root, on Windows, or when all of them are root's (root's own agents, e.g. in a container).
     """
-    if IS_WINDOWS or not hasattr(os, "geteuid") or os.geteuid() != 0:
+    if not _install_runs_as_root():
         return None
     path = Path(os.path.abspath(config_path))
     for candidate in (path, *path.parents, Path.home()):
@@ -922,19 +917,7 @@ def _hook_account(config_path: Path) -> tuple[int, int] | None:
         except OSError:
             continue
         if st.st_uid != 0:
-            # The account's own primary group, not the path's, which may be a shared one; the
-            # test hook runs with it too.
-            import pwd
-
-            try:
-                return st.st_uid, pwd.getpwuid(st.st_uid).pw_gid
-            except KeyError:
-                raise GuardConfigBoundaryError(
-                    f"Running as root, and {candidate} belongs to uid {st.st_uid}, which has no account "
-                    f"entry. Install can't give {GUARD_CONFIG_NAME} to that account or run the test hook "
-                    "as it, and won't run it as root from a directory that uid may control. Install as "
-                    "that user, or restore its account entry, and run install again."
-                ) from None
+            return st.st_uid
     return None
 
 
@@ -943,76 +926,42 @@ _GUARD_CONFIG_MAX_MODE = 0o644
 
 
 class GuardConfigBoundaryError(ValueError):
-    """The guard configuration file can't be kept as private as the agent config. Nothing is written."""
+    """Install can't keep the hook files within the bounds they need. Nothing is written."""
 
 
 def _install_runs_as_root() -> bool:
     return not IS_WINDOWS and hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-def _check_install_not_redirected(config_path: Path, *, managed: bool) -> None:
-    """Refuse an install whose hook files would be written outside the directory that bounds it.
+def _refuse_root_install_for_another_account(config_path: Path) -> None:
+    """Refuse a user install run as root into files another account controls.
 
-    Checked for a managed install, and for a user install run as root (e.g. by an MDM). The hooks
-    directory, the guard configuration file and the scripts must all resolve inside it:
-
-    - A managed install is bounded by the agent config's directory. Its guard configuration
-      file copies the agent config's read access, and the test hook runs the scripts as root.
-      Both rely on that directory (and those above it) to keep the push key private and the
-      scripts root's. For the same reason the managed agent config itself may not be a symlink
-      into another directory.
-    - A root-run user install writes into directories the user controls, and the user controls
-      every symlink in them, including the agent config's own directory (e.g. ``~/.claude``, or
-      Copilot's ``~/.copilot/hooks``). Such a link would have root replace, and hand to the user,
-      a file it points to, or write the push key wherever the user chose. So the boundary is not
-      the agent config's directory but the hook account's home directory (from its account
-      entry, not HOME, which may be root's): the hook files and the agent config's target must
-      resolve inside it. The agent config may be a symlink within it (dotfiles often are); the
-      hooks directory is derived from the link, not its target. With no hook account
-      (_hook_account: everything is root's, e.g. root in a container) there is nothing to check.
-
-    A config inside a symlinked directory is fine, as long as everything resolves inside the
-    boundary. Paths that don't exist yet resolve to themselves. This is checked before anything
-    is written; it does not stop a user who swaps in a symlink while a root-run install runs.
+    Root would write the push key and the scripts into directories that account can change:
+    any symlink there could have root replace a file elsewhere, and the hooks, which run as
+    that account, could not read a 0600 file root keeps. Run as that user instead, as the ADS
+    installer does, or use --managed. Root's own installs (everything root's) are not refused.
+    Raises GuardConfigBoundaryError before anything is minted or written.
     """
-    if managed:
-        _check_managed_install_not_redirected(config_path)
-        return
-    account = _hook_account(config_path)
-    if account is None:
-        return
-    import pwd
-
-    entry = pwd.getpwuid(account[0])
-    try:
-        home = Path(entry.pw_dir).resolve() if entry.pw_dir else Path("/")
-        destinations = (
-            config_path,
-            _hooks_dir(config_path),
-            _guard_config_path(config_path),
-            _forwarder_script_path(config_path),
-            _discover_script_path(config_path),
-        )
-        resolved = [(path, path.resolve()) for path in destinations]
-    except OSError:
-        return
-    if home == Path(home.anchor):
+    uid = _foreign_owner(config_path)
+    if uid is not None:
         raise GuardConfigBoundaryError(
-            f"Running as root, and {entry.pw_name}, whose agent runs these hooks, has no home directory "
-            f"({entry.pw_dir or 'none'}). Install writes the push key and the scripts only inside it. "
-            "Run install as that user."
+            f"Running as root, and {config_path} belongs to uid {uid}. A user install writes files that account "
+            "can change, so it can't run as root. Run install as that user (e.g. sudo -u <user> ...; the ADS "
+            "installer does this), or use --managed for machine-wide hooks."
         )
-    for path, target in resolved:
-        if not target.is_relative_to(home):
-            raise GuardConfigBoundaryError(
-                f"{path} resolves to {target}, outside {entry.pw_name}'s home directory {home}. Running as root, "
-                "install writes the push key and the scripts only inside it. Run install as that user, "
-                "or replace the symlink, and run install again."
-            )
 
 
 def _check_managed_install_not_redirected(config_path: Path) -> None:
-    """The managed half of _check_install_not_redirected: everything inside the agent config's directory."""
+    """Refuse a managed install whose hook files would be written outside the agent config's directory.
+
+    The hooks directory, the guard configuration file and the scripts must all resolve into it.
+    The guard configuration file copies the agent config's read access, and the test hook runs
+    the scripts as root; both rely on that directory (and those above it) to keep the push key
+    private and the scripts root's. For the same reason the managed agent config itself may not
+    be a symlink into another directory. A config inside a symlinked directory is fine, as
+    everything then resolves into the same real directory. Paths that don't exist yet resolve
+    to themselves. Checked before anything is minted or written.
+    """
     try:
         base = config_path.parent.resolve()
         destinations = (
@@ -1044,15 +993,15 @@ def _guard_config_access(config_path: Path, *, managed: bool) -> tuple[int | Non
     """The (mode, owner) the guard configuration file is written with; see _write_guard_config.
 
     The file holds the push key, so nobody may read it who could not read the agent config
-    that held the hook values before. A user install keeps it private (0600) to the hook
-    account (_hook_account). A managed install copies the read access of the managed agent
+    that held the hook values before. A user install keeps it private (0600) to this process's
+    account, which is the hooks' (root-run installs for another account are refused). A managed install copies the read access of the managed agent
     config it sits next to (its read bits, never exec or write for others, and as root its
     group), so a 0640 or 0600 policy stays as narrow. On a fresh managed install there is no
     such config yet: mode None means 0644 less the umask, as install then creates the config.
     Must be called before install rewrites the agent config. Windows has no modes here.
     """
     if not managed:
-        return 0o600, _hook_account(config_path)
+        return 0o600, None
     if IS_WINDOWS:
         return None, None
     try:
@@ -1263,27 +1212,17 @@ def _install_hooks(
     # Rendered (and validated) before any file is touched.
     guard_config = _render_guard_config(config_values)
     managed = scope == "managed"
-    if not IS_WINDOWS and (managed or _install_runs_as_root()):
-        # Before anything is touched, env mode too: its scripts are still written.
-        _check_install_not_redirected(config_path, managed=managed)
-    # A user install run as root (e.g. by an MDM) hands the private file to the hooks' account.
+    # Before anything is touched, env mode too: its scripts are still written.
+    if managed:
+        if not IS_WINDOWS:
+            _check_managed_install_not_redirected(config_path)
+    else:
+        _refuse_root_install_for_another_account(config_path)
     # Read before the agent config is rewritten: a managed file copies its read access.
     # A managed env-mode install writes no file, so there is nothing to keep private there.
     guard_config_mode, guard_config_owner = (
         (None, None) if managed and env_mode else _guard_config_access(config_path, managed=managed)
     )
-    if (
-        not managed
-        and not env_mode
-        and guard_config_owner is None
-        and not IS_WINDOWS
-        and hasattr(os, "geteuid")
-        and os.geteuid() == 0
-    ):
-        rich.print(
-            f"[yellow]Warning:[/yellow] Running as root, and {config_path} has no owner other than root; "
-            f"{GUARD_CONFIG_NAME} stays private to root, so only root's agents can read it."
-        )
 
     # The configuration file holds the hook values and is written before the test event,
     # which runs the installed script against it. If the install fails before the agent
@@ -1361,9 +1300,6 @@ def _install_hooks(
             config_current_checksum=config_current_checksum,
             config_new_checksum=config_new_checksum,
             **({"env": _env_mode_test_environment(config_values)} if env_mode else {}),
-            # A root-run user install has handed the hooks' files to that account, which can now
-            # change them, so the test hook runs with its rights, never root's.
-            run_as=None if managed else guard_config_owner,
         )
         if test_event.status == "rejected":
             rich.print("[bold red]Aborting install \u2014 test event failed.[/bold red]")
@@ -2678,41 +2614,6 @@ def _has_success_payload(stdout: str | None) -> bool:
     return isinstance(body, dict) and body.get("success") is True
 
 
-# What a test hook run as the hook account (a root-run user install) keeps of the installer's
-# environment: what the forwarder's curl and the token command need to reach the API, through a
-# proxy and its CA too (the ADS installer sets SSL_CERT_FILE for one). Nothing else: the account
-# can change the files the test runs, so its code must not see the installer's secrets, such as
-# a SNYK_TOKEN.
-_HOOK_ACCOUNT_ENV_KEYS = frozenset(
-    {
-        "PATH",
-        "LANG",
-        "TZ",
-        "TMPDIR",
-        *(f"{name}_proxy" for name in ("http", "https", "no", "all")),
-        *(f"{name}_PROXY" for name in ("HTTP", "HTTPS", "NO", "ALL")),
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "CURL_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-        "REQUESTS_CA_BUNDLE",
-    }
-)
-
-
-def _hook_account_environment(base: Mapping[str, str], uid: int, *, keep: Iterable[str] = ()) -> dict[str, str]:
-    """The environment a test hook run as *uid* gets: _HOOK_ACCOUNT_ENV_KEYS and ``LC_*`` from
-    *base*, the *keep* keys (env-mode hook values), and the account's own HOME, USER and LOGNAME."""
-    import pwd
-
-    kept = set(keep)
-    env = {k: v for k, v in base.items() if k in _HOOK_ACCOUNT_ENV_KEYS or k.startswith("LC_") or k in kept}
-    with contextlib.suppress(KeyError):  # a uid without a passwd entry gets no HOME/USER
-        account = pwd.getpwuid(uid)
-        env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
-    return env
-
-
 def _invoke_hook_script(
     script_path: Path,
     hook_client: str,
@@ -2721,13 +2622,8 @@ def _invoke_hook_script(
     require_success_payload: bool = False,
     timeout: float = _HOOK_SCRIPT_TIMEOUT_SECONDS,
     env: Mapping[str, str] | None = None,
-    run_as: tuple[int, int] | None = None,
 ) -> tuple[bool, str]:
     """Run the hook script with ``payload`` on stdin. Returns ``(ok, detail)``.
-
-    With ``run_as`` (uid, gid), POSIX only, the script runs as that account with no other
-    groups, from ``/``: a root-run user install has handed the hooks' files to it, so they
-    must never be executed with root's rights. Failing to switch fails the check.
 
     By default a zero exit code is success. With ``require_success_payload`` the script's
     stdout must additionally be a JSON object containing ``"success": true``, because the
@@ -2741,18 +2637,9 @@ def _invoke_hook_script(
     cmd = _render_argv(_HookInvocation(script_path=script_path, hook_client=hook_client))
     # Without *env* the script inherits this process's environment, as before.
     run_env = dict(os.environ) if env is None else dict(env)
-    if run_as is not None and not IS_WINDOWS:
-        # The hook account can change the files the test runs, so its code must not see the
-        # installer's environment. An env-mode *env* also holds the hook values it needs.
-        run_env = _hook_account_environment(
-            run_env, run_as[0], keep=_ENV_MODE_FORWARDER_KEYS if env is not None else ()
-        )
     # This subprocess verifies the install. Its inherited agent markers do not describe a hook invocation.
     for marker in SURFACE_MARKERS.get(hook_client, ()):
         run_env.pop(marker, None)
-    env_kwargs: dict[str, Any] = {"env": run_env}
-    if run_as is not None and not IS_WINDOWS:
-        env_kwargs.update(user=run_as[0], group=run_as[1], extra_groups=[], cwd="/")
 
     try:
         result = subprocess.run(
@@ -2761,7 +2648,7 @@ def _invoke_hook_script(
             capture_output=True,
             text=True,
             timeout=timeout,
-            **env_kwargs,
+            env=run_env,
         )
         if result.returncode != 0:
             return False, result.stderr.strip() or f"exit code {result.returncode}"
@@ -2817,7 +2704,6 @@ def _send_test_event(
     config_current_checksum: str | None = None,
     config_new_checksum: str | None = None,
     env: Mapping[str, str] | None = None,
-    run_as: tuple[int, int] | None = None,
 ) -> _TestEventResult:
     """Send a test hooksConfigured event by invoking the hook script, retrying outages.
 
@@ -2870,7 +2756,6 @@ def _send_test_event(
             # so each attempt gets what is left of the install budget, not the 15 s default.
             timeout=max(policy.time_limit - (time.monotonic() - started), 0.0) + _HOOK_SCRIPT_OVERHEAD_SECONDS,
             **({} if env is None else {"env": env}),
-            run_as=run_as,
         )
         elapsed = time.monotonic() - started
         if ok:

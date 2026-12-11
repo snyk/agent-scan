@@ -416,29 +416,22 @@ By default, `guard install` writes the hook values to `snyk-agent-guard.conf`, n
 `AGENT_SCAN_COMMAND`. The hook commands carry no values. The scripts parse the file line by line and never source or
 evaluate it.
 
-The file holds the push key. A user install writes it private (mode 0600) to the user whose agent runs the hooks;
-when root runs a user install (e.g. an MDM script), the file is given to the owner of the agent's configuration or of the
-nearest existing directory above it (or else of the home directory), the first that isn't root's, so the hooks can
-still read it, and runs its install-time test event as that user (with the user's primary group and only the environment
-the hook needs: `PATH`, locale, proxy and CA settings), never as root. If that owner has no account entry (a deleted
-account, an unreachable directory service), install stops before writing anything; install as that user or restore
-the account. A managed install writes it
-root-owned and exactly as readable as the managed agent configuration it sits next to: the same read permissions and
-group, so a 0640 or 0600 policy stays as narrow. On a fresh managed install it gets 0644 less the umask, as the agent
-configuration install creates then does. A managed install refuses a managed configuration that is a symlink into
-another directory, before anything is written: the file would sit next to the link, outside the access limits of the
-target's directory. Install with `--file <real path>` instead. A managed install also refuses, with or without
-`--no-config-file`, a `hooks` directory, `snyk-agent-guard.conf` or hook script that is a symlink outside the agent
-configuration's directory, before anything is written: the push key and the scripts the install-time test runs as
-root must stay behind that directory's access limits. A user install run as root writes into directories the user
-controls, where any link, including the agent configuration's own directory (such as `~/.claude` or
-`~/.copilot/hooks`), would have root replace the file it points to. So it writes only inside the home directory of the
-account that runs the hooks (from its account entry, not `HOME`): the agent configuration, the `hooks` directory,
-`snyk-agent-guard.conf` and the hook scripts must all resolve inside it, or install stops before writing anything. The
-agent configuration may be a symlink within that home: the hook files go next to the link. To install somewhere else,
-run install as that user. When everything is root's (root's own agents, e.g. in a container), none of this applies.
-These checks run before install writes; they can't stop a user from swapping in a symlink while a root-run install is
-running.
+The file holds the push key. A user install writes it private (mode 0600) to the user who runs install, which must be
+the user whose agent runs the hooks. Run as root, a user install into another account's files (the agent's
+configuration, the nearest existing directory above it, or else the home directory belongs to a user other than root)
+is refused with exit code 1 before anything is written: root would write the push key and the scripts into
+directories that user can change. Run install as that user (e.g. `sudo -u <user>`; the ADS installer does this), or use
+`--managed` for machine-wide hooks. When everything is root's (root's own agents, e.g. in a container), a user install
+as root works as usual. Uninstall is not restricted.
+
+A managed install writes the file root-owned and exactly as readable as the managed agent configuration it sits next
+to: the same read permissions and group, so a 0640 or 0600 policy stays as narrow. On a fresh managed install it gets
+0644 less the umask, as the agent configuration install creates then does. A managed install refuses a managed
+configuration that is a symlink into another directory, before anything is written: the file would sit next to the
+link, outside the access limits of the target's directory. Install with `--file <real path>` instead. A managed install
+also refuses, with or without `--no-config-file`, a `hooks` directory, `snyk-agent-guard.conf` or hook script that is a
+symlink outside the agent configuration's directory, before anything is written: the push key and the scripts the
+install-time test runs as root must stay behind that directory's access limits.
 
 The scripts resolve each value on its own:
 

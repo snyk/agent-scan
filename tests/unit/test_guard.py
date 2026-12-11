@@ -5551,56 +5551,31 @@ class TestInstallHooksOrchestration:
         }
         assert ctx["build"].call_args == mock_call(ctx["dest"], "claude-code")
 
-    def test_root_run_user_install_gives_the_guard_config_to_the_hook_account(self, ctx, tmp_path):
-        with patch(f"{_G}._hook_account", return_value=(501, 20)) as hook_account:
+    def test_root_run_user_install_of_roots_own_files_stays_private_to_root(self, ctx, tmp_path):
+        """Everything root's (root's own agents, e.g. in a container): an ordinary user install."""
+        with patch(f"{_G}._foreign_owner", return_value=None) as foreign_owner:
             config = self._call(tmp_path)
-        hook_account.assert_called_once_with(config)
-        assert ctx["write_guard_config"].call_args.kwargs == {"mode": 0o600, "owner": (501, 20)}
-
-    def test_root_run_user_install_runs_the_test_hook_as_the_hook_account(self, ctx, tmp_path):
-        """The account now owns the hooks' files and can change them, so root must not run them."""
-        with patch(f"{_G}._hook_account", return_value=(501, 20)):
-            self._call(tmp_path)
-        assert ctx["test_event"].call_args.kwargs["run_as"] == (501, 20)
-
-    @pytest.mark.parametrize("scope", ["user", "managed"])
-    def test_test_hook_runs_as_this_process_without_a_hook_account(self, ctx, tmp_path, scope):
-        with patch(f"{_G}._hook_account", return_value=None):
-            self._call(tmp_path, scope=scope)
-        assert ctx["test_event"].call_args.kwargs["run_as"] is None
+        foreign_owner.assert_called_once_with(config)
+        assert ctx["write_guard_config"].call_args.kwargs == {"mode": 0o600, "owner": None}
 
     def test_managed_install_keeps_the_guard_config_root_owned(self, ctx, tmp_path):
-        with patch(f"{_G}._hook_account", return_value=(501, 20)) as hook_account:
+        with patch(f"{_G}._foreign_owner", return_value=501) as foreign_owner:
             self._call(tmp_path, scope="managed")
-        hook_account.assert_not_called()
+        foreign_owner.assert_not_called()
         # No managed config exists yet: 0644 less the umask.
         assert ctx["write_guard_config"].call_args.kwargs == {"mode": None, "owner": None}
 
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
-    def test_root_run_user_install_without_a_hook_account_warns(self, ctx, tmp_path):
-        with patch(f"{_G}._hook_account", return_value=None), patch(f"{_G}.os.geteuid", return_value=0):
-            self._call(tmp_path)
-        assert any("only root's agents can read it" in m for m in self._print_messages(ctx))
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
-    def test_root_run_user_install_with_an_unresolvable_hook_account_writes_nothing(self, ctx, tmp_path):
-        """Root must not run the test hook from a directory that uid may control."""
-        refusal = guard_module.GuardConfigBoundaryError("uid 501 has no account entry")
+    def test_root_run_user_install_for_another_account_writes_nothing(self, ctx, tmp_path):
+        """Root would write the push key and the scripts where that account can change them."""
         with (
-            patch(f"{_G}._hook_account", side_effect=refusal),
-            patch(f"{_G}.os.geteuid", return_value=0),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match="uid 501"),
+            patch(f"{_G}._foreign_owner", return_value=501),
+            pytest.raises(guard_module.GuardConfigBoundaryError, match="belongs to uid 501"),
         ):
             self._call(tmp_path)
         ctx["write_guard_config"].assert_not_called()
         ctx["copy"].assert_not_called()
         ctx["test_event"].assert_not_called()
         ctx["write"].assert_not_called()
-
-    def test_user_install_not_run_as_root_does_not_warn_about_ownership(self, ctx, tmp_path):
-        with patch(f"{_G}._hook_account", return_value=None), patch(f"{_G}.os.geteuid", return_value=1000, create=True):
-            self._call(tmp_path)
-        assert not any("only root's agents can read it" in m for m in self._print_messages(ctx))
 
     @pytest.mark.parametrize("serial", ["C02XYZ123", "control-\x01\b\f\x1f"])
     def test_machine_serial_is_written_to_the_guard_config(self, ctx, tmp_path, serial):
@@ -5837,7 +5812,6 @@ class TestInstallHooksOrchestration:
             discover_new_checksum=_DISCOVER_NEW_CHECKSUM,
             config_current_checksum=None,
             config_new_checksum=ANY,
-            run_as=None,
         )
 
     def test_test_event_receives_empty_diff(self, ctx, tmp_path):
@@ -5857,7 +5831,6 @@ class TestInstallHooksOrchestration:
             discover_new_checksum=_DISCOVER_NEW_CHECKSUM,
             config_current_checksum=None,
             config_new_checksum=ANY,
-            run_as=None,
         )
 
     def test_test_event_not_first_install(self, ctx, tmp_path):
@@ -5876,7 +5849,6 @@ class TestInstallHooksOrchestration:
             discover_new_checksum=_DISCOVER_NEW_CHECKSUM,
             config_current_checksum=None,
             config_new_checksum=ANY,
-            run_as=None,
         )
 
     def test_test_event_push_key_changed(self, ctx, tmp_path):
@@ -5896,7 +5868,6 @@ class TestInstallHooksOrchestration:
             discover_new_checksum=_DISCOVER_NEW_CHECKSUM,
             config_current_checksum=None,
             config_new_checksum=ANY,
-            run_as=None,
         )
 
     def test_test_event_push_key_unchanged(self, ctx, tmp_path):
@@ -5916,7 +5887,6 @@ class TestInstallHooksOrchestration:
             discover_new_checksum=_DISCOVER_NEW_CHECKSUM,
             config_current_checksum=None,
             config_new_checksum=ANY,
-            run_as=None,
         )
 
     # ---------------------------------------------------------------
@@ -6588,88 +6558,6 @@ class TestInvokeHookScript:
         with patch(f"{_G}.IS_WINDOWS", False), patch("subprocess.run", return_value=completed):
             result = guard_module._invoke_hook_script(Path("/hook.sh"), "cursor", "{}")
         assert result == (False, "bad request")
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
-    def test_run_as_drops_to_that_account_with_no_other_groups(self):
-        completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
-        with patch(f"{_G}.IS_WINDOWS", False), patch("subprocess.run", return_value=completed) as run:
-            result = guard_module._invoke_hook_script(PurePosixPath("/hook.sh"), "claude-code", "{}", run_as=(501, 20))
-        assert result == (True, "")
-        kwargs = run.call_args.kwargs
-        assert (kwargs["user"], kwargs["group"], kwargs["extra_groups"], kwargs["cwd"]) == (501, 20, [], "/")
-
-    _INSTALLER_ENV: ClassVar[dict[str, str]] = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": "/var/root",
-        "USER": "root",
-        "LANG": "en_US.UTF-8",
-        "LC_ALL": "C",
-        "https_proxy": "http://proxy:3128",
-        "NO_PROXY": "localhost",
-        "SSL_CERT_FILE": "/etc/ads/proxy-ca.pem",
-        "SNYK_TOKEN": "installer-api-token",
-        "PUSH_KEY": "pk-from-installer",
-        "ADS_TOKEN_COMMAND": "/opt/ads/token",
-        "SECRET_X": "x",
-    }
-
-    def _run_as_env(self, monkeypatch, env=None):
-        for key in list(os.environ):
-            monkeypatch.delenv(key)
-        for key, value in self._INSTALLER_ENV.items():
-            monkeypatch.setenv(key, value)
-        completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
-        account = SimpleNamespace(pw_dir="/Users/x", pw_name="x", pw_gid=20)
-        with (
-            patch(f"{_G}.IS_WINDOWS", False),
-            patch("subprocess.run", return_value=completed) as run,
-            patch("pwd.getpwuid", return_value=account),
-        ):
-            guard_module._invoke_hook_script(
-                PurePosixPath("/hook.sh"),
-                "claude-code",
-                "{}",
-                run_as=(501, 20),
-                **({} if env is None else {"env": env}),
-            )
-        return run.call_args.kwargs["env"]
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
-    def test_run_as_passes_only_what_the_hook_needs(self, monkeypatch):
-        env = self._run_as_env(monkeypatch)
-        assert env == {
-            "PATH": "/usr/bin:/bin",
-            "LANG": "en_US.UTF-8",
-            "LC_ALL": "C",
-            "https_proxy": "http://proxy:3128",
-            "NO_PROXY": "localhost",
-            "SSL_CERT_FILE": "/etc/ads/proxy-ca.pem",
-            # The account's own, not root's.
-            "HOME": "/Users/x",
-            "USER": "x",
-            "LOGNAME": "x",
-        }
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
-    def test_run_as_in_env_mode_also_passes_the_hook_values(self, monkeypatch):
-        values = {"PUSH_KEY": "pk-1", "REMOTE_HOOKS_BASE_URL": "https://api.snyk.io", "MACHINE_ID": "m-1"}
-        env = self._run_as_env(monkeypatch, env={**self._INSTALLER_ENV, **values})
-        assert {k: env[k] for k in values} == values
-        assert "SNYK_TOKEN" not in env and "ADS_TOKEN_COMMAND" not in env and "SECRET_X" not in env
-
-    def test_without_run_as_the_script_runs_as_this_process(self):
-        completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
-        with patch(f"{_G}.IS_WINDOWS", False), patch("subprocess.run", return_value=completed) as run:
-            guard_module._invoke_hook_script(PurePosixPath("/hook.sh"), "claude-code", "{}")
-        assert not {"user", "group", "extra_groups", "cwd"} & run.call_args.kwargs.keys()
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
-    def test_failing_to_switch_accounts_fails_the_check(self):
-        with patch(f"{_G}.IS_WINDOWS", False), patch("subprocess.run", side_effect=PermissionError("setgroups")):
-            ok, detail = guard_module._invoke_hook_script(
-                PurePosixPath("/hook.sh"), "claude-code", "{}", run_as=(501, 20)
-            )
-        assert (ok, detail) == (False, "setgroups")
 
 
 class TestInvokeHookScriptSuccessPayload:
@@ -7614,17 +7502,6 @@ def _fake_homes(tmp_path, installed_clients, *, users=("tester",)):
     return patch(f"{_G}.get_readable_home_directories", return_value=homes)
 
 
-@contextlib.contextmanager
-def _root_run_for_hook_account(home: Path | str, uid: int = 501):
-    """A root-run user install whose hook account (*uid*, named ``u``) has *home* as its home directory."""
-    entry = SimpleNamespace(pw_uid=uid, pw_gid=uid + 1000, pw_name="u", pw_dir=str(home))
-    with (
-        patch(f"{_G}._hook_account", return_value=(uid, uid + 1000)),
-        patch("pwd.getpwuid", return_value=entry),
-    ):
-        yield
-
-
 class TestRunInstallSendsServersDiscovered:
     @pytest.mark.parametrize("serial,expected", [(None, ""), ("   ", ""), (" C02XYZ123 ", "C02XYZ123")])
     def test_serial_is_captured_once_before_install_and_discovery(self, tmp_path, monkeypatch, serial, expected):
@@ -7698,31 +7575,44 @@ class TestRunInstallSendsServersDiscovered:
         mint.assert_not_called()
         assert list(outside.iterdir()) == []
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership")
     @pytest.mark.parametrize("euid,refused", [(0, True), (1000, False)], ids=["as-root", "as-the-user"])
-    def test_user_install_refuses_a_redirected_hooks_directory_only_as_root(self, tmp_path, monkeypatch, euid, refused):
-        """Run as root, a user's link would redirect root's writes. Run as the user, install can only
-        write where the user already can."""
+    def test_user_install_into_another_account_is_refused_only_as_root(self, tmp_path, monkeypatch, euid, refused):
+        """tmp_path belongs to the (non-root) account running the tests: as root, that is another
+        account's directory. Refused before anything is minted or written, and run_guard exits 1."""
+        if os.geteuid() == 0:
+            pytest.skip("needs a non-root owner for tmp_path")
         monkeypatch.setenv("PUSH_KEY", "headless-pk")
         (tmp_path / "config.json").write_text("{}")
-        outside = tmp_path.parent / f"{tmp_path.name}-outside"
-        outside.mkdir()
-        (tmp_path / "hooks").symlink_to(outside, target_is_directory=True)
+        args = self._args(tmp_path)
+        args.guard_command = "install"
         with (
             patch(f"{_G}.os.geteuid", return_value=euid),
-            _root_run_for_hook_account(tmp_path),
             patch(f"{_G}._install_hooks") as install,
             patch(f"{_G}.mint_push_key") as mint,
             patch(f"{_G}._send_servers_discovered_event", return_value=True),
+            patch(f"{_G}.rich") as rich_mock,
         ):
-            if refused:
-                with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside)):
-                    _run_install(self._args(tmp_path))
-            else:
-                _run_install(self._args(tmp_path))
+            assert guard_module.run_guard(args) == (1 if refused else 0)
         assert install.called is not refused
         mint.assert_not_called()
-        assert list(outside.iterdir()) == []
+        if refused:
+            assert f"belongs to uid {os.getuid()}" in str(rich_mock.print.call_args)
+        assert (tmp_path / "config.json").read_text() == "{}"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership")
+    def test_managed_install_as_root_is_not_refused_for_another_account(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PUSH_KEY", "headless-pk")
+        (tmp_path / "config.json").write_text("{}")
+        with (
+            patch(f"{_G}.os.geteuid", return_value=0),
+            patch(f"{_G}._foreign_owner", return_value=501) as foreign_owner,
+            patch(f"{_G}._install_hooks", return_value=Path("/installed/claude/hook.sh")) as install,
+            patch(f"{_G}._send_servers_discovered_event", return_value=True),
+        ):
+            _run_install(self._args(tmp_path, managed=True))
+        foreign_owner.assert_not_called()
+        install.assert_called_once()
 
     @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
     def test_run_guard_reports_the_refusal_without_a_traceback(self, tmp_path, monkeypatch):
@@ -10972,10 +10862,8 @@ class TestHookConfigFile:
 class TestGuardConfigAccess:
     """_guard_config_access: the mode and owner the guard configuration file is written with."""
 
-    def test_user_install_is_private_to_the_hook_account(self, tmp_path):
-        with patch(f"{_G}._hook_account", return_value=(501, 20)) as hook_account:
-            assert guard_module._guard_config_access(tmp_path / "settings.json", managed=False) == (0o600, (501, 20))
-        hook_account.assert_called_once_with(tmp_path / "settings.json")
+    def test_user_install_is_private_to_this_process(self, tmp_path):
+        assert guard_module._guard_config_access(tmp_path / "settings.json", managed=False) == (0o600, None)
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX modes")
     @pytest.mark.parametrize(
@@ -11005,7 +10893,7 @@ class TestGuardConfigAccess:
         link = tmp_path / "managed-settings.json"
         link.symlink_to(private / "managed-settings.json")
         with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(private)):
-            guard_module._check_install_not_redirected(link, managed=True)
+            guard_module._check_managed_install_not_redirected(link)
 
     @staticmethod
     def _managed_dir(tmp_path):
@@ -11021,7 +10909,7 @@ class TestGuardConfigAccess:
         config, outside = self._managed_dir(tmp_path)
         (config.parent / "hooks").symlink_to(outside, target_is_directory=True)
         with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside)):
-            guard_module._check_install_not_redirected(config, managed=True)
+            guard_module._check_managed_install_not_redirected(config)
 
     @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
     @pytest.mark.parametrize(
@@ -11032,132 +10920,17 @@ class TestGuardConfigAccess:
         (config.parent / "hooks").mkdir()
         (config.parent / "hooks" / name).symlink_to(outside / name)
         with pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / name)):
-            guard_module._check_install_not_redirected(config, managed=True)
+            guard_module._check_managed_install_not_redirected(config)
 
     @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
     def test_managed_hooks_directory_symlinked_inside_the_directory_is_allowed(self, tmp_path):
         config, _ = self._managed_dir(tmp_path)
         (config.parent / "real-hooks").mkdir()
         (config.parent / "hooks").symlink_to(config.parent / "real-hooks", target_is_directory=True)
-        guard_module._check_install_not_redirected(config, managed=True)
-
-    @staticmethod
-    def _user_home(tmp_path):
-        """A hook account's home with ~/.claude/settings.json, and a directory outside it."""
-        home = tmp_path / "home"
-        (home / ".claude").mkdir(parents=True)
-        (home / ".claude" / "settings.json").write_text("{}")
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        return home, home / ".claude" / "settings.json", outside
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_user_hooks_directory_symlinked_elsewhere_is_refused(self, tmp_path):
-        """A root-run user install would write the push key wherever the user's link points."""
-        home, config, outside = self._user_home(tmp_path)
-        (config.parent / "hooks").symlink_to(outside, target_is_directory=True)
-        with (
-            _root_run_for_hook_account(home),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match="Running as root"),
-        ):
-            guard_module._check_install_not_redirected(config, managed=False)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_user_agent_config_directory_symlinked_elsewhere_is_refused(self, tmp_path):
-        """~/.claude itself is the user's link: everything resolves into its target, which must not
-        become the boundary (root would create a user-owned .conf in, say, /etc/ld.so.conf.d)."""
-        home, _, outside = self._user_home(tmp_path)
-        (outside / "settings.json").write_text("{}")
-        shutil.rmtree(home / ".claude")
-        (home / ".claude").symlink_to(outside, target_is_directory=True)
-        with (
-            _root_run_for_hook_account(home),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match="outside u's home directory"),
-        ):
-            guard_module._check_install_not_redirected(home / ".claude" / "settings.json", managed=False)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_copilot_hooks_directory_symlinked_elsewhere_is_refused(self, tmp_path):
-        """Copilot's config lives in ~/.copilot/hooks, which is then also the hooks directory."""
-        home, _, outside = self._user_home(tmp_path)
-        (home / ".copilot").mkdir()
-        (home / ".copilot" / "hooks").symlink_to(outside, target_is_directory=True)
-        config = home / ".copilot" / "hooks" / "snyk-agent-guard.json"
-        with (
-            _root_run_for_hook_account(home),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside)),
-        ):
-            guard_module._check_install_not_redirected(config, managed=False)
-        assert list(outside.iterdir()) == []
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_user_guard_config_symlinked_to_a_root_file_is_refused(self, tmp_path):
-        """Root would replace the file the link points to and hand it to the user."""
-        home, config, outside = self._user_home(tmp_path)
-        (config.parent / "hooks").mkdir()
-        (config.parent / "hooks" / guard_module.GUARD_CONFIG_NAME).symlink_to(outside / "sudoers")
-        with (
-            _root_run_for_hook_account(home),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / "sudoers")),
-        ):
-            guard_module._check_install_not_redirected(config, managed=False)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_user_agent_config_symlinked_inside_the_home_is_allowed(self, tmp_path):
-        """Dotfiles often link the agent config; the hooks directory sits next to the link."""
-        home, config, _ = self._user_home(tmp_path)
-        (home / "dotfiles").mkdir()
-        (home / "dotfiles" / "settings.json").write_text("{}")
-        config.unlink()
-        config.symlink_to(home / "dotfiles" / "settings.json")
-        (home / "real-hooks").mkdir()
-        (config.parent / "hooks").symlink_to(home / "real-hooks", target_is_directory=True)
-        with _root_run_for_hook_account(home):
-            guard_module._check_install_not_redirected(config, managed=False)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_user_agent_config_symlinked_outside_the_home_is_refused(self, tmp_path):
-        """Root would rewrite the file the link points to."""
-        home, config, outside = self._user_home(tmp_path)
-        (outside / "settings.json").write_text("{}")
-        config.unlink()
-        config.symlink_to(outside / "settings.json")
-        with (
-            _root_run_for_hook_account(home),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match=str(outside / "settings.json")),
-        ):
-            guard_module._check_install_not_redirected(config, managed=False)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
-    def test_file_outside_the_hook_account_home_is_refused(self, tmp_path):
-        home, _, outside = self._user_home(tmp_path)
-        with (
-            _root_run_for_hook_account(home),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match="Run install as that user"),
-        ):
-            guard_module._check_install_not_redirected(outside / ".claude" / "settings.json", managed=False)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX accounts")
-    @pytest.mark.parametrize("pw_dir", ["", "/"])
-    def test_hook_account_without_a_home_directory_is_refused(self, tmp_path, pw_dir):
-        """A home of / would put every path in bounds."""
-        _, config, _ = self._user_home(tmp_path)
-        with (
-            _root_run_for_hook_account(pw_dir),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match="has no home directory"),
-        ):
-            guard_module._check_install_not_redirected(config, managed=False)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
-    def test_user_install_without_a_hook_account_is_not_checked(self, tmp_path):
-        """Not root, or everything is root's (root in a container): no other account controls the path."""
-        _, config, outside = self._user_home(tmp_path)
-        (config.parent / "hooks").symlink_to(outside, target_is_directory=True)
-        with patch(f"{_G}._hook_account", return_value=None):
-            guard_module._check_install_not_redirected(config, managed=False)
+        guard_module._check_managed_install_not_redirected(config)
 
     def test_fresh_managed_install_passes_the_redirect_check(self, tmp_path):
-        guard_module._check_install_not_redirected(tmp_path / "missing" / "managed-settings.json", managed=True)
+        guard_module._check_managed_install_not_redirected(tmp_path / "missing" / "managed-settings.json")
 
     @pytest.mark.skipif(IS_WINDOWS, reason="symlinks need privileges on Windows")
     def test_managed_config_in_a_symlinked_directory_is_allowed(self, tmp_path):
@@ -11168,7 +10941,7 @@ class TestGuardConfigAccess:
         (real / "managed-settings.json").chmod(0o640)
         (tmp_path / "linked").symlink_to(real, target_is_directory=True)
         config = tmp_path / "linked" / "managed-settings.json"
-        guard_module._check_install_not_redirected(config, managed=True)
+        guard_module._check_managed_install_not_redirected(config)
         with patch(f"{_G}.os.geteuid", return_value=1000):
             mode, _ = guard_module._guard_config_access(config, managed=True)
         assert mode == 0o640
@@ -11183,67 +10956,21 @@ class TestGuardConfigAccess:
             assert guard_module._guard_config_access(config, managed=True) == (None, None)
 
 
-class TestHookAccount:
-    """_hook_account: who a root-run user install gives the private guard configuration to."""
+class TestForeignOwner:
+    """_foreign_owner: the other account a user install run as root would write for."""
 
     @staticmethod
     @contextlib.contextmanager
-    def _owners(owners: dict[Path, int], primary_gids: dict[int, int] | None = None):
-        """Patch Path.stat so each path in *owners* reports that uid (gid uid + 1000); others are
-        missing. pwd knows every uid (primary gid uid + 1000), or only those in *primary_gids*."""
+    def _owners(owners: dict[Path, int]):
+        """Patch Path.stat so each path in *owners* reports that uid; others are missing."""
 
         def fake_stat(self, *args, **kwargs):
             if self in owners:
-                return SimpleNamespace(st_uid=owners[self], st_gid=owners[self] + 1000)
+                return SimpleNamespace(st_uid=owners[self])
             raise FileNotFoundError(self)
 
-        def fake_getpwuid(uid):
-            if primary_gids is None:
-                return SimpleNamespace(pw_gid=uid + 1000)
-            if uid in primary_gids:
-                return SimpleNamespace(pw_gid=primary_gids[uid])
-            raise KeyError(uid)
-
-        with patch.object(Path, "stat", fake_stat), patch("pwd.getpwuid", side_effect=fake_getpwuid):
+        with patch.object(Path, "stat", fake_stat):
             yield
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
-    def test_an_account_without_a_passwd_entry_stops_the_install(self, tmp_path):
-        """Its group would be a guess, and root must not run the test from a directory that uid
-        may control, so install stops before writing anything."""
-        config = tmp_path / "settings.json"
-        with (
-            patch(f"{_G}.os.geteuid", return_value=0),
-            self._owners({config: 501, tmp_path: 502}, primary_gids={}),
-            patch.object(Path, "home", return_value=Path("/home/u")),
-            pytest.raises(guard_module.GuardConfigBoundaryError, match="uid 501"),
-        ):
-            guard_module._hook_account(config)
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
-    def test_everything_owned_by_root_is_no_hook_account(self, tmp_path):
-        config = tmp_path / "settings.json"
-        home = Path("/home/u")
-        with (
-            patch(f"{_G}.os.geteuid", return_value=0),
-            self._owners({config: 0, tmp_path: 0, home: 0}, primary_gids={}),
-            patch.object(Path, "home", return_value=home),
-        ):
-            assert guard_module._hook_account(config) is None
-
-    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
-    def test_the_account_primary_group_not_the_path_group(self, tmp_path):
-        config = tmp_path / "settings.json"
-        with (
-            patch(f"{_G}.os.geteuid", return_value=0),
-            self._owners({config: 501}, primary_gids={501: 20}),
-            patch.object(Path, "home", return_value=Path("/home/u")),
-        ):
-            assert guard_module._hook_account(config) == (501, 20)
-
-    def test_none_when_not_running_as_root(self, tmp_path):
-        with patch(f"{_G}.os.geteuid", return_value=1000, create=True):
-            assert guard_module._hook_account(tmp_path / "settings.json") is None
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
     def test_the_agent_config_owner_first(self, tmp_path):
@@ -11253,7 +10980,7 @@ class TestHookAccount:
             self._owners({config: 501, tmp_path: 502}),
             patch.object(Path, "home", return_value=Path("/home/u")),
         ):
-            assert guard_module._hook_account(config) == (501, 1501)
+            assert guard_module._foreign_owner(config) == 501
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
     def test_walks_up_past_directories_a_first_install_has_not_created_yet(self):
@@ -11266,7 +10993,7 @@ class TestHookAccount:
             self._owners({user_home / ".copilot": 501, user_home: 501, Path("/Users"): 0, Path("/"): 0}),
             patch.object(Path, "home", return_value=Path("/var/root")),
         ):
-            assert guard_module._hook_account(config) == (501, 1501)
+            assert guard_module._foreign_owner(config) == 501
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
     def test_skips_root_owned_and_missing_paths_down_to_the_home_directory(self, tmp_path):
@@ -11276,21 +11003,26 @@ class TestHookAccount:
             self._owners({tmp_path: 0, home: 501}),
             patch.object(Path, "home", return_value=home),
         ):
-            assert guard_module._hook_account(config) == (501, 1501)
+            assert guard_module._foreign_owner(config) == 501
 
     @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ownership")
     def test_none_when_everything_is_root_owned(self, tmp_path):
+        """Root's own agents, e.g. in a container."""
         config, home = tmp_path / "settings.json", Path("/root")
         with (
             patch(f"{_G}.os.geteuid", return_value=0),
             self._owners({config: 0, tmp_path: 0, home: 0}),
             patch.object(Path, "home", return_value=home),
         ):
-            assert guard_module._hook_account(config) is None
+            assert guard_module._foreign_owner(config) is None
+
+    def test_none_when_not_running_as_root(self, tmp_path):
+        with patch(f"{_G}.os.geteuid", return_value=1000, create=True):
+            assert guard_module._foreign_owner(tmp_path / "settings.json") is None
 
     def test_none_on_windows(self, tmp_path):
         with patch(f"{_G}.IS_WINDOWS", True):
-            assert guard_module._hook_account(tmp_path / "settings.json") is None
+            assert guard_module._foreign_owner(tmp_path / "settings.json") is None
 
 
 class _SuccessHookHandler(_HookHandler):
