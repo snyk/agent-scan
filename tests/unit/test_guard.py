@@ -10571,7 +10571,7 @@ class TestRestoreHookScript:
         _claude_settings_with(config, _CONF_POSIX_CMD)
         main_script = guard_module._forwarder_script_path(config)
         discover_script = guard_module._discover_script_path(config)
-        main_script.parent.mkdir()
+        main_script.parent.mkdir(exist_ok=True)
         main_script.write_bytes(b"later forwarder")
         discover_script.write_bytes(b"later discover")
         with contextlib.ExitStack() as stack:
@@ -10631,3 +10631,40 @@ class TestRestoreHookScript:
         assert main_script.read_bytes() == (bundled / main_script.name).read_bytes()
         assert discover_script.read_bytes() == (bundled / discover_script.name).read_bytes()
         assert _CONF_POSIX_CMD not in config.read_text()
+
+    def test_install_removes_a_later_versions_config_file(self, tmp_path):
+        # This version's hooks carry their values on the command, so the .conf a later version
+        # left behind (with its push key) is unused and goes.
+        config = tmp_path / "settings.json"
+        _claude_settings_with(config, _CONF_POSIX_CMD)
+        conf = _write_guard_conf(config, PUSH_KEY="pk-later", TENANT_ID="tid-1")
+        with (
+            patch(f"{_G}._agent_scan_command", return_value="/usr/local/bin/snyk-agent-scan"),
+            patch(f"{_G}._send_test_event", return_value=_TEST_EVENT_SENT),
+            patch(f"{_G}.rich"),
+        ):
+            _install_hooks(
+                "claude",
+                "claude-code",
+                "pk-test",
+                "https://api.snyk.io",
+                config,
+                "user",
+                "Claude Code",
+                False,
+                "tid-1",
+                "",
+                "m-1",
+                machine_serial="",
+            )
+
+        assert not conf.exists()
+        assert _CONF_POSIX_CMD not in config.read_text()
+
+    def test_failed_install_keeps_a_later_versions_config_file(self, tmp_path):
+        # The later version's hooks are still in effect after a failed install and need it.
+        config = tmp_path / "settings.json"
+        conf = _write_guard_conf(config, PUSH_KEY="pk-later")
+        self._install_over_later_version(tmp_path, patch(f"{_G}._send_test_event", return_value=_TEST_EVENT_REJECTED))
+
+        assert conf.read_text().endswith("PUSH_KEY=pk-later\n")

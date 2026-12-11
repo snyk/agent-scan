@@ -90,7 +90,7 @@ _DETECTION_RE = re.compile(
     re.DOTALL,
 )
 # Written next to the hook scripts by later versions, which read the hook values from it. This
-# version's scripts never read it; uninstall removes it so no push key is left on disk.
+# version's scripts never read it; install and uninstall remove it so no push key is left on disk.
 GUARD_CONFIG_NAME = "snyk-agent-guard.conf"
 # Tenant ids are UUIDs. The hook scripts put the id in the URL path unescaped, so install refuses
 # one that would need escaping there.
@@ -929,6 +929,13 @@ def _install_hooks(
     # Outside the rollback: the new hooks are live and run the new scripts, so a failure from
     # here on must not put the previous scripts back.
     _finish_client_config(client, config_path)
+    # A later version's hooks read their values (the push key among them) from GUARD_CONFIG_NAME.
+    # The hooks just written carry them on the command and this version's scripts never read the
+    # file, so remove it rather than leave a push key on disk that nothing uses.
+    guard_config = _hooks_dir(config_path) / GUARD_CONFIG_NAME
+    if guard_config.is_file():
+        guard_config.unlink()
+        rich.print(f"[green]✓[/green]  Removed unused configuration file [dim]{guard_config}[/dim]")
     if not install_discovery and discover_script_path.exists():
         discover_script_path.unlink()
         rich.print(f"[green]✓[/green]  Removed stale hook script [dim]{discover_script_path}[/dim]")
