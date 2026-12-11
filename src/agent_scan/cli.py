@@ -260,8 +260,9 @@ def warn_deprecated_control_flags(args) -> None:
     """Warn once per invocation for each deprecated control-server flag used.
 
     --control-server-H is a generic "additional header" flag, so it only
-    warns when it's actually carrying the x-client-id push-key trick, not
-    when it's used for an unrelated custom header. --control-identifier
+    warns when it carries a push key as an x-client-id header (the legacy
+    push-key workaround), not when it's used for an unrelated custom
+    header. --control-identifier
     warns on any use, even though --machine-id can only hold a single value
     and can't represent the distinct identifiers a multi-control-server
     setup requires — the warning still nudges toward the replacement for

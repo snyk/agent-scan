@@ -306,6 +306,7 @@ snyk-agent-scan scan [CONFIG_FILE...]       Scan MCP servers and skills (default
 snyk-agent-scan inspect [CONFIG_FILE...]    Inspect components without analysis
 snyk-agent-scan evo [CONFIG_FILE...]        Mint a push key, scan, upload to Snyk Evo, and revoke the key
 snyk-agent-scan guard [COMMAND]             Install, uninstall, or show Agent Guard hook status
+snyk-agent-scan version                     Print the installed version
 snyk-agent-scan help                        Display help
 ```
 
@@ -356,7 +357,7 @@ v0.5.x emits issue-code findings and path-keyed `ScanPathResult` JSON. See the [
 --config-file FILE                Load options from a YAML configuration file
 --push-key KEY                    Push key for unattended enterprise analysis
 --machine-id ID                   Non-anonymous machine identifier
---token-command PATH              Machine identity token command (pair with --tenant-id)
+--token-command PATH              Machine identity token command, v0.7.2+ (pair with --tenant-id)
 --tenant-id ID                    Snyk tenant ID for machine identity scans
 --ignore-risks NAMES              Comma-separated risk names to omit from output and CI evaluation
 --ignore-failure-codes CODES      Comma-separated X codes to omit from CI evaluation

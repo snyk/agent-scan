@@ -113,9 +113,9 @@ The URL version must match the request and response models used by the installed
 | `--push-key KEY` | string | — | Push key used to authenticate with the analysis server. Replaces the soon-to-be-deprecated `--control-server-H "x-client-id: <push-key>"` pattern below and does not require a `--control-server` block. |
 | `--machine-id ID` | string | — | Non-anonymous identifier for this machine (for example, email, hostname, or serial number). Replaces the soon-to-be-deprecated `--control-identifier` below. |
 
-If both a new flag and its soon-to-be-deprecated equivalent are given, the new flag wins. Using `--control-server-H` for the `x-client-id` trick or passing `--control-identifier` emits a one-time deprecation warning pointing at `--push-key` / `--machine-id`.
+If both a new flag and its soon-to-be-deprecated equivalent are given, the new flag wins. Passing a push key as an `x-client-id` header through `--control-server-H` (a legacy workaround), or passing `--control-identifier`, emits a one-time deprecation warning pointing at `--push-key` / `--machine-id`.
 
-### Machine identity (`scan` only, v0.6 and later)
+### Machine identity (`scan` only, v0.7.2 and later)
 
 The ADS installer passes these in the scheduled scan's config file (`token_command` and `tenant_id`) for user-mode installs of an enrolled machine, instead of a push key.
 
@@ -126,7 +126,7 @@ The ADS installer passes these in the scheduled scan's config file (`token_comma
 
 Machine mode needs both values:
 
-- **Both set (machine mode):** the scan runs the token command at the start, and again right before the asynchronous analysis submit so a long scan does not send an expired token. It calls the tenant routes on the `--analysis-url` API with `Authorization: Bearer <token>` and no push key: the Agent Scan config (`/hidden/tenants/{tenant_id}/agent-scan/config`), asynchronous analysis (`.../agent-scan/async/analysis`) and backend-driven discovery (`.../coding-agent-discovery/sessions`), at version `2024-10-15`. Without `--machine-id`, the scan identifies the machine by its hostname. The scan fails with an error when the token command is not an absolute path (exit code 2) or fails (non-zero exit, timeout, no single token on stdout; exit code 101), when the tenant config cannot be read (`1x`), or when the analysis submit fails (`2x`). See the [exit code reference](exit-codes.md). The error never includes the token command's output. It never falls back to the push key.
+- **Both set (machine mode):** the scan runs the token command at the start, and again right before the asynchronous analysis submit so a long scan does not send an expired token. If a tenant config, remote discovery, or asynchronous analysis request receives HTTP `401`, Agent Scan refreshes the token once via the token command, retries that request if a new token was returned, and reuses the refreshed token for subsequent requests in the scan. It calls the tenant routes on the `--analysis-url` API with `Authorization: Bearer <token>` and no push key: the Agent Scan config (`/hidden/tenants/{tenant_id}/agent-scan/config`), asynchronous analysis (`.../agent-scan/async/analysis`) and backend-driven discovery (`.../coding-agent-discovery/sessions`), at version `2024-10-15`. Without `--machine-id`, the scan identifies the machine by its hostname. The scan fails with an error when the token command is not an absolute path (exit code 2) or fails (non-zero exit, timeout, no single token on stdout; exit code 101), when the tenant config cannot be read (`1x`), or when the analysis submit fails (`2x`). See the [exit code reference](exit-codes.md). The error never includes the token command's output. It never falls back to the push key.
 - **One or neither set (push-key mode):** the scan behaves exactly as without these flags. With only one set, it prints a warning first.
 
 Synchronous analysis (the tenant config turns asynchronous analysis off, or `--show-analysis-results` / `--ci` asks for results) has no tenant route. In machine mode the scan fails with an error and exit code 102 right after reading the tenant config, before scanning, and never uses the push key. A machine-mode scan is unattended, like a push-key scan, so it never prompts for consent. The token is never logged or put on a command line. `evo` ignores these flags. A `base_url` key or `--base-url` flag, written by earlier installers, is accepted and ignored.
@@ -228,9 +228,9 @@ These options apply to `scan`, `inspect`, and `evo` in both CLI versions.
 | Interactive (`inspect`, or `scan` without a push key) | `false`; stderr is streamed with a `[server-name]` prefix |
 | Unattended (push-key scan, `evo`, and similar flows) | `true`; stderr is hidden |
 
-In v0.6.5 and later, remote MCP requests refuse destinations resolving to link-local addresses or known cloud-metadata endpoints (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, and `100.100.100.200`), including unattended runs and runs using `--dangerously-run-mcp-servers`. Loopback and private addresses remain allowed. HTTP redirects are not followed. Validation runs before each request, but the subsequent connection resolves DNS again, leaving a DNS-rebinding window.
+In v0.6.7 and later, remote MCP requests refuse destinations resolving to link-local addresses or known cloud-metadata endpoints (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, and `100.100.100.200`), including unattended runs and runs using `--dangerously-run-mcp-servers`. Loopback and private addresses remain allowed. HTTP redirects are not followed. Validation runs before each request, but the subsequent connection resolves DNS again, leaving a DNS-rebinding window.
 
-**Handshake and consent matrix for discovered MCP servers (v0.6.5 and later; in v0.5.x, only stdio servers prompted for consent and remote servers were contacted automatically):**
+**Handshake and consent matrix for discovered MCP servers (v0.6.7 and later; in v0.5.x, only stdio servers prompted for consent and remote servers were contacted automatically):**
 
 | Command | Push key | `--dangerously-run-mcp-servers` | Start stdio | Connect remote | Consent prompt |
 | --- | --- | --- | --- | --- | --- |
