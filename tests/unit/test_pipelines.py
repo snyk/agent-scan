@@ -302,6 +302,7 @@ async def test_discover_clients_remotely_builds_clients(machine_auth):
         "skip_ssl_verify": True,
         "machine_auth": machine_auth,
         "home_dirs_with_users": [],
+        "snyk_token": None,
     }
 
 

@@ -173,20 +173,16 @@ async def test_explicit_paths_always_use_local(mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "env, overrides",
-    [
-        ({}, {"control_servers": []}),
-        ({"SNYK_TOKEN": "snyk-tok"}, {"control_servers": []}),
-        ({"SNYK_CLI_USE": "true"}, {"control_servers": []}),
-        ({"SNYK_TOKEN": "snyk-tok"}, {"control_servers": [], "push_key": ""}),
-    ],
-    ids=["no_auth", "snyk_token", "snyk_cli_proxy", "snyk_token_empty_push_key"],
+    "env",
+    [{}, {"SNYK_CLI_USE": "true"}, {"SNYK_TOKEN": "  "}],
+    ids=["no_auth", "snyk_cli_proxy", "blank_snyk_token"],
 )
-async def test_without_push_key_skips_config_and_uses_local(env, overrides):
-    """The config API is push-key authed, so token users never fetch it or use remote discovery."""
+async def test_without_any_credential_skips_config_and_uses_local(env):
     with patch.dict(os.environ, env, clear=False):
+        if "SNYK_TOKEN" not in env:
+            os.environ.pop("SNYK_TOKEN", None)
         fetch, remote, local, _inspect, analyze = await _run(
-            _push_key_scan_args(**overrides), AgentScanConfig(remote_discovery_mode="on")
+            _push_key_scan_args(control_servers=[]), AgentScanConfig(remote_discovery_mode="on")
         )
 
     fetch.assert_not_awaited()
@@ -194,6 +190,43 @@ async def test_without_push_key_skips_config_and_uses_local(env, overrides):
     local.assert_awaited_once()
     assert not analyze.await_args.kwargs["push_key"]
     assert analyze.await_args.kwargs["agent_scan_config"] == AgentScanConfig()
+    assert _discovery(analyze)["mode"] == "off"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [{"control_servers": []}, {"control_servers": [], "push_key": ""}],
+    ids=["no_push_key", "empty_push_key"],
+)
+async def test_snyk_token_uses_remote_discovery_without_config(overrides):
+    """SNYK_TOKEN has no config endpoint, so it always uses remote discovery."""
+    with patch.dict(os.environ, {"SNYK_TOKEN": "snyk-tok"}, clear=False):
+        fetch, remote, local, inspect, analyze = await _run(
+            _push_key_scan_args(**overrides), AgentScanConfig(remote_discovery_mode="off")
+        )
+
+    fetch.assert_not_awaited()
+    remote.assert_awaited_once()
+    assert remote.await_args.kwargs["snyk_token"] == "snyk-tok"
+    assert not remote.await_args.args[2]
+    assert remote.await_args.kwargs["machine_auth"] is None
+    local.assert_not_awaited()
+    assert _inspected(inspect) == ["remote"]
+    assert analyze.await_args.kwargs["agent_scan_config"] == AgentScanConfig()
+    assert _discovery(analyze) == {"mode": "on", "source": "remote", **_SCANNED, "remote": _COUNTS}
+
+
+@pytest.mark.asyncio
+async def test_snyk_token_with_explicit_paths_uses_local():
+    with patch.dict(os.environ, {"SNYK_TOKEN": "snyk-tok"}, clear=False):
+        _fetch, remote, local, _inspect, analyze = await _run(
+            _push_key_scan_args(control_servers=[], files=["/x/mcp.json"]), AgentScanConfig()
+        )
+
+    remote.assert_not_awaited()
+    local.assert_awaited_once()
+    assert _discovery(analyze)["remote_skipped"] == "not_eligible"
 
 
 @pytest.mark.asyncio
@@ -205,6 +238,7 @@ async def test_push_key_wins_over_snyk_token():
 
     assert fetch.await_args.args[1] == "some-user-push-key"
     assert remote.await_args.args[2] == "some-user-push-key"
+    assert remote.await_args.kwargs["snyk_token"] is None
     local.assert_not_awaited()
 
 

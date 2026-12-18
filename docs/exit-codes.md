@@ -19,7 +19,7 @@ The code does not say which credential the scan used (push key, machine identity
 | `10` | Tenant config | Machine identity only. With a push key, the scan falls back to the default config and continues. |
 | `20` | Async analysis | The scan could not be submitted. |
 | `30` | Sync analysis | The scan could not be analyzed. |
-| `40` | Remote discovery | Only with remote discovery `on`. The scan falls back to local-only discovery and still uploads, then exits with this code. Shadow mode never sets a code, and neither does `--ci`. |
+| `40` | Remote discovery | Only with remote discovery `on`, which `SNYK_TOKEN` scans always use. The scan falls back to local-only discovery and still uploads, then exits with this code. Shadow mode never sets a code, and neither does `--ci`. |
 
 Codes `50` to `99` are free for future steps.
 
@@ -38,6 +38,7 @@ The API version is the one the CLI sends today. When an endpoint moves to a new 
 | Sync analysis | `SNYK_TOKEN` without a tenant, or `SNYK_CLI_USE` | `POST /hidden/mcp-scan/cli/analysis-machine` | `2026-07-10` |
 | Remote discovery | Push key | `POST /hidden/coding-agent-discovery/sessions[/{id}/steps]` | `2025-09-02` |
 | Remote discovery | Machine identity | `POST /hidden/tenants/{id}/coding-agent-discovery/sessions[/{id}/steps]` | `2024-10-15` |
+| Remote discovery | `SNYK_TOKEN` | `POST /hidden/coding-agent-discovery/cli/sessions[/{id}/steps]` | `2025-09-02` |
 
 ### Failures
 

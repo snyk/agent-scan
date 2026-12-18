@@ -360,6 +360,45 @@ async def test_push_key_uses_push_key_routes() -> None:
 
 
 @pytest.mark.asyncio
+async def test_snyk_token_uses_cli_routes() -> None:
+    from unittest.mock import patch
+
+    from agent_scan.remote_discovery.client import run_remote_discovery
+
+    cli_sessions = "/hidden/coding-agent-discovery/cli/sessions"
+    seen: list[dict[str, str]] = []
+    server, bodies = await _serve({}, headers=seen)
+    try:
+        with patch("agent_scan.remote_discovery.client.get_readable_home_directories", return_value=_HOMES):
+            result = await run_remote_discovery(str(server.make_url("/")).rstrip("/"), snyk_token="snyk-tok")
+    finally:
+        await server.close()
+    assert result.session_id == "s1"
+    assert set(bodies) == {cli_sessions, f"{cli_sessions}/s1/steps"}
+    assert [h.get("Authorization") for h in seen] == ["token snyk-tok", "token snyk-tok"]
+    assert all("X-Push-Key" not in h for h in seen)
+
+
+@pytest.mark.asyncio
+async def test_push_key_wins_over_snyk_token() -> None:
+    from unittest.mock import patch
+
+    from agent_scan.remote_discovery.client import run_remote_discovery
+
+    seen: list[dict[str, str]] = []
+    server, bodies = await _serve({}, headers=seen)
+    try:
+        with patch("agent_scan.remote_discovery.client.get_readable_home_directories", return_value=_HOMES):
+            await run_remote_discovery(
+                str(server.make_url("/")).rstrip("/"), push_key="push-abc", snyk_token="snyk-tok"
+            )
+    finally:
+        await server.close()
+    assert set(bodies) == {_SESSIONS, _STEPS}
+    assert all("Authorization" not in h for h in seen)
+
+
+@pytest.mark.asyncio
 async def test_machine_auth_uses_tenant_routes_with_bearer_token() -> None:
     from unittest.mock import patch
 

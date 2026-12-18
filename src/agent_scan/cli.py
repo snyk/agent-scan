@@ -1434,10 +1434,18 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
 
     # Only push-key and machine-auth tenants have a config endpoint; everyone else keeps the defaults.
     agent_scan_config = AgentScanConfig()
+    snyk_token: str | None = None
+    discovery_mode = agent_scan_config.remote_discovery_mode
     if push_key or machine_auth:
         agent_scan_config = await fetch_agent_scan_config(
             args.analysis_url, push_key, skip_ssl_verify=skip_ssl_verify, machine_auth=machine_auth
         )
+        discovery_mode = agent_scan_config.remote_discovery_mode
+    elif mode == "scan":
+        # SNYK_TOKEN users have no config endpoint and always use remote discovery.
+        snyk_token = os.getenv("SNYK_TOKEN", "").strip() or None
+        if snyk_token:
+            discovery_mode = "on"
     if machine_auth is not None and (
         _should_show_analysis_results(args) or not agent_scan_config.async_analysis_enabled
     ):
@@ -1452,7 +1460,7 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
     # Step 1: Discover everything we would inspect without starting any server.
     discovered, discovery_metadata = await discover_clients(
         inspect_args,
-        agent_scan_config.remote_discovery_mode,
+        discovery_mode,
         discovery_url=discovery_base_url(args.analysis_url),
         push_key=push_key,
         cli_version=version_info,
@@ -1460,6 +1468,7 @@ async def run_scan(args, mode: Literal["scan", "inspect"] = "scan") -> ScanRespo
         skip_ssl_verify=skip_ssl_verify,
         machine_auth=machine_auth,
         home_dirs_with_users=homes,
+        snyk_token=snyk_token,
     )
     clients_to_inspect, unresolved_paths, scanned_usernames = discovered
 
