@@ -463,7 +463,7 @@ The ADS installer decides how the hooks authenticate and passes `guard install` 
 
 | Variable | Used by | Description |
 | --- | --- | --- |
-| `SNYK_TOKEN` | Standalone CLI (`scan`, `guard`) | Snyk API token for analysis (`Authorization: token …`) and Guard key management. Required for `scan` unless a push key (`--push-key` in v0.6+, or `--control-server-H`) or machine identity (`--token-command` + `--tenant-id`) is configured. Never required for `evo`, which always mints and uses its own push key. Obtain it from https://app.snyk.io/account. |
+| `SNYK_TOKEN` | Standalone CLI (`scan`, `guard`) | Snyk API token for analysis and remote discovery (`Authorization: token …`) and Guard key management. `SNYK_TOKEN` scans always use remote discovery, except with explicit paths. Required for `scan` unless a push key (`--push-key` in v0.6+, or `--control-server-H`) or machine identity (`--token-command` + `--tenant-id`) is configured. Never required for `evo`, which always mints and uses its own push key. Obtain it from https://app.snyk.io/account. |
 | `SNYK_CLI_USE` | Binary invoked through Snyk CLI | Set to `true` by the extension so analysis uses the proxy-authenticated `/cli/analysis-machine` endpoint. |
 | `SNYK_API` | Snyk CLI extension | Override the Snyk API base URL for local development or custom regions. |
 | `SNYK_TENANT_ID` | Snyk CLI extension | Alternative to `--tenant-id` for the Go wrapper. |

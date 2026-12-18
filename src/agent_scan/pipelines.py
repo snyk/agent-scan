@@ -248,6 +248,7 @@ async def discover_clients_remotely(
     skip_ssl_verify: bool = False,
     machine_auth: MachineCredential | None = None,
     home_dirs_with_users: list[tuple[Path, str]] | None = None,
+    snyk_token: str | None = None,
 ) -> RemoteOutcome:
     """``discover_clients_to_inspect`` through the coding-agent-discovery service.
 
@@ -266,6 +267,7 @@ async def discover_clients_remotely(
             skip_ssl_verify=skip_ssl_verify,
             machine_auth=machine_auth,
             home_dirs_with_users=home_dirs_with_users,
+            snyk_token=snyk_token,
         )
         clients_to_inspect = await run_signature_checks(build_clients, remote.found)
     except Exception as e:
@@ -315,6 +317,7 @@ async def discover_clients(
     skip_ssl_verify: bool = False,
     machine_auth: MachineCredential | None = None,
     home_dirs_with_users: list[tuple[Path, str]] | None = None,
+    snyk_token: str | None = None,
 ) -> tuple[DiscoveredClients, dict[str, Any]]:
     """Discover per ``mode`` and return the clients plus the ``discovery`` scan metadata.
 
@@ -323,8 +326,8 @@ async def discover_clients(
     * on: remote discovery is used, with no local fallback: a failure gives only the
       local-only pieces and a partial result is used as is.
 
-    Remote needs a push key or ``machine_auth``, and whole-machine discovery; otherwise
-    every mode is local. ``machine_auth`` wins over the push key.
+    Remote needs a push key, ``machine_auth`` or ``snyk_token``, and whole-machine
+    discovery; otherwise every mode is local. ``machine_auth`` wins, then the push key.
 
     ``home_dirs_with_users``, if given, is used instead of looking the homes up again.
     """
@@ -332,7 +335,7 @@ async def discover_clients(
     homes = home_dirs_with_users
     if homes is None:
         homes = get_readable_home_directories(all_users=inspect_args.all_users)
-    if mode == "off" or not (push_key or machine_auth) or not supports_remote_discovery(inspect_args):
+    if mode == "off" or not (push_key or machine_auth or snyk_token) or not supports_remote_discovery(inspect_args):
         discovered = await discover_clients_to_inspect(inspect_args, home_dirs_with_users=homes)
         metadata: dict[str, Any] = {"mode": mode, "source": "local", "local": counts(discovered[0])}
         if mode != "off":
@@ -348,6 +351,7 @@ async def discover_clients(
         skip_ssl_verify=skip_ssl_verify,
         machine_auth=machine_auth,
         home_dirs_with_users=homes,
+        snyk_token=snyk_token,
     )
     if mode == "on":
         outcome = await run_remote

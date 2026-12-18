@@ -47,7 +47,7 @@ class RemoteDiscoveryError(Exception):
 
 
 class _Auth:
-    """The request auth headers: the push key, or the scan's machine credential."""
+    """The request auth headers: the push key, SNYK_TOKEN, or the scan's machine credential."""
 
     def __init__(self, headers: dict[str, str], credential: MachineCredential | None = None) -> None:
         self._headers = headers
@@ -211,17 +211,24 @@ async def run_remote_discovery(
     skip_ssl_verify: bool = False,
     machine_auth: MachineCredential | None = None,
     home_dirs_with_users: list[tuple[Path, str]] | None = None,
+    snyk_token: str | None = None,
 ) -> RemoteResult:
     """Run one discovery session.
 
     With ``machine_auth`` the session runs on the tenant routes of its Snyk API
     with the machine token, and ``backend_url`` and ``push_key`` are unused.
+    Otherwise the push key wins over ``snyk_token``, as for analysis. With only
+    ``snyk_token`` the session runs on the gateway's CLI routes.
     """
     started = time.monotonic()
     if machine_auth is not None:
         base = machine_auth.tenant_path("/coding-agent-discovery/sessions")
         query = f"?version={TENANT_API_VERSION}"
         auth = _Auth({}, machine_auth)
+    elif snyk_token and not push_key:
+        base = backend_url.rstrip("/") + "/hidden/coding-agent-discovery/cli/sessions"
+        query = f"?version={DISCOVERY_API_VERSION}"
+        auth = _Auth({"Authorization": f"token {snyk_token}"})
     else:
         base = backend_url.rstrip("/") + "/hidden/coding-agent-discovery/sessions"
         query = f"?version={DISCOVERY_API_VERSION}"
