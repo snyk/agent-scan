@@ -652,6 +652,31 @@ class TestAnalyzeMachineUserInfo:
             payload = json.loads(call_kwargs["data"])
             assert payload["scan_user_info"]["username"] == ["local-user"]
 
+    @pytest.mark.asyncio
+    async def test_hostname_does_not_need_os_uname(self, monkeypatch):
+        """On Windows os.uname does not exist; the hostname still comes from platform.node()."""
+        monkeypatch.delattr(os, "uname", raising=False)
+        monkeypatch.delenv("AGENT_SCAN_ENVIRONMENT", raising=False)
+        monkeypatch.delenv("MCP_SCAN_ENVIRONMENT", raising=False)
+
+        with (
+            patch("agent_scan.verify_api.aiohttp.ClientSession") as mock_session_class,
+            patch("agent_scan.verify_api.get_username", return_value="local-user"),
+            patch("platform.node", return_value="WIN-DESKTOP-01"),
+            patch.dict(os.environ, {"SNYK_TOKEN": "test-token"}),
+        ):
+            mock_session_class.return_value = self._make_mock_session()
+
+            await analyze_machine(
+                inspected_paths=[InspectedPath(path="/test/path")],
+                analysis_url="https://test.example.com/api",
+                identifier=None,
+            )
+
+            call_kwargs = mock_session_class.return_value.post.call_args[1]
+            payload = json.loads(call_kwargs["data"])
+            assert payload["scan_user_info"]["hostname"] == "WIN-DESKTOP-01"
+
 
 class TestAnalyzeMachineAuthPrecedence:
     """
