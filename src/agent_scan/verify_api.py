@@ -45,7 +45,7 @@ from agent_scan.models.inspect import InspectedPath
 from agent_scan.models.mcp import Entity
 from agent_scan.skills_upload import revision_scan_request, upload_skills
 from agent_scan.snyk_token_auth import SnykTokenCredential, resolve_cli_tenant
-from agent_scan.utils import get_environment, get_relative_path
+from agent_scan.utils import get_hostname, get_relative_path
 from agent_scan.well_known_clients import get_client_from_path
 
 logger = logging.getLogger(__name__)
@@ -524,17 +524,6 @@ def _accepted_async_response(request: ScanRequest) -> ScanResponse:
             for path in request.scan_path_requests
         ]
     )
-
-
-def get_hostname() -> str:
-    ci_hostname = os.getenv("AGENT_SCAN_CI_HOSTNAME")
-    if get_environment() == "ci" and ci_hostname:
-        return ci_hostname
-    else:
-        try:
-            return os.uname().nodename
-        except Exception:
-            return "unknown"
 
 
 def get_username() -> str:
