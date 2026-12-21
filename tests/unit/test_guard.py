@@ -10637,6 +10637,47 @@ class TestRestoreHookScript:
         assert discover_script.read_bytes() == b"later discover"
         assert _CONF_POSIX_CMD in config.read_text()
 
+    def test_restore_warning_with_markup_characters_keeps_the_rollback_going(self, tmp_path):
+        # Rich reads "[/]" as a closing tag; unescaped, the warning itself would raise and abort
+        # the rollback. rich is not patched out here so the real markup parser runs.
+        real_restore = guard_module._restore_hook_script
+
+        def restore(script):
+            if script.path.name.startswith("snyk-agent-guard-discover"):
+                return real_restore(script)
+            raise OSError(f"locked: {tmp_path}/[/]/[/dim]")
+
+        config = tmp_path / "settings.json"
+        _claude_settings_with(config, _CONF_POSIX_CMD)
+        main_script = guard_module._forwarder_script_path(config)
+        discover_script = guard_module._discover_script_path(config)
+        main_script.parent.mkdir()
+        main_script.write_bytes(b"later forwarder")
+        discover_script.write_bytes(b"later discover")
+        with (
+            patch(f"{_G}._agent_scan_command", return_value="/usr/local/bin/snyk-agent-scan"),
+            patch(f"{_G}._send_test_event", return_value=_TEST_EVENT_REJECTED),
+            patch(f"{_G}._restore_hook_script", side_effect=restore),
+            pytest.raises(SystemExit),
+        ):
+            _install_hooks(
+                "claude",
+                "claude-code",
+                "pk-test",
+                "https://api.snyk.io",
+                config,
+                "user",
+                "Claude Code",
+                False,
+                "tid-1",
+                "",
+                "m-1",
+                machine_serial="",
+            )
+
+        assert discover_script.read_bytes() == b"later discover"
+        assert _CONF_POSIX_CMD in config.read_text()
+
     def test_install_removes_a_later_versions_config_file(self, tmp_path):
         # This version's hooks carry their values on the command, so the .conf a later version
         # left behind (with its push key) is unused and goes.

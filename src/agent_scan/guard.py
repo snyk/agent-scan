@@ -917,7 +917,7 @@ def _install_hooks(
             except OSError as e:
                 rich.print(
                     f"[yellow]Warning:[/yellow] Could not put back the previous hook script "
-                    f"[dim]{script.path}[/dim]: {e}"
+                    f"[dim]{escape(str(script.path))}[/dim]: {escape(str(e))}"
                 )
         raise
     # A later version's hooks read their values (the push key among them) from GUARD_CONFIG_NAME.
@@ -927,7 +927,7 @@ def _install_hooks(
     guard_config = _hooks_dir(config_path) / GUARD_CONFIG_NAME
     if guard_config.is_file():
         guard_config.unlink()
-        rich.print(f"[green]✓[/green]  Removed unused configuration file [dim]{guard_config}[/dim]")
+        rich.print(f"[green]✓[/green]  Removed unused configuration file [dim]{escape(str(guard_config))}[/dim]")
     if not install_discovery and discover_script_path.exists():
         discover_script_path.unlink()
         rich.print(f"[green]✓[/green]  Removed stale hook script [dim]{discover_script_path}[/dim]")
