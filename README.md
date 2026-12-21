@@ -411,12 +411,6 @@ How to demo MCP security findings?
 
 Note: if you place the `mcp.json` configuration filepath elsewhere then adjust the `args` path inside the MCP server configuration to reflect the path to the MCP Server (`demoserver/server.py`) as well as the `uvx` command that runs Agent Scan with the correct filepath to `mcp.json`.
 
-## Agent Scan is closed to contributions
-
-Agent Scan does not accept external contributions at this time.
-
-We welcome suggestions, bug reports, or feature requests as GitHub issues.
-
 ## Development Setup
 
 To run Agent Scan from source, follow these steps:
