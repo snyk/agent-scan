@@ -10448,6 +10448,9 @@ class TestConfigFileHookDetection:
             "bash /opt/hooks/snyk-agent-guard.sh --client codex",
             'bash "/opt/my hooks/snyk-agent-guard.sh" --client codex',
             "bash 'C:/Users/o'\"'\"'brien/.codex/hooks/snyk-agent-guard.sh' --client codex",
+            # The shape _render_powershell_command produces, since #588.
+            "powershell -NoProfile -File 'C:\\Users\\u\\.claude\\hooks\\snyk-agent-guard.ps1' -Client claude-code",
+            "powershell -NoProfile -NonInteractive -File 'C:\\hooks\\snyk-agent-guard-discover.ps1' -Client cursor",
         ],
     )
     def test_matches_config_file_commands(self, cmd):
@@ -10461,6 +10464,7 @@ class TestConfigFileHookDetection:
             "bash /opt/hooks/snyk-agent-guard.sh.bak --client claude-code",
             "cat /opt/hooks/snyk-agent-guard.sh --client claude-code",
             "bash /opt/hooks/snyk-agent-guard.sh",
+            "powershell -NoProfile -Command 'C:\\hooks\\snyk-agent-guard.ps1' -Client claude-code",
         ],
     )
     def test_does_not_match_other_commands(self, cmd):

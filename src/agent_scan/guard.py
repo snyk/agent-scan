@@ -75,14 +75,15 @@ DEFAULT_REMOTE_URL = "https://api.snyk.io"
 #
 # Later versions keep the values in GUARD_CONFIG_NAME next to the scripts and write commands
 # without them: `bash '<dir>/snyk-agent-guard.sh' --client <client>` or
-# `powershell -File '<dir>\snyk-agent-guard.ps1' -Client <client>` (and the same for the discover
-# script). The last alternative matches that shape, so this version stays a safe rollback target:
+# `powershell -NoProfile -File '<dir>\snyk-agent-guard.ps1' -Client <client>` (and the same for the
+# discover script). The last alternative matches that shape, with or without switches such as
+# -NoProfile before -File, so this version stays a safe rollback target:
 # install replaces those hooks instead of adding a second set, status reports them, and uninstall
 # removes them instead of deleting the scripts they run.
 _DETECTION_RE = re.compile(
     r"(?:PUSH_KEY|ADS_TOKEN_COMMAND)=.*snyk-agent-guard"
     r"|snyk-agent-guard.*-(?:PushKey|TokenCommand)\b"
-    r"""|(?:^|[\s'"])(?:bash|powershell\s+-File)\s+"""
+    r"""|(?:^|[\s'"])(?:bash|powershell(?:\s+-[A-Za-z]+)*?\s+-File)\s+"""
     # The script path up to its last separator: single-quoted (with '"'"' or '' for a quote),
     # double-quoted or unquoted; or only an opening quote; or nothing.
     r"""(?:'(?:[^'\n]|'"'"'|'')*?[/\\]|"[^"\n]*?[/\\]|[^\s'"]*?[/\\]|['"])?"""
