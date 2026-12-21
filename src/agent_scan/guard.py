@@ -907,9 +907,18 @@ def _install_hooks(
 
         config_written = _write_client_config(client, config_path, prepared_config, prepared_content, preserved)
     except BaseException:
+        # Each script on its own: one that cannot be put back must neither stop the other from
+        # being restored nor replace the error the install failed with.
         for script in (main_script, discover_script):
-            if script is not None:
+            if script is None:
+                continue
+            try:
                 _restore_hook_script(script)
+            except OSError as e:
+                rich.print(
+                    f"[yellow]Warning:[/yellow] Could not put back the previous hook script "
+                    f"[dim]{script.path}[/dim]: {e}"
+                )
         raise
     # A later version's hooks read their values (the push key among them) from GUARD_CONFIG_NAME.
     # The hooks just written carry them on the command and this version's scripts never read the

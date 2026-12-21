@@ -10617,6 +10617,26 @@ class TestRestoreHookScript:
         assert main_script.read_bytes() == b"later forwarder"
         assert discover_script.read_bytes() == b"later discover"
 
+    def test_failed_restore_still_restores_the_other_script_and_keeps_the_error(self, tmp_path):
+        # The forwarder cannot be put back; the discover script still is, and the install still
+        # fails with the rejected test event's SystemExit rather than the OSError.
+        real_restore = guard_module._restore_hook_script
+
+        def restore(script):
+            if script.path.name.startswith("snyk-agent-guard-discover"):
+                return real_restore(script)
+            raise OSError("locked")
+
+        config, main_script, discover_script = self._install_over_later_version(
+            tmp_path,
+            patch(f"{_G}._send_test_event", return_value=_TEST_EVENT_REJECTED),
+            patch(f"{_G}._restore_hook_script", side_effect=restore),
+        )
+
+        assert main_script.read_bytes() != b"later forwarder"
+        assert discover_script.read_bytes() == b"later discover"
+        assert _CONF_POSIX_CMD in config.read_text()
+
     def test_install_removes_a_later_versions_config_file(self, tmp_path):
         # This version's hooks carry their values on the command, so the .conf a later version
         # left behind (with its push key) is unused and goes.
