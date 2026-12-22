@@ -5,6 +5,7 @@ from typing import overload
 
 import rich
 from mcp.types import Prompt, Resource, ResourceTemplate, Tool
+from rich.markup import escape
 from rich.text import Text
 from rich.tree import Tree
 
@@ -189,7 +190,7 @@ def print_inspected_path(
         console = rich.console.Console()
         for name, traceback in tracebacks:
             console.print()
-            console.print(f"[bold]Exception when scanning {name}[/bold]")
+            console.print(f"[bold]Exception when scanning {escape(str(name))}[/bold]")
             console.print(traceback)
     print(end="", flush=True)
 
