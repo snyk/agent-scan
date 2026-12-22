@@ -364,12 +364,6 @@ def _run_install(args) -> None:
     managed: bool = getattr(args, "managed", False)
     machine_identity = _machine_identity_from_env(tenant_id, url)
     if machine_identity is not None:
-        if managed:
-            rich.print(
-                "[bold red]Error:[/bold red] Managed installs use a push key; ADS_TOKEN_COMMAND "
-                "(machine identity) is only for user installs. Unset it, or drop --managed."
-            )
-            sys.exit(1)
         if not _TENANT_ID_RE.match(machine_identity.tenant_id):
             rich.print("[bold red]Error:[/bold red] Machine identity: TENANT_ID is not a valid tenant id.")
             sys.exit(1)
