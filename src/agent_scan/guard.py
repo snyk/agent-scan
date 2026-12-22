@@ -479,7 +479,7 @@ def _run_install(args) -> None:
                     f"[yellow]Please ensure you have access to tenant [bold]{escape(str(tenant_id))}[/bold] and access to Evo Agent Guard.[/yellow]"
                 )
             sys.exit(1)
-        rich.print(f"[green]\u2713[/green]  Push key minted  [yellow]{_mask_key(push_key)}[/yellow]")
+        rich.print(f"[green]\u2713[/green]  Push key minted  [yellow]{escape(_mask_key(push_key))}[/yellow]")
 
     minted = not headless  # True if we minted the key in this run
 
@@ -948,12 +948,12 @@ def _install_hooks(
         if old_push_key:
             # Revoking needs a Snyk API token, which a machine identity install does not have.
             rich.print(
-                f"[yellow]Warning:[/yellow] The previous push key {_mask_key(old_push_key)} is no longer "
+                f"[yellow]Warning:[/yellow] The previous push key {escape(_mask_key(old_push_key))} is no longer "
                 "used by these hooks but stays active. Revoke it in Snyk if nothing else uses it."
             )
     else:
         rich.print(f"   Remote URL: [dim]{escape(str(url))}[/dim]")
-        rich.print(f"   Push Key:   [yellow]{_mask_key(push_key)}[/yellow]")
+        rich.print(f"   Push Key:   [yellow]{escape(_mask_key(push_key))}[/yellow]")
     rich.print()
 
 
@@ -1871,19 +1871,19 @@ def _try_revoke_push_key(info: dict, label: str) -> None:
 
     if not tenant_id:
         rich.print(
-            f"[dim]   Push key {_mask_key(push_key)} was not revoked "
+            f"[dim]   Push key {escape(_mask_key(push_key))} was not revoked "
             "(Tenant ID not found in the installed hook; set TENANT_ID to revoke on uninstall).[/dim]"
         )
         return
     if not snyk_token:
         rich.print(
-            f"[dim]   Push key {_mask_key(push_key)} was not revoked (set SNYK_TOKEN to revoke on uninstall).[/dim]"
+            f"[dim]   Push key {escape(_mask_key(push_key))} was not revoked (set SNYK_TOKEN to revoke on uninstall).[/dim]"
         )
         return
 
     try:
         revoke_push_key(url, tenant_id, snyk_token, push_key)
-        rich.print(f"[green]\u2713[/green]  Push key {_mask_key(push_key)} revoked")
+        rich.print(f"[green]\u2713[/green]  Push key {escape(_mask_key(push_key))} revoked")
     except RuntimeError as e:
         rich.print(f"[yellow]Warning:[/yellow] Could not revoke push key: {escape(str(e))}")
 
@@ -2018,7 +2018,7 @@ def _print_client_status(label: str, path: Path, info: dict | str | None) -> Non
     if info.get("auth_type") == "machine":
         auth_label = "[yellow]\\[Machine identity][/yellow]"
     else:
-        auth_label = f"[yellow]\\[Push Key: {_mask_key(info['auth_value'])}][/yellow]"
+        auth_label = f"[yellow]\\[Push Key: {escape(_mask_key(info['auth_value']))}][/yellow]"
     hooks_suffix = _compact_events(info["events"])
     rich.print(
         f"    [bold green]INSTALLED[/bold green]   "

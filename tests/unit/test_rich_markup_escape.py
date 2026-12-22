@@ -5,18 +5,23 @@ error message or config value that contains ``[/]`` or ``[/dim]`` makes it raise
 which turns a handled error into a traceback (and, in the install rollback, skipped restoring a
 hook script). Text like ``\\[cache]`` in a Windows path does not raise but prints wrong.
 
-So every value interpolated into an f-string passed to ``rich.print`` / ``console.print`` must be
-wrapped in ``rich.markup.escape``, unless it is listed in ``_ALLOWED`` below.
+So every value interpolated into an f-string passed to a Rich ``print`` (``rich.print``,
+``console.print``, ...), and every variable passed to one directly, must be wrapped in
+``rich.markup.escape`` (or printed with ``markup=False`` or as a ``Text``), unless it is listed in
+``_ALLOWED`` below.
 """
 
 import ast
 from pathlib import Path
+from typing import TypeGuard
 from unittest.mock import patch
 
 import pytest
 
 from agent_scan import guard as guard_module
 from agent_scan.cli import load_config_file
+from agent_scan.models import InspectedPath, InspectedServer, ScanError, StdioServer
+from agent_scan.printer import print_inspected_path
 
 _SRC = Path(__file__).resolve().parents[2] / "src" / "agent_scan"
 
@@ -37,22 +42,18 @@ _ALLOWED: dict[tuple[str, str, str], str] = {
     ("verify_api.py", "_print_scan_sent_success", "details"): "parts are escaped",
     ("guard.py", "_write_config", "_preserved_note(preserved)"): "markup fragment",
     ("guard.py", "_uninstall_hooks", "_preserved_note(total_after)"): "markup fragment",
-    ("guard.py", "_print_client_status", "auth_label"): "markup fragment around a masked key",
+    ("guard.py", "_print_client_status", "auth_label"): "markup fragment; the masked key in it is escaped",
     ("guard.py", "_print_client_status", "hooks_suffix"): "fixed hook event names",
     # Client labels and install scope come from fixed tables, not from input.
     ("guard.py", "_run_install", "label"): "fixed client labels",
     ("guard.py", "_run_install", "scope"): "user or managed",
     ("guard.py", "_run_install", "_client_label(c)"): "fixed client label",
     ("guard.py", "_run_install", "names"): "fixed client labels",
-    ("guard.py", "_run_install", "_mask_key(push_key)"): "masked key",
     ("guard.py", "_install_hooks", "scope.title()"): "user or managed",
     ("guard.py", "_install_hooks", "scope"): "user or managed",
     ("guard.py", "_install_hooks", "label"): "fixed client label",
-    ("guard.py", "_install_hooks", "_mask_key(push_key)"): "masked key",
-    ("guard.py", "_install_hooks", "_mask_key(old_push_key)"): "masked key",
     ("guard.py", "_uninstall_single_client", "scope"): "user or managed",
     ("guard.py", "_uninstall_single_client", "label"): "fixed client label",
-    ("guard.py", "_try_revoke_push_key", "_mask_key(push_key)"): "masked key",
     ("guard.py", "_print_client_status", "label"): "fixed client label",
     ("guard.py", "_fresh_machine_auth", "event"): "fixed event name",
     # Counts, durations and internal status labels.
@@ -68,6 +69,23 @@ _ALLOWED: dict[tuple[str, str, str], str] = {
     ("guard.py", "_uninstall_hooks", "removed"): "count",
     ("guard.py", "_send_servers_discovered_event", "server_count"): "count",
     ("guard.py", "_send_servers_discovered_event", "noun"): "fixed word",
+    ("consent.py", "collect_consent", "idx"): "count",
+    ("consent.py", "collect_consent", "allowed_count"): "count",
+    ("consent.py", "collect_consent", "total_count"): "count",
+    ("consent.py", "collect_consent", "len(declined)"): "count",
+    ("traffic_capture.py", "_print_server_line", "color"): "colour from a fixed palette",
+    # Printed objects and markup our code builds, not strings with data in them.
+    ("cli.py", "_print_dangerous_warning", "message"): "constant markup",
+    ("printer.py", "print_inspected_path", "tree"): "Tree object",
+    ("printer.py", "_print_scan_path_response", "tree"): "Tree object",
+    ("printer.py", "print_inspected_path", "_format_inspected_path_line(path.path, message, path.error)"): (
+        "returns Text, which Rich does not parse as markup"
+    ),
+    (
+        "printer.py",
+        "_print_scan_path_response",
+        "_format_scan_path_line(os.path.expanduser(path.path), _scan_path_message(path, report_skills), path.error)",
+    ): "returns Text, which Rich does not parse as markup",
 }
 
 
@@ -76,7 +94,7 @@ def _enclosing_functions(tree: ast.AST) -> dict[int, str]:
 
     def visit(node: ast.AST, name: str) -> None:
         for child in ast.iter_child_nodes(node):
-            child_name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else name
+            child_name = child.name if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) else name
             names[id(child)] = child_name
             visit(child, child_name)
 
@@ -84,18 +102,43 @@ def _enclosing_functions(tree: ast.AST) -> dict[int, str]:
     return names
 
 
-def _is_rich_print(node: ast.AST) -> bool:
+def _is_rich_print(node: ast.AST) -> TypeGuard[ast.Call]:
+    # Any ``<name>.print(...)``: in src/agent_scan the only such methods are Rich's (``rich``,
+    # ``console``, ``_stderr_console``, ``target``). The builtin ``print(...)`` is not matched.
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "print"
         and isinstance(node.func.value, ast.Name)
-        and node.func.value.id in ("rich", "console")
+    )
+
+
+def _markup_disabled(call: ast.Call) -> bool:
+    return any(
+        k.arg == "markup" and isinstance(k.value, ast.Constant) and k.value.value is False for k in call.keywords
     )
 
 
 def _is_escape(node: ast.expr) -> bool:
-    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "escape"
+    # escape(...) makes text literal; a Text(...) object is never parsed as markup.
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("escape", "Text")
+
+
+def _unescaped_values(call: ast.Call) -> list[ast.expr]:
+    """Values in *call*'s positional arguments that Rich would parse as markup unescaped: each
+    f-string interpolation, and an argument that is itself a variable, attribute, item or call."""
+    values: list[ast.expr] = []
+    for arg in call.args:
+        if isinstance(arg, ast.Name | ast.Attribute | ast.Subscript | ast.Call):
+            if not _is_escape(arg):
+                values.append(arg)
+            continue
+        for node in ast.walk(arg):
+            if isinstance(node, ast.JoinedStr):
+                values.extend(
+                    v.value for v in node.values if isinstance(v, ast.FormattedValue) and not _is_escape(v.value)
+                )
+    return values
 
 
 def _unescaped_interpolations() -> list[tuple[str, int, str, str]]:
@@ -103,19 +146,12 @@ def _unescaped_interpolations() -> list[tuple[str, int, str, str]]:
     for path in sorted(_SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         functions = _enclosing_functions(tree)
+        rel = path.relative_to(_SRC).as_posix()
         for call in ast.walk(tree):
-            if not _is_rich_print(call):
+            if not _is_rich_print(call) or _markup_disabled(call):
                 continue
-            for arg in call.args:
-                for node in ast.walk(arg):
-                    if not isinstance(node, ast.JoinedStr):
-                        continue
-                    for value in node.values:
-                        if isinstance(value, ast.FormattedValue) and not _is_escape(value.value):
-                            rel = path.relative_to(_SRC).as_posix()
-                            found.append(
-                                (rel, value.value.lineno, functions.get(id(call), "<module>"), ast.unparse(value.value))
-                            )
+            for value in _unescaped_values(call):
+                found.append((rel, value.lineno, functions.get(id(call), "<module>"), ast.unparse(value)))
     return found
 
 
@@ -141,7 +177,8 @@ def test_config_file_error_with_markup_characters_prints_literally(tmp_path, cap
         load_config_file(str(missing))
 
     assert exc.value.code == 2
-    assert "[/]" in capsys.readouterr().err.replace("\n", "")
+    # Rich wraps long lines; on Windows the path's "/" segments print as "\\".
+    assert str(missing) in capsys.readouterr().err.replace("\n", "")
 
 
 def test_revoke_error_with_markup_characters_is_a_warning(monkeypatch, capsys):
@@ -150,3 +187,31 @@ def test_revoke_error_with_markup_characters_is_a_warning(monkeypatch, capsys):
         guard_module._try_revoke_push_key({"auth_value": "pk", "tenant_id": "tid", "url": "https://x"}, "Claude Code")
 
     assert "Could not revoke push key: HTTP 400: [/dim] bad" in capsys.readouterr().out
+
+
+def test_scan_traceback_with_markup_characters_prints_literally(capsys):
+    traceback = "Traceback:\n  x: dict[str, Any] = [/dim] boom\nValueError: [bold]not bold[/bold]"
+    path = InspectedPath(
+        path="/tmp/mcp.json",
+        servers=[
+            InspectedServer(
+                name="srv",
+                server=StdioServer(command="srv"),
+                error=ScanError(message="failed", traceback=traceback),
+            )
+        ],
+    )
+
+    print_inspected_path(path, print_errors=True)
+
+    out = capsys.readouterr().out
+    assert "x: dict[str, Any] = [/dim] boom" in out
+    assert "[bold]not bold[/bold]" in out
+
+
+def test_status_with_markup_characters_in_the_push_key_prints_literally(capsys):
+    info = {"auth_type": "pushkey", "auth_value": "[/]", "host": "api.snyk.io", "events": ["PreToolUse"]}
+
+    guard_module._print_client_status("Claude Code", Path("/tmp/settings.json"), info)
+
+    assert "[Push Key: [/]]" in capsys.readouterr().out

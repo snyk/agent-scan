@@ -191,7 +191,7 @@ def print_inspected_path(
         for name, traceback in tracebacks:
             console.print()
             console.print(f"[bold]Exception when scanning {escape(str(name))}[/bold]")
-            console.print(traceback)
+            console.print(traceback, markup=False)
     print(end="", flush=True)
 
 
