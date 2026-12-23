@@ -9685,19 +9685,47 @@ class TestRunInstallMachineIdentity:
         assert "Machine identity check failed: The token command exited with 1." in printed
         assert not (tmp_path / "config.json").exists()
 
-    def test_managed_install_with_machine_values_fails(self, tmp_path):
+    def test_managed_install_checks_the_token_and_hands_the_identity_on(self, tmp_path):
         with (
-            patch(f"{_G}.fetch_access_token") as fetch,
+            patch(f"{_G}.fetch_access_token", return_value="tok") as fetch,
+            patch(f"{_G}.mint_push_key") as mint,
             patch(f"{_G}._install_hooks") as install,
-            patch(f"{_G}.rich") as mock_rich,
-            pytest.raises(SystemExit) as excinfo,
+            patch(f"{_G}._send_servers_discovered_event", return_value=True),
         ):
             _run_install(self._args(tmp_path, managed=True))
 
-        assert excinfo.value.code == 1
-        fetch.assert_not_called()
-        install.assert_not_called()
-        assert "Managed installs use a push key" in str(mock_rich.print.call_args_list)
+        assert fetch.call_args_list[0] == mock_call(_TOKEN_COMMAND, "https://api.eu.snyk.io", timeout=90)
+        mint.assert_not_called()
+        assert install.call_args.args[2] == ""  # never the installer's push key
+        assert install.call_args.args[5] == "managed"
+        assert install.call_args.kwargs["machine_identity"] == guard_module._MachineIdentity(
+            token_command=_TOKEN_COMMAND, tenant_id="tid-1", base_url="https://api.eu.snyk.io"
+        )
+
+    @pytest.mark.parametrize("client", ALL_CLIENTS)
+    def test_managed_install_writes_machine_identity_hooks(self, tmp_path, client):
+        path = tmp_path / ("requirements.toml" if client == "codex" else "config.json")
+        args = SimpleNamespace(
+            guard_command="install",
+            client=client,
+            url="https://api.eu.snyk.io",
+            tenant_id="tid-1",
+            file=str(path),
+            managed=True,
+            machine_id="machine-42",
+        )
+        with (
+            patch(f"{_G}.fetch_access_token", return_value="tok"),
+            patch(f"{_G}.mint_push_key") as mint,
+            patch(f"{_G}._send_test_event", return_value=_TEST_EVENT_SENT),
+            patch(f"{_G}._send_servers_discovered_event", return_value=True),
+        ):
+            assert guard_module.run_guard(args) == 0
+
+        mint.assert_not_called()
+        assert "installer-pk" not in path.read_text(encoding="utf-8")
+        info = guard_module._detect_existing_install(client, path)
+        assert (info["auth_type"], info["tenant_id"]) == ("machine", "tid-1")
 
     def test_token_command_without_a_tenant_installs_with_the_push_key(self, tmp_path, monkeypatch):
         monkeypatch.delenv("TENANT_ID", raising=False)

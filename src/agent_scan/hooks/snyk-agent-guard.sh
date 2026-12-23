@@ -15,7 +15,7 @@
 # Two auth modes, chosen by guard install and never mixed:
 #   push key          PUSH_KEY and REMOTE_HOOKS_BASE_URL: the push-key route with X-Client-Id.
 #   machine identity  ADS_TOKEN_COMMAND, REMOTE_HOOKS_BASE_URL and TENANT_ID (set by guard install
-#                     for an ADS installer user-mode install on an enrolled machine): every run
+#                     for an ADS installer install on an enrolled machine): every run
 #                     calls `"$ADS_TOKEN_COMMAND" token --base-url "$REMOTE_HOOKS_BASE_URL"` and
 #                     POSTs to the tenant route on REMOTE_HOOKS_BASE_URL with the token as a bearer
 #                     token. The token command refuses any API other than the enrolled one. The

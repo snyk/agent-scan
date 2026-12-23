@@ -523,18 +523,42 @@ class TestGuardUninstallE2E:
         assert "--file cannot be used with client 'all'" in result.stdout + result.stderr
 
 
-def _fake_token_command(tmp_path: Path) -> Path:
-    """A stand-in for the ADS installer's `<command> token --base-url <url>`."""
-    command = tmp_path / "bin" / "ads-installer"
+def _fake_token_command(tmp_path: Path, *, fail: bool = False) -> Path:
+    """A stand-in for the ADS installer's `<command> token --base-url <url>`.
+
+    On Windows it is a .cmd file: Guard and the PowerShell hook start the token command directly,
+    without a shell, which Windows can do for a batch file but not for a .ps1.
+    """
+    if os.name == "nt":
+        command = tmp_path / "bin" / "ads-installer.cmd"
+        body = (
+            "exit /b 1\n"
+            if fail
+            else 'if not "%~1"=="token" exit /b 2\n'
+            'if not "%~2"=="--base-url" exit /b 2\n'
+            'if "%~3"=="" exit /b 2\n'
+            "echo e2e-machine-token\n"
+        )
+        text = "@echo off\n" + body
+    else:
+        command = tmp_path / "bin" / "ads-installer"
+        body = (
+            "exit 1\n"
+            if fail
+            else '[ "$1" = token ] && [ "$2" = --base-url ] && [ -n "$3" ] || exit 2\necho e2e-machine-token\n'
+        )
+        text = "#!/bin/bash\n" + body
     command.parent.mkdir()
-    command.write_text(
-        '#!/bin/bash\n[ "$1" = token ] && [ "$2" = --base-url ] && [ -n "$3" ] || exit 2\necho e2e-machine-token\n'
-    )
+    command.write_text(text)
     command.chmod(0o755)
     return command
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the fake token command is a bash script; PowerShell has unit tests")
+def _config_has(text: str, value: str) -> bool:
+    """Whether a config holds ``value``, as written or escaped (JSON and TOML double Windows backslashes)."""
+    return value in text or json.dumps(value)[1:-1] in text
+
+
 class TestGuardMachineIdentityE2E:
     """Machine identity (ADS_TOKEN_COMMAND + TENANT_ID) through the real CLI, via uv and the binary."""
 
@@ -572,8 +596,12 @@ class TestGuardMachineIdentityE2E:
 
         # The hook commands carry the machine identity and never the installer's push key.
         installed = config_file.read_text()
-        assert f"ADS_TOKEN_COMMAND='{token_command}'" in installed
-        assert "TENANT_ID='e2e-tenant'" in installed
+        if os.name == "nt":
+            assert _config_has(installed, f"-TokenCommand '{token_command}'")
+            assert "-TenantId 'e2e-tenant'" in installed
+        else:
+            assert f"ADS_TOKEN_COMMAND='{token_command}'" in installed
+            assert "TENANT_ID='e2e-tenant'" in installed
         assert "installer-pk" not in installed
 
         # Every event, the hook script's test event included, goes to the tenant route with
@@ -596,29 +624,10 @@ class TestGuardMachineIdentityE2E:
         assert "revoked" not in result.stdout
 
     @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
-    def test_managed_install_is_refused(self, agent_scan_cmd, agent_scan_command, tmp_path, fake_hook_server):
-        result = _run_cli(
-            agent_scan_cmd,
-            "guard",
-            "install",
-            "claude",
-            "--managed",
-            "--url",
-            fake_hook_server,
-            "--machine-id",
-            "e2e-machine-id",
-            env=self._install_env(_fake_token_command(tmp_path), agent_scan_command),
-        )
-        assert result.returncode != 0
-        assert "Managed installs use a push key" in result.stdout + result.stderr
-        assert _FakeHookServer.requests == []
-
-    @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
     def test_failing_token_command_fails_the_install(
         self, agent_scan_cmd, agent_scan_command, tmp_path, fake_hook_server
     ):
-        token_command = _fake_token_command(tmp_path)
-        token_command.write_text("#!/bin/bash\nexit 1\n")
+        token_command = _fake_token_command(tmp_path, fail=True)
         config_file = tmp_path / "settings.json"
         result = _run_cli(
             agent_scan_cmd,
