@@ -104,14 +104,10 @@ def _enclosing_functions(tree: ast.AST) -> dict[int, str]:
 
 
 def _is_rich_print(node: ast.AST) -> TypeGuard[ast.Call]:
-    # Any ``<name>.print(...)``: in src/agent_scan the only such methods are Rich's (``rich``,
-    # ``console``, ``_stderr_console``, ``target``). The builtin ``print(...)`` is not matched.
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "print"
-        and isinstance(node.func.value, ast.Name)
-    )
+    # Any ``<expr>.print(...)``: in src/agent_scan the only such methods are Rich's (``rich``,
+    # ``console``, ``_stderr_console``, ``target``, ``rich.console.Console()``). The builtin
+    # ``print(...)`` is not an attribute call, so it is not matched.
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "print"
 
 
 def _markup_disabled(call: ast.Call) -> bool:
@@ -210,6 +206,21 @@ def test_scan_traceback_with_markup_characters_prints_literally(capsys):
                 error=ScanError(message="failed", traceback=traceback),
             )
         ],
+    )
+
+    print_inspected_path(path, print_errors=True)
+
+    out = capsys.readouterr().out
+    assert "x: dict[str, Any] = [/dim] boom" in out
+    assert "[bold]not bold[/bold]" in out
+
+
+def test_path_traceback_with_markup_characters_prints_literally(capsys):
+    traceback = "Traceback:\n  x: dict[str, Any] = [/dim] boom\nValueError: [bold]not bold[/bold]"
+    path = InspectedPath(
+        path="/tmp/mcp.json",
+        servers=[],
+        error=ScanError(message="could not parse config", traceback=traceback),
     )
 
     print_inspected_path(path, print_errors=True)

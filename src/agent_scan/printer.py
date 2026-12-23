@@ -150,7 +150,7 @@ def print_inspected_path(
     args=None,
 ) -> None:
     if path.error is not None and print_errors and path.error.traceback:
-        rich.console.Console().print(path.error.traceback)
+        rich.console.Console().print(path.error.traceback, markup=False)
 
     server_count = len(path.servers)
     skill_count = len(path.skills)
