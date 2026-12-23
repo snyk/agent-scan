@@ -5,6 +5,7 @@ from typing import overload
 
 import rich
 from mcp.types import Prompt, Resource, ResourceTemplate, Tool
+from rich.markup import escape
 from rich.text import Text
 from rich.tree import Tree
 
@@ -149,7 +150,7 @@ def print_inspected_path(
     args=None,
 ) -> None:
     if path.error is not None and print_errors and path.error.traceback:
-        rich.console.Console().print(path.error.traceback)
+        rich.console.Console().print(path.error.traceback, markup=False)
 
     server_count = len(path.servers)
     skill_count = len(path.skills)
@@ -189,8 +190,8 @@ def print_inspected_path(
         console = rich.console.Console()
         for name, traceback in tracebacks:
             console.print()
-            console.print(f"[bold]Exception when scanning {name}[/bold]")
-            console.print(traceback)
+            console.print(f"[bold]Exception when scanning {escape(str(name))}[/bold]")
+            console.print(traceback, markup=False)
     print(end="", flush=True)
 
 
