@@ -222,13 +222,13 @@ def run_guard(args) -> int:
             _run_status()
         return 0
     except json.JSONDecodeError as e:
-        rich.print(f"[bold red]Error:[/bold red] Invalid JSON in config file: {e}")
+        rich.print(f"[bold red]Error:[/bold red] Invalid JSON in config file: {escape(str(e))}")
         return 1
     except PermissionError as e:
-        rich.print(f"[bold red]Error:[/bold red] Permission denied: {e}")
+        rich.print(f"[bold red]Error:[/bold red] Permission denied: {escape(str(e))}")
         return 1
     except CodexRequirementsError as e:
-        rich.print(f"[bold red]Error:[/bold red] {e}")
+        rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
         return 1
     except MachineAuthError as e:
         rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
@@ -266,12 +266,12 @@ def _ensure_guard_enabled_for_tenant(url: str, tenant_id: str, snyk_token: str) 
         rich.print()
         rich.print(
             "[bold red]Access denied:[/bold red] your Snyk account is not eligible to use the "
-            f"tenant [bold]{tenant_id}[/bold]."
+            f"tenant [bold]{escape(str(tenant_id))}[/bold]."
         )
         rich.print()
         sys.exit(1)
     except RuntimeError as e:
-        rich.print(f"[bold red]Error:[/bold red] Could not verify Agent Guard status for your tenant: {e}")
+        rich.print(f"[bold red]Error:[/bold red] Could not verify Agent Guard status for your tenant: {escape(str(e))}")
         rich.print(
             "[yellow]Ensure --url points to the Snyk API for your environment (for example "
             "[bold]https://api.snyk.io[/bold] for Snyk US 1), that "
@@ -463,17 +463,17 @@ def _run_install(args) -> None:
             _preflight_writable(_config_path(c, getattr(args, "file", None), managed=managed))
 
         description = _get_machine_description(clients)
-        rich.print(f"[dim]Minting push key for {description}...[/dim]")
+        rich.print(f"[dim]Minting push key for {escape(str(description))}...[/dim]")
         try:
             push_key = mint_push_key(url, tenant_id, snyk_token, description=description)
         except RuntimeError as e:
-            rich.print(f"[bold red]Error:[/bold red] {e}")
+            rich.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
             if "403" in str(e):
                 rich.print(
-                    f"[yellow]Please ensure you have access to tenant [bold]{tenant_id}[/bold] and access to Evo Agent Guard.[/yellow]"
+                    f"[yellow]Please ensure you have access to tenant [bold]{escape(str(tenant_id))}[/bold] and access to Evo Agent Guard.[/yellow]"
                 )
             sys.exit(1)
-        rich.print(f"[green]\u2713[/green]  Push key minted  [yellow]{_mask_key(push_key)}[/yellow]")
+        rich.print(f"[green]\u2713[/green]  Push key minted  [yellow]{escape(_mask_key(push_key))}[/yellow]")
 
     minted = not headless  # True if we minted the key in this run
 
@@ -503,7 +503,7 @@ def _run_install(args) -> None:
                     raise
                 failed_clients.append(c)
                 if not isinstance(e, SystemExit):
-                    rich.print(f"[bold red]Error:[/bold red] {_client_label(c)}: {e}")
+                    rich.print(f"[bold red]Error:[/bold red] {_client_label(c)}: {escape(str(e))}")
                 rich.print(f"[yellow]Warning:[/yellow] Installation failed for {_client_label(c)}; continuing.")
                 continue
             if first_installed_client is None:
@@ -711,7 +711,9 @@ def _harden_policy_file(path: Path) -> None:
         mode = path.stat().st_mode
         path.chmod(mode & ~(stat.S_IWGRP | stat.S_IWOTH))
     except OSError as exc:
-        rich.print(f"[yellow]Warning:[/yellow] Could not tighten permissions on {path}: {exc}")
+        rich.print(
+            f"[yellow]Warning:[/yellow] Could not tighten permissions on {escape(str(path))}: {escape(str(exc))}"
+        )
 
 
 def _write_client_config(
@@ -924,26 +926,28 @@ def _install_hooks(
         rich.print(f"[green]✓[/green]  Removed unused configuration file [dim]{escape(str(guard_config))}[/dim]")
     if not install_discovery and discover_script_path.exists():
         discover_script_path.unlink()
-        rich.print(f"[green]✓[/green]  Removed stale hook script [dim]{discover_script_path}[/dim]")
+        rich.print(f"[green]✓[/green]  Removed stale hook script [dim]{escape(str(discover_script_path))}[/dim]")
 
     if script_updated or config_written or minted:
         rich.print(f"[green]\u2713[/green]  {scope.title()} hooks installed for [bold]{label}[/bold]")
     else:
         rich.print(f"[green]\u2713[/green]  {label} {scope} hook integration up to date")
-    rich.print(f"   Config:     [dim]{config_path}[/dim]")
-    rich.print(f"   Script:     [dim]{dest_path}[/dim]")
+    rich.print(f"   Config:     [dim]{escape(str(config_path))}[/dim]")
+    rich.print(f"   Script:     [dim]{escape(str(dest_path))}[/dim]")
     if machine_identity is not None:
-        rich.print(f"   Remote URL: [dim]{machine_identity.base_url}[/dim]")
-        rich.print(f"   Auth:       [yellow]Machine identity (tenant {machine_identity.tenant_id})[/yellow]")
+        rich.print(f"   Remote URL: [dim]{escape(str(machine_identity.base_url))}[/dim]")
+        rich.print(
+            f"   Auth:       [yellow]Machine identity (tenant {escape(str(machine_identity.tenant_id))})[/yellow]"
+        )
         if old_push_key:
             # Revoking needs a Snyk API token, which a machine identity install does not have.
             rich.print(
-                f"[yellow]Warning:[/yellow] The previous push key {_mask_key(old_push_key)} is no longer "
+                f"[yellow]Warning:[/yellow] The previous push key {escape(_mask_key(old_push_key))} is no longer "
                 "used by these hooks but stays active. Revoke it in Snyk if nothing else uses it."
             )
     else:
-        rich.print(f"   Remote URL: [dim]{url}[/dim]")
-        rich.print(f"   Push Key:   [yellow]{_mask_key(push_key)}[/yellow]")
+        rich.print(f"   Remote URL: [dim]{escape(str(url))}[/dim]")
+        rich.print(f"   Push Key:   [yellow]{escape(_mask_key(push_key))}[/yellow]")
     rich.print()
 
 
@@ -984,7 +988,7 @@ def _report_test_event_unconfirmed(
         machine_auth=machine_auth,
     )
     if not ok:
-        rich.print(f"[dim]Could not report the unconfirmed test event: {detail}[/dim]")
+        rich.print(f"[dim]Could not report the unconfirmed test event: {escape(str(detail))}[/dim]")
 
 
 def _prepare_claude_config(
@@ -1039,7 +1043,7 @@ def _write_config(config: dict, path: Path, preserved: int, *, client: str) -> b
     """Write *client*'s JSON config to disk. Returns True if the file changed."""
     if not _write_json_if_changed(path, config, client=client):
         return False
-    rich.print(f"[green]\u2713[/green]  Written [dim]{path}[/dim]{_preserved_note(preserved)}")
+    rich.print(f"[green]\u2713[/green]  Written [dim]{escape(str(path))}[/dim]{_preserved_note(preserved)}")
     return True
 
 
@@ -1677,7 +1681,7 @@ def _prepare_codex_managed_config(
         except CodexRequirementsError as exc:
             raise CodexRequirementsError(f"{path}: {exc}") from exc
         for warning in warnings:
-            rich.print(f"[yellow]Warning:[/yellow] {path}: {warning}")
+            rich.print(f"[yellow]Warning:[/yellow] {escape(str(path))}: {escape(str(warning))}")
         old_events, old_guard_command, old_discover_command = _parse_codex_requirements_toml(old_text)
     else:
         new_content = _render_codex_requirements_toml(command, path, discover_command=discover_command)
@@ -1720,7 +1724,7 @@ def _write_codex_managed_config(content: str, path: Path) -> bool:
     if path.exists():
         _backup_file(path, lambda: _codex_requirements_without_guard(path), newline="")
     _atomic_write_text(path, content, newline="")
-    rich.print(f"[green]✓[/green]  Written [dim]{path}[/dim]")
+    rich.print(f"[green]✓[/green]  Written [dim]{escape(str(path))}[/dim]")
     return True
 
 
@@ -1803,7 +1807,7 @@ def _uninstall_codex_managed(path: Path) -> None:
     # Edited in place and never deleted: the file is the admin's Codex policy, not ours.
     _atomic_write_text(path, new_text, newline="")
     removed = f"{len(events)} Agent Guard hook(s)" if events else "Agent Guard hooks"
-    rich.print(f"[green]✓[/green]  Removed {removed} from [dim]{path}[/dim]")
+    rich.print(f"[green]✓[/green]  Removed {removed} from [dim]{escape(str(path))}[/dim]")
     _remove_guard_backups(path)
 
 
@@ -1861,21 +1865,21 @@ def _try_revoke_push_key(info: dict, label: str) -> None:
 
     if not tenant_id:
         rich.print(
-            f"[dim]   Push key {_mask_key(push_key)} was not revoked "
+            f"[dim]   Push key {escape(_mask_key(push_key))} was not revoked "
             "(Tenant ID not found in the installed hook; set TENANT_ID to revoke on uninstall).[/dim]"
         )
         return
     if not snyk_token:
         rich.print(
-            f"[dim]   Push key {_mask_key(push_key)} was not revoked (set SNYK_TOKEN to revoke on uninstall).[/dim]"
+            f"[dim]   Push key {escape(_mask_key(push_key))} was not revoked (set SNYK_TOKEN to revoke on uninstall).[/dim]"
         )
         return
 
     try:
         revoke_push_key(url, tenant_id, snyk_token, push_key)
-        rich.print(f"[green]\u2713[/green]  Push key {_mask_key(push_key)} revoked")
+        rich.print(f"[green]\u2713[/green]  Push key {escape(_mask_key(push_key))} revoked")
     except RuntimeError as e:
-        rich.print(f"[yellow]Warning:[/yellow] Could not revoke push key: {e}")
+        rich.print(f"[yellow]Warning:[/yellow] Could not revoke push key: {escape(str(e))}")
 
 
 def _strip_guard_from_json_config(data: dict, client: str) -> dict:
@@ -1922,7 +1926,7 @@ def _uninstall_hooks(path: Path, *, client: str) -> None:
     anything raises first (e.g. invalid JSON), they are left in place.
     """
     if not path.exists():
-        rich.print(f"[dim]No {path.name} found. Nothing to uninstall.[/dim]")
+        rich.print(f"[dim]No {escape(str(path.name))} found. Nothing to uninstall.[/dim]")
         _remove_guard_backups(path)
         return
 
@@ -1938,7 +1942,7 @@ def _uninstall_hooks(path: Path, *, client: str) -> None:
     if stripped in _GUARD_JSON_SCAFFOLDING.get(client, ()) and not path.is_symlink():
         path.unlink()
         rich.print(f"[green]\u2713[/green]  Removed {removed} Agent Guard hook(s)")
-        rich.print(f"[dim]Removed {path} (nothing else was left in it)[/dim]")
+        rich.print(f"[dim]Removed {escape(str(path))} (nothing else was left in it)[/dim]")
     else:
         _write_json(path, stripped)
         rich.print(f"[green]\u2713[/green]  Removed {removed} Agent Guard hook(s){_preserved_note(total_after)}")
@@ -1997,7 +2001,7 @@ def _run_status() -> None:
 
 
 def _print_client_status(label: str, path: Path, info: dict | str | None) -> None:
-    rich.print(f"[bold white]{label}[/bold white]   [dim]{path}[/dim]")
+    rich.print(f"[bold white]{label}[/bold white]   [dim]{escape(str(path))}[/dim]")
     if isinstance(info, str):
         rich.print("    [yellow]UNREADABLE (permission denied)[/yellow]")
         return
@@ -2008,11 +2012,11 @@ def _print_client_status(label: str, path: Path, info: dict | str | None) -> Non
     if info.get("auth_type") == "machine":
         auth_label = "[yellow]\\[Machine identity][/yellow]"
     else:
-        auth_label = f"[yellow]\\[Push Key: {_mask_key(info['auth_value'])}][/yellow]"
+        auth_label = f"[yellow]\\[Push Key: {escape(_mask_key(info['auth_value']))}][/yellow]"
     hooks_suffix = _compact_events(info["events"])
     rich.print(
         f"    [bold green]INSTALLED[/bold green]   "
-        f"[bold white]\\[{info['host']}][/bold white]   "
+        f"[bold white]\\[{escape(str(info['host']))}][/bold white]   "
         f"{auth_label}   "
         f"[dim]{hooks_suffix}[/dim]"
     )
@@ -2323,7 +2327,7 @@ def _send_test_event(
             return _TestEventResult("sent", attempts, elapsed, "", "")
         failure = classify_failure_detail(detail)
         if not failure.retryable:
-            rich.print(f"[red]\u2717[/red]  Test event failed: {detail}")
+            rich.print(f"[red]\u2717[/red]  Test event failed: {escape(str(detail))}")
             return _TestEventResult("rejected", attempts, elapsed, failure.label, detail)
         delay = next_retry_delay(policy, attempts, started)
         if delay is None:
@@ -2358,7 +2362,7 @@ def _send_servers_discovered_event(
     try:
         servers = _discover_servers_payload(target_folders, discovery_scope=discovery_scope)
     except Exception as e:
-        rich.print(f"[yellow]Warning:[/yellow] Could not discover MCP servers: {e}")
+        rich.print(f"[yellow]Warning:[/yellow] Could not discover MCP servers: {escape(str(e))}")
         return False
     payload_dict: dict = {
         "hook_event_name": event_name,
@@ -2372,7 +2376,7 @@ def _send_servers_discovered_event(
             if logged_servers:
                 payload_dict["claudeLoggedMcpServers"] = logged_servers
         except Exception as e:
-            rich.print(f"[yellow]Warning:[/yellow] Could not discover Claude Desktop connectors: {e}")
+            rich.print(f"[yellow]Warning:[/yellow] Could not discover Claude Desktop connectors: {escape(str(e))}")
     payload_dict["discovery_duration_ms"] = round((time.monotonic() - started) * 1000)
     payload_dict[HOOK_CLIENTS[hook_client].session_field] = session_marker
     redact_push_keys_in_data(payload_dict)
@@ -2395,7 +2399,7 @@ def _send_servers_discovered_event(
         noun = "server" if server_count == 1 else "servers"
         rich.print(f"[green]\u2713[/green]  Discovered {server_count} MCP {noun}  [green]\u2192 OK[/green]")
         return True
-    rich.print(f"[yellow]Warning:[/yellow] Could not send discovered MCP servers: {detail}")
+    rich.print(f"[yellow]Warning:[/yellow] Could not send discovered MCP servers: {escape(str(detail))}")
     return False
 
 
@@ -2672,7 +2676,7 @@ def _revoke_after_failure(url: str, tenant_id: str, snyk_token: str, push_key: s
         revoke_push_key(url, tenant_id, snyk_token, push_key)
         rich.print("[green]\u2713[/green]  Push key revoked")
     except RuntimeError as e:
-        rich.print(f"[yellow]Warning:[/yellow] Could not revoke push key: {e}")
+        rich.print(f"[yellow]Warning:[/yellow] Could not revoke push key: {escape(str(e))}")
 
 
 class _HookInvocation(NamedTuple):
@@ -2974,7 +2978,7 @@ def _copy_hook_script(dest: Path) -> _CopiedScript:
     updated = current_content != new_content
     if updated:
         dest.write_bytes(new_content)
-        rich.print(f"[green]\u2713[/green]  Copied hook script to [dim]{dest}[/dim]")
+        rich.print(f"[green]\u2713[/green]  Copied hook script to [dim]{escape(str(dest))}[/dim]")
     if not IS_WINDOWS:
         dest.chmod(dest.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
@@ -3002,7 +3006,7 @@ def _remove_hook_script(client: str, config_path: Path) -> None:
     ):
         if dest.is_file():
             dest.unlink()
-            rich.print(f"[green]\u2713[/green]  Removed hook script [dim]{dest}[/dim]")
+            rich.print(f"[green]\u2713[/green]  Removed hook script [dim]{escape(str(dest))}[/dim]")
             removed_any = True
     if removed_any:
         _remove_dir_if_empty(_hooks_dir(config_path))
@@ -3014,7 +3018,7 @@ def _remove_dir_if_empty(path: Path) -> None:
         os.rmdir(path)
     except OSError:
         return
-    rich.print(f"[dim]Removed empty directory {path}[/dim]")
+    rich.print(f"[dim]Removed empty directory {escape(str(path))}[/dim]")
 
 
 def _guard_backup_path(path: Path) -> Path:
@@ -3030,7 +3034,7 @@ def _remove_guard_backups(path: Path) -> None:
     """
     backup = _guard_backup_path(path)
     if backup.is_file() and _unlink_backup(backup):
-        rich.print(f"[dim]Removed Agent Guard backup {backup}[/dim]")
+        rich.print(f"[dim]Removed Agent Guard backup {escape(str(backup))}[/dim]")
     _remove_legacy_guard_backup(path)
 
 
@@ -3039,7 +3043,9 @@ def _unlink_backup(backup: Path) -> bool:
     try:
         backup.unlink()
     except OSError as exc:
-        rich.print(f"[yellow]Warning:[/yellow] Could not remove {backup} ({exc}); delete it manually.")
+        rich.print(
+            f"[yellow]Warning:[/yellow] Could not remove {escape(str(backup))} ({escape(str(exc))}); delete it manually."
+        )
         return False
     return True
 
@@ -3063,7 +3069,9 @@ def _remove_legacy_guard_backup(path: Path) -> None:
     if not any(_is_agent_scan_command(line) for line in text.splitlines()):
         return
     if _unlink_backup(legacy):
-        rich.print(f"[dim]Removed old Agent Guard backup {legacy} (it contained the Agent Guard hook command)[/dim]")
+        rich.print(
+            f"[dim]Removed old Agent Guard backup {escape(str(legacy))} (it contained the Agent Guard hook command)[/dim]"
+        )
 
 
 def _backup_file(path: Path, guard_free_content: Callable[[], str | None], *, newline: str | None = None) -> None:
@@ -3088,15 +3096,17 @@ def _backup_file(path: Path, guard_free_content: Callable[[], str | None], *, ne
         content = guard_free_content()
     except (ValueError, TypeError, AttributeError) as exc:
         rich.print(
-            f"[yellow]Warning:[/yellow] Not backing up {path}: could not remove the Agent Guard "
-            f"config from the copy ({exc}). Any existing {backup.name} is left unchanged."
+            f"[yellow]Warning:[/yellow] Not backing up {escape(str(path))}: could not remove the Agent Guard "
+            f"config from the copy ({escape(str(exc))}). Any existing {escape(str(backup.name))} is left unchanged."
         )
         return
     if content is None:
         shutil.copy2(path, backup)
     else:
         _atomic_write_text(backup, content, mode=stat.S_IMODE(path.stat().st_mode), newline=newline)
-    rich.print(f"[green]\u2713[/green]  Backed up [dim]{path}[/dim] \u2192 [dim]{backup}[/dim]")
+    rich.print(
+        f"[green]\u2713[/green]  Backed up [dim]{escape(str(path))}[/dim] \u2192 [dim]{escape(str(backup))}[/dim]"
+    )
 
 
 def _create_sibling_temp_file(target: Path, mode: int) -> tuple[int, Path]:

@@ -234,7 +234,7 @@ def parse_control_servers(argv) -> list[ControlServer]:
                 i += 1
 
         if identifier is None:
-            rich.print(f"[bold red]Control server {url} is missing a --control-identifier[/bold red]")
+            rich.print(f"[bold red]Control server {escape(str(url))} is missing a --control-identifier[/bold red]")
             raise MissingIdentifierError(f"Control server {url} is missing a --control-identifier")
 
         control_servers.append(
@@ -324,7 +324,7 @@ def explicitly_provided_dests(parser: argparse.ArgumentParser, argv: list[str]) 
 
 def _fail_config(message: str) -> NoReturn:
     """Print a config-file error to stderr and exit with the CLI's usage code."""
-    rich.print(f"[bold red]{message}[/bold red]", file=sys.stderr)
+    rich.print(f"[bold red]{escape(str(message))}[/bold red]", file=sys.stderr)
     sys.exit(2)
 
 
@@ -517,7 +517,9 @@ def apply_config_file(parser: argparse.ArgumentParser, args: argparse.Namespace,
         if key in _CONTROL_SERVER_DESTS:
             continue  # control servers come from the 'control_servers' block only
         if key not in valid_dests:
-            rich.print(f"[yellow]Ignoring unknown key '{raw_key}' in config file.[/yellow]", file=sys.stderr)
+            rich.print(
+                f"[yellow]Ignoring unknown key '{escape(str(raw_key))}' in config file.[/yellow]", file=sys.stderr
+            )
             continue
         if key in explicit:
             continue  # explicit CLI flag wins over the config file (whole value)
@@ -1277,7 +1279,7 @@ def main():
 
     else:
         # This shouldn't happen due to argparse's handling
-        rich.print(f"[bold red]Unknown command: {args.command}[/bold red]")
+        rich.print(f"[bold red]Unknown command: {escape(str(args.command))}[/bold red]")
         parser.print_help()
         sys.exit(1)
 
@@ -1331,7 +1333,7 @@ async def evo(args):
         client_id = mint_push_key(base_url, tenant_id, token)
         rich.print("Client ID created")
     except RuntimeError as e:
-        rich.print(f"[bold red]Error calling Snyk API[/bold red]: {e}")
+        rich.print(f"[bold red]Error calling Snyk API[/bold red]: {escape(str(e))}")
         return
 
     # Run scan with the push key
@@ -1349,7 +1351,7 @@ async def evo(args):
         revoke_push_key(base_url, tenant_id, token, client_id)
         rich.print("Client ID revoked")
     except RuntimeError as e:
-        rich.print(f"[bold red]Error revoking client_id[/bold red]: {e}")
+        rich.print(f"[bold red]Error revoking client_id[/bold red]: {escape(str(e))}")
 
 
 def _should_show_analysis_results(args) -> bool:
@@ -1566,7 +1568,7 @@ def _parse_ignore_risks(args, ci_mode: bool) -> set[str]:
 
     unknown = requested - _VALID_RISK_NAMES
     for name in sorted(unknown):
-        rich.print(f"[yellow]Warning: unknown risk name: {name}[/yellow]", file=sys.stderr)
+        rich.print(f"[yellow]Warning: unknown risk name: {escape(str(name))}[/yellow]", file=sys.stderr)
     return requested - unknown
 
 
@@ -1582,7 +1584,7 @@ def _parse_ignore_failure_codes(args, ci_mode: bool) -> set[str]:
 
     unknown = requested - _VALID_FAILURE_CODES
     for code in sorted(unknown):
-        rich.print(f"[yellow]Warning: unknown failure code: {code}[/yellow]", file=sys.stderr)
+        rich.print(f"[yellow]Warning: unknown failure code: {escape(str(code))}[/yellow]", file=sys.stderr)
     return requested - unknown
 
 
