@@ -29,6 +29,7 @@ from tests.e2e.test_guard_install import (
     _DISCOVER_SCRIPT,
     _FORWARDER_SCRIPT,
     CLIENT_CASES,
+    _config_has,
     _describe,
     _fake_token_command,
     _guard_env,
@@ -320,7 +321,6 @@ class TestManagedUninstallE2E:
         assert result.returncode == 0
 
 
-@pytest.mark.skipif(IS_WINDOWS, reason="the fake token command is a bash script")
 class TestManagedMachineIdentityE2E:
     """Managed installs with machine identity (ADS_TOKEN_COMMAND + TENANT_ID), as the ADS installer runs them."""
 
@@ -350,7 +350,7 @@ class TestManagedMachineIdentityE2E:
 
         # The system config carries the machine identity and never the installer's push key.
         installed = config.read_text()
-        assert str(token_command) in installed
+        assert _config_has(installed, str(token_command))
         assert "e2e-tenant" in installed
         assert "installer-pk" not in installed
 
