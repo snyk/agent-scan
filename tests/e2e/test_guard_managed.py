@@ -30,6 +30,7 @@ from tests.e2e.test_guard_install import (
     _FORWARDER_SCRIPT,
     CLIENT_CASES,
     _describe,
+    _fake_token_command,
     _guard_env,
     _scripts_dir,
 )
@@ -317,3 +318,54 @@ class TestManagedUninstallE2E:
         result = _uninstall(agent_scan_cmd, "claude")
         assert not MANAGED_PATHS["claude"].exists()
         assert result.returncode == 0
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="the fake token command is a bash script")
+class TestManagedMachineIdentityE2E:
+    """Managed installs with machine identity (ADS_TOKEN_COMMAND + TENANT_ID), as the ADS installer runs them."""
+
+    @pytest.mark.parametrize("client", ALL_CLIENTS)
+    def test_install_and_uninstall(self, agent_scan_cmd, agent_scan_command, tmp_path, fake_hook_server, client):
+        config = MANAGED_PATHS[client]
+        token_command = _fake_token_command(tmp_path)
+        result = _run_managed(
+            agent_scan_cmd,
+            "guard",
+            "install",
+            client,
+            "--managed",
+            "--url",
+            fake_hook_server,
+            "--machine-id",
+            "e2e-machine-id",
+            # Installers still pass a push key for older Guard versions; machine identity ignores it.
+            env={
+                "ADS_TOKEN_COMMAND": str(token_command),
+                "TENANT_ID": "e2e-tenant",
+                "PUSH_KEY": "installer-pk",
+                "AGENT_SCAN_COMMAND": str(agent_scan_command),
+            },
+        )
+        assert result.returncode == 0, f"managed guard install failed:\n{_describe(result)}"
+
+        # The system config carries the machine identity and never the installer's push key.
+        installed = config.read_text()
+        assert str(token_command) in installed
+        assert "e2e-tenant" in installed
+        assert "installer-pk" not in installed
+
+        # The install checked the token as root: every event goes to the tenant route with the token.
+        assert "hooksConfigured" in [r["body"]["hook_event_name"] for r in _FakeHookServer.requests]
+        for request in _FakeHookServer.requests:
+            assert request["path"].startswith("/hidden/tenants/e2e-tenant/agent-monitor/hooks/"), request["path"]
+            headers = {k.lower(): v for k, v in request["headers"].items()}
+            assert headers["authorization"] == "Bearer e2e-machine-token"
+            assert "x-client-id" not in headers
+        assert "e2e-machine-token" not in result.stdout + result.stderr
+
+        # Machine identity has no push key, so uninstall revokes nothing even with SNYK_TOKEN set.
+        result = _uninstall(agent_scan_cmd, client, SNYK_TOKEN="e2e-token", TENANT_ID="e2e-tenant")
+        assert "snyk-agent-guard" not in (config.read_text() if config.exists() else "")
+        assert not (_scripts_dir(config) / _FORWARDER_SCRIPT).exists()
+        assert _FakeHookServer.deletes == []
+        assert "revoked" not in result.stdout

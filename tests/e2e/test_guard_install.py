@@ -550,19 +550,8 @@ class TestGuardMachineIdentityE2E:
 
     @pytest.mark.parametrize("agent_scan_cmd", ["uv", "binary"], indirect=True)
     @pytest.mark.parametrize(("client", "config_name", "user_hook", "event"), CLIENT_CASES)
-    # A managed install writes the same machine identity hooks; --file keeps it out of the system paths.
-    @pytest.mark.parametrize("managed", [False, True], ids=["user", "managed"])
     def test_install_and_uninstall(
-        self,
-        agent_scan_cmd,
-        agent_scan_command,
-        tmp_path,
-        fake_hook_server,
-        client,
-        config_name,
-        user_hook,
-        event,
-        managed,
+        self, agent_scan_cmd, agent_scan_command, tmp_path, fake_hook_server, client, config_name, user_hook, event
     ):
         config_file = tmp_path / "agent" / config_name
         token_command = _fake_token_command(tmp_path)
@@ -571,7 +560,6 @@ class TestGuardMachineIdentityE2E:
             "guard",
             "install",
             client,
-            *(["--managed"] if managed else []),
             "--file",
             str(config_file),
             "--url",
