@@ -369,3 +369,27 @@ async def test_machine_auth_without_machine_id_sends_the_hostname():
 
     assert analyze.await_args.kwargs["identifier"] == "host-1"
     assert remote.await_args.kwargs["identifier"] == "host-1"
+
+
+# The identifier a push-key scan sends: --machine-id, else the deprecated
+# --control-identifier, else none. The hostname is only a fallback for machine
+# auth (above), so a push-key scan without either flag sends no identifier and
+# the backend keeps it out of Maverick.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("machine_id", "control_identifier", "expected"),
+    [
+        ("C02ABC123", "legacy-id", "C02ABC123"),
+        (None, "legacy-id", "legacy-id"),
+        (None, None, None),
+    ],
+)
+async def test_push_key_scan_identifier_fallback_order(machine_id, control_identifier, expected):
+    config = AgentScanConfig(remote_discovery_mode="on", async_analysis_enabled=True)
+    args = _push_key_scan_args(machine_id=machine_id)
+    args.control_servers[0].identifier = control_identifier
+    with patch("agent_scan.cli.get_hostname", return_value="host-1"):
+        _fetch, remote, _local, _inspect, analyze = await _run(args, config)
+
+    assert analyze.await_args.kwargs["identifier"] == expected
+    assert remote.await_args.kwargs["identifier"] == expected
