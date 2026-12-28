@@ -283,7 +283,7 @@ async def discover_clients_remotely(
     if remote.partial:
         logger.warning("Remote discovery returned a partial result.")
     logger.info(
-        "Remote discovery: %d clients, %d rounds, %d ops, %d retries, %d restarts, %.2fs, partial=%s",
+        "Remote discovery: %d clients, %d rounds, %d ops, %d retries, %d restarts, %.2fs, partial=%s, run_id=%s",
         len(clients_to_inspect),
         remote.rounds,
         remote.ops,
@@ -291,6 +291,7 @@ async def discover_clients_remotely(
         remote.restarts,
         remote.duration_s,
         remote.partial,
+        remote.run_id,
     )
     await _merge_local_only(clients_to_inspect, home_dirs_with_users, inspect_args.discovery_scope)
     all_usernames = [username for _path, username in home_dirs_with_users]

@@ -65,6 +65,8 @@ Agent applications, skills, tool names, and descriptions are shared with Snyk. R
 
 Discovered client information, MCP server configurations and signatures, and skill files are shared with Snyk. Secrets in configuration values and text are redacted before transmission. Results use scored risk indicators; see the [risk reference](risks.md). Operational errors remain separate in the [failure code reference](failure-codes.md).
 
+When remote discovery is enabled, Agent Scan can include diagnostic information with discovery requests. A random ID links the rounds and any automatic restart of one discovery run. The diagnostics include the operating system, release version, request attempts, timings, the slowest operation type and, when available on Windows, estimated time spent asleep or hibernating. They contain no file paths, file contents or environment values.
+
 ## CLI Usage
 
 The command structure and most options are shared by both versions:
