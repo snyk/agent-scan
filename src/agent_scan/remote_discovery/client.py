@@ -8,6 +8,7 @@ import random
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -17,6 +18,7 @@ import aiohttp
 from agent_scan.agents.base import is_own_home
 from agent_scan.machine_auth import TENANT_API_VERSION, AuthRetry, MachineCredential
 from agent_scan.remote_discovery.executor import run_op, to_wire
+from agent_scan.remote_discovery.timing import TIMING_HEADER, RoundTiming, build_timing_header
 from agent_scan.utils import get_readable_home_directories
 from agent_scan.verify_api import RETRYABLE_TRANSPORT_EXCEPTIONS, _firewall_block_error_id, setup_tcp_connector
 
@@ -80,6 +82,7 @@ class RemoteResult:
     bytes_sent: int = 0
     retries: int = 0
     restarts: int = 0
+    run_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     def add(self, found: dict[str, list[dict[str, Any]]]) -> None:
         for name in self.found:
@@ -98,7 +101,8 @@ async def _post(
     payload: dict[str, Any],
     auth: _Auth,
     result: RemoteResult,
-) -> dict[str, Any]:
+    previous: RoundTiming | None = None,
+) -> tuple[dict[str, Any], RoundTiming]:
     """POST with retries on 429/5xx, timeouts and connection errors.
 
     A 401 is retried once with a fresh machine token, when the token command
@@ -108,15 +112,28 @@ async def _post(
     body = json.dumps(payload).encode()
     auth_retry = AuthRetry(auth.credential)
     attempt = 0
+    sends = 0
+    timing = RoundTiming()
     while attempt <= MAX_RETRIES:
+        sends += 1
         result.bytes_sent += len(body)
         retry_after: float | None = None
         try:
             async with session.post(
-                url, data=body, headers={**auth.headers, "Content-Type": "application/json"}
+                url,
+                data=body,
+                headers={
+                    **auth.headers,
+                    "Content-Type": "application/json",
+                    TIMING_HEADER: build_timing_header(
+                        result.run_id, result.restarts, sends, timing.http_started, previous
+                    ),
+                },
             ) as response:
                 if response.status < 400:
-                    return _checked_reply(await response.json())
+                    reply = _checked_reply(await response.json())
+                    timing.received = time.monotonic()
+                    return reply, timing
                 if await auth_retry.should_retry(response.status):
                     logger.info("Remote discovery got 401; retrying with a fresh machine token.")
                     result.retries += 1
@@ -166,10 +183,19 @@ def _retry_delay(attempt: int, retry_after: float | None) -> float:
     return min(max(delay, 0.0), MAX_RETRY_DELAY_S)
 
 
-async def _run_ops(ops: list[dict[str, Any]], cancel: threading.Event) -> list[dict[str, Any]]:
+async def _run_ops(ops: list[dict[str, Any]], cancel: threading.Event, timing: RoundTiming) -> list[dict[str, Any]]:
     """Run ops off the event loop, so a caller's timeout can stop a long find or read."""
+
+    def run() -> list[dict[str, Any]]:
+        results = []
+        for op in ops:
+            started = time.monotonic()
+            results.append(run_op(op, cancel))
+            timing.record(op.get("kind", ""), time.monotonic() - started)
+        return results
+
     try:
-        return await asyncio.to_thread(lambda: [run_op(op, cancel) for op in ops])
+        return await asyncio.to_thread(run)
     except asyncio.CancelledError:
         cancel.set()
         raise
@@ -258,7 +284,7 @@ async def run_remote_discovery(
             except _SessionLost as lost:
                 if attempt == MAX_RESTARTS:
                     raise lost.error from None
-                logger.info("Remote discovery session was lost; starting a new one.")
+                logger.info("Remote discovery session was lost; restarting run %s.", result.run_id)
                 result.reset_session()
                 result.restarts += 1
     result.duration_s = time.monotonic() - started
@@ -274,7 +300,7 @@ async def _run_session(
     result: RemoteResult,
     cancel: threading.Event,
 ) -> None:
-    response = await _post(session, base + query, init, auth, result)
+    response, timing = await _post(session, base + query, init, auth, result)
     result.session_id = response["session_id"]
     result.supported_agents = response.get("supported_agents", [])
     while True:
@@ -285,11 +311,13 @@ async def _run_session(
         if result.rounds >= MAX_ROUNDS:
             raise RemoteDiscoveryError("too many rounds", "too_many_rounds")
         ops = response["ops"]
-        step = {"round": response["round"], "results": await _run_ops(ops, cancel)}
+        step = {"round": response["round"], "results": await _run_ops(ops, cancel, timing)}
         result.rounds += 1
         result.ops += len(ops)
         try:
-            response = await _post(session, f"{base}/{result.session_id}/steps{query}", step, auth, result)
+            response, timing = await _post(
+                session, f"{base}/{result.session_id}/steps{query}", step, auth, result, timing
+            )
         except RemoteDiscoveryError as error:
             # Steps only: an init 404 means the route is missing, not the session.
             if error.status == 404:

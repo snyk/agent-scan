@@ -1,5 +1,6 @@
 """Remote discovery: the CLI-side op executor and the ``found`` -> ``ClientToInspect`` merge."""
 
+import json
 import os
 from pathlib import Path
 
@@ -765,3 +766,87 @@ async def test_firewall_block_carries_the_error_id() -> None:
         await server.close()
     assert exc.value.firewall_error_id == "18.abc.123"
     assert exc.value.reason == "http_403"
+
+
+@pytest.mark.asyncio
+async def test_timing_headers_link_retries_and_restarts_without_changing_replay() -> None:
+    from uuid import UUID
+
+    from agent_scan.remote_discovery.timing import TIMING_HEADER
+
+    seen: list[dict[str, str]] = []
+    server, bodies = await _serve({_STEPS: [503, 404]}, headers=seen)
+    try:
+        result, _ = await _discover(server)
+        another, _ = await _discover(server)
+    finally:
+        await server.close()
+
+    init, step, retry, restart, fresh, new_run, _ = [json.loads(h[TIMING_HEADER]) for h in seen]
+    assert UUID(result.run_id).version == 4
+    assert {h["run_id"] for h in (init, step, retry, restart, fresh)} == {result.run_id}
+    assert new_run["run_id"] == another.run_id != result.run_id
+    assert [h["restarts"] for h in (init, step, retry, restart, fresh)] == [0, 0, 0, 1, 1]
+    assert [h["attempt"] for h in (init, step, retry, restart, fresh)] == [1, 1, 2, 1, 1]
+    assert "work_ms" not in init and "work_ms" not in restart
+    assert step["work_ms"] == retry["work_ms"]
+    assert step["ops_ms"] <= step["work_ms"]
+    assert step["slowest_kind"] == "env"
+    assert bodies[_STEPS][0] == bodies[_STEPS][1]
+    assert all(result.run_id.encode() not in body for path in bodies.values() for body in path)
+
+
+def test_round_timings_exclude_input_and_separate_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from agent_scan.remote_discovery import timing
+
+    monkeypatch.setattr(timing, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(timing, "version_info", "1.2.3")
+    monkeypatch.setattr(timing, "_suspended_ms", lambda: 909000)
+    monkeypatch.setattr(timing.time, "monotonic", lambda: 813.5)
+    round_timing = timing.RoundTiming(http_started=1.0, suspended=109000, received=1.5)
+    round_timing.record("stat", 1.0)
+    round_timing.record("find", 800.5)
+    round_timing.record("sensitive-unknown-kind", 0.5)
+    data = json.loads(timing.build_timing_header("run", 0, 2, 804.5, round_timing))
+    assert data == {
+        "run_id": "run",
+        "client_os": "win32",
+        "cli_version": "1.2.3",
+        "restarts": 0,
+        "attempt": 2,
+        "retry_ms": 9000,
+        "prev_http_ms": 500,
+        "work_ms": 803000,
+        "ops_ms": 802000,
+        "slowest_kind": "find",
+        "slowest_ms": 800500,
+        "suspend_ms": 800000,
+    }
+    monkeypatch.setattr(timing, "_suspended_ms", lambda: None)
+    assert "suspend_ms" not in round_timing.fields(804.5)
+    monkeypatch.setattr(timing, "version_info", "1.2.3+private-build")
+    assert "cli_version" not in json.loads(timing.build_timing_header("run", 0, 1, 0, None))
+
+
+def test_windows_suspend_counter_is_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from agent_scan.remote_discovery import timing
+
+    def query_unbiased(pointer):
+        pointer._obj.value = 70_000_000
+        return True
+
+    def query_elapsed(pointer):
+        pointer._obj.value = 6_070_000_000
+
+    monkeypatch.setattr(timing, "sys", SimpleNamespace(platform="win32"))
+    kernel = SimpleNamespace(QueryUnbiasedInterruptTime=query_unbiased, QueryInterruptTime=query_elapsed)
+    monkeypatch.setattr(timing.ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
+    assert timing._suspended_ms() == 600_000
+    kernel.QueryUnbiasedInterruptTime = lambda _: False
+    assert timing._suspended_ms() is None
+    del kernel.QueryInterruptTime
+    assert timing._suspended_ms() is None
