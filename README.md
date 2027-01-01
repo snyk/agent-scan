@@ -306,7 +306,7 @@ snyk-agent-scan scan [CONFIG_FILE...]       Scan MCP servers and skills (default
 snyk-agent-scan inspect [CONFIG_FILE...]    Inspect components without analysis
 snyk-agent-scan evo [CONFIG_FILE...]        Mint a push key, scan, upload to Snyk Evo, and revoke the key
 snyk-agent-scan guard [COMMAND]             Install, uninstall, or show Agent Guard hook status
-snyk-agent-scan version                     Print the installed version
+snyk-agent-scan version                     Print the installed version, v0.7.5+
 snyk-agent-scan help                        Display help
 ```
 
